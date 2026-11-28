@@ -1,7 +1,7 @@
 //@name libra
-//@display-name LIBRA v3.2.2
+//@display-name LIBRA v3.2.3
 //@api 3.0
-//@version 3.2.2
+//@version 3.2.3
 //@allowed-ipc serial_gradation_agents_for_rp
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/Librarian-System/refs/heads/main/PROGRAM/plugins/LIBRA.js
 //@allowed-ipc flashback_hayaku_bridge
@@ -1307,7 +1307,7 @@ function __libraNarrativeStripPatch(value) {
   };
 
   const PLUGIN_NAME = 'libra';
-  const PLUGIN_VERSION = '3.2.2';
+  const PLUGIN_VERSION = '3.2.3';
   const RISUAI_AUX_PRESET_NAME = 'risuai_aux';
   const RISUAI_AUX_PROVIDER = 'risuai_aux';
   const RISUAI_AUX_MODE = 'risuai_otherax';
@@ -45036,19 +45036,26 @@ function createLibraReadonlySourceContext(owner) {
             {...targetReceipt, receiptKey: targetReceiptKey});
           const rebound = rebaseNativeCopyMicroRecord(historicalRecord,
             targetReceipt, targetReceiptKey, targetWorkKey, targetScope);
-          await writeNew(targetReceiptKey, targetReceipt);
-          const oldCapture = await readSource(key.completedTurnCapture(sourceScope,
-            sourceWorldlineId, historicalReceipt.sessionEpoch, turn,
-            historicalReceipt.revisionId), sourceScope, null);
-          if (oldCapture) {
-            await writeNew(key.completedTurnCapture(targetScope, targetWorldlineId,
-              targetReceipt.sessionEpoch, turn, targetReceipt.revisionId), {
-              ...clone(oldCapture), scopeKey: targetScope.scopeKey,
-              worldlineId: targetWorldlineId, revisionId: targetReceipt.revisionId,
-              receiptKey: targetReceiptKey, sourceDigest: targetReceipt.sourceDigest
-            });
+          if (!historyUsesActiveReceipt) {
+            if (targetReceipt.rawSourcePacket) targetReceipt.rawPacketRef = rawPacketRefFor(targetReceiptKey, 'rawSourcePacket', targetReceipt.rawSourcePacket, targetReceipt, true);
+            await writeNew(targetReceiptKey, targetReceipt);
+            const oldCapture = await readSource(key.completedTurnCapture(sourceScope,
+              sourceWorldlineId, historicalReceipt.sessionEpoch, turn,
+              historicalReceipt.revisionId), sourceScope, null);
+            if (oldCapture) {
+              const targetOldCaptureKey = key.completedTurnCapture(targetScope, targetWorldlineId,
+                targetReceipt.sessionEpoch, turn, targetReceipt.revisionId);
+              await writeNew(targetOldCaptureKey, {
+                ...clone(oldCapture), scopeKey: targetScope.scopeKey,
+                worldlineId: targetWorldlineId, revisionId: targetReceipt.revisionId,
+                receiptKey: targetReceiptKey, sourceDigest: targetReceipt.sourceDigest,
+                ...rebindRawCaptureAttachment(oldCapture, targetReceipt, targetReceiptKey, targetOldCaptureKey)
+              });
+            }
           }
-          await writeNew(targetWorkKey, targetWork);
+          if (historicalRecord.workKey !== source.record.workKey) {
+            await writeNew(targetWorkKey, targetWork);
+          }
           await writeNew(rebound.recordKey, rebound.record);
           reboundWorkBySourceKey.set(historicalRecord.workKey,
             {work: targetWork, workKey: targetWorkKey});
@@ -45086,16 +45093,22 @@ function createLibraReadonlySourceContext(owner) {
           const reboundWork = reboundWorkBySourceKey.get(string(oldInventory.workKey || ''));
           const sourceWorkResult = oldInventory.status === 'classified_candidates'
             ? await readSource(oldInventory.workKey, sourceScope, null) : null;
+          const matchedSourceWorkResult = oldInventory.status === 'classified_candidates'
+            ? microWorkInventoryResult(sourceWorkResult, oldInventory.workResultDigest)
+            : null;
+          const matchedPriorIndex = oldInventory.status === 'classified_candidates' && sourceWorkResult && sourceWorkResult.resultDigest !== oldInventory.workResultDigest
+            ? asArray(sourceWorkResult.priorResults).findIndex(r => r?.result && r.resultDigest === oldInventory.workResultDigest)
+            : -1;
           if (oldInventory.status === 'classified_candidates'
-            && (!reboundWork || sourceWorkResult?.resultDigest !== oldInventory.workResultDigest
-              || digest(sourceWorkResult.result?.personInventory)
+            && (!reboundWork || !matchedSourceWorkResult
+              || digest(matchedSourceWorkResult?.personInventory)
                 !== digest((({receiptKey: _receiptKey, inventoryRevisionId: _inventoryRevisionId,
                   workKey: _workKey, workResultDigest: _workResultDigest, ...body}) => body)(oldInventory)))) {
             throw new Error(`LIBRA_NATIVE_COPY_MICRO_INVENTORY_WORK_INVALID:T${turn}`);
           }
           const inventory = rebaseNativeCopyPersonInventory(
             oldInventory.status === 'classified_candidates'
-              ? sourceWorkResult.result.personInventory
+              ? matchedSourceWorkResult.personInventory
               : (({receiptKey: _receiptKey, inventoryRevisionId: _inventoryRevisionId, ...body}) => body)(oldInventory),
             {...oldReceipt, receiptKey: oldInventory.receiptKey},
             {...targetReceipt, receiptKey: targetReceiptKey});
@@ -45108,12 +45121,18 @@ function createLibraReadonlySourceContext(owner) {
           const inventoryKey = key.personSpanInventory(targetScope, targetWorldlineId,
             targetReceipt.sessionEpoch, turn, targetReceipt.revisionId,
             inventoryRevisionId);
-          await writeNew(targetReceiptKey, targetReceipt);
+          const reboundWorkResultDigest = matchedPriorIndex >= 0
+            ? string(reboundWork?.work?.priorResults?.[matchedPriorIndex]?.resultDigest || reboundWork?.work?.resultDigest || '')
+            : string(reboundWork?.work?.resultDigest || '');
+          if (oldInventory.receiptKey !== source.receiptKey) {
+            if (targetReceipt.rawSourcePacket) targetReceipt.rawPacketRef = rawPacketRefFor(targetReceiptKey, 'rawSourcePacket', targetReceipt.rawSourcePacket, targetReceipt, true);
+            await writeNew(targetReceiptKey, targetReceipt);
+          }
           await writeNew(inventoryKey, {...inventory, receiptKey: targetReceiptKey,
             inventoryRevisionId,
             ...(inventory.status === 'classified_candidates'
               ? {workKey: reboundWork.workKey,
-                workResultDigest: reboundWork.work.resultDigest} : {})});
+                workResultDigest: reboundWorkResultDigest} : {})});
         }
         for (const decisionSourceKey of sourceKeys.filter(storageKey => storageKey.startsWith(decisionsPrefix))) {
           const sourceDecision = await readSource(decisionSourceKey, sourceScope, null);
@@ -45242,15 +45261,21 @@ function createLibraReadonlySourceContext(owner) {
             throw new Error(`LIBRA_NATIVE_COPY_PENDING_INVENTORY_INVALID:T${turn}`);
           }
           const boundWork = workMap.get(string(oldInventory.workKey || ''));
+          const sourcePendingWork = source.workRows.find(row => row.workKey === oldInventory.workKey)?.work;
+          const matchedPendingResult = oldInventory.status === 'classified_candidates'
+            ? microWorkInventoryResult(sourcePendingWork, oldInventory.workResultDigest)
+            : null;
+          const matchedPendingPriorIdx = oldInventory.status === 'classified_candidates' && sourcePendingWork && sourcePendingWork.resultDigest !== oldInventory.workResultDigest
+            ? asArray(sourcePendingWork.priorResults).findIndex(r => r?.result && r.resultDigest === oldInventory.workResultDigest)
+            : -1;
           if (oldInventory.status === 'classified_candidates'
             && (!boundWork || boundWork.work.status !== 'result_ready'
-              || oldInventory.workResultDigest !== source.workRows.find(
-                row => row.workKey === oldInventory.workKey)?.work.resultDigest
-              || digest(oldBody) !== digest(source.workRows.find(
-                row => row.workKey === oldInventory.workKey)?.work.result?.personInventory))) {
+              || !matchedPendingResult
+              || digest(oldBody) !== digest(matchedPendingResult?.personInventory))) {
             throw new Error(`LIBRA_NATIVE_COPY_PENDING_INVENTORY_WORK_INVALID:T${turn}`);
           }
-          const inventory = rebaseNativeCopyPersonInventory(oldBody,
+          const inventory = rebaseNativeCopyPersonInventory(
+            oldInventory.status === 'classified_candidates' ? matchedPendingResult.personInventory : oldBody,
             {...source.receipt, receiptKey: source.receiptKey},
             {...receipt, receiptKey});
           const inventoryRevisionId = digest({schema: inventory.schema,
@@ -45261,10 +45286,13 @@ function createLibraReadonlySourceContext(owner) {
               ? {validatedInventoryDigest: digest(inventory)} : {})});
           const inventoryKey = key.personSpanInventory(targetScope, targetWorldlineId,
             receipt.sessionEpoch, turn, targetRevisionId, inventoryRevisionId);
+          const pendingWorkResultDigest = matchedPendingPriorIdx >= 0
+            ? string(boundWork?.work?.priorResults?.[matchedPendingPriorIdx]?.resultDigest || boundWork?.work?.resultDigest || '')
+            : string(boundWork?.work?.resultDigest || '');
           await writeNew(inventoryKey, {...inventory, receiptKey,
             inventoryRevisionId,
             ...(inventory.status === 'classified_candidates'
-              ? {workKey: boundWork.workKey, workResultDigest: boundWork.work.resultDigest} : {})});
+              ? {workKey: boundWork.workKey, workResultDigest: pendingWorkResultDigest} : {})});
           await writeNew(key.personSpanInventoryHead(targetScope,
             targetWorldlineId, receipt.sessionEpoch, turn), {
             schema: 'libra.person_span_inventory_head.v1', scopeKey: targetScope.scopeKey,
@@ -45402,10 +45430,34 @@ function createLibraReadonlySourceContext(owner) {
           if (oldInventory.status === 'classified_candidates') {
             const sourceWork = await readSource(oldInventory.workKey,
               sourceScope, null);
-            if (sourceWork?.resultDigest !== oldInventory.workResultDigest
-              || digest(sourceWork.result?.personInventory) !== digest(oldBody)) {
+            const matchedSourceWorkResult = microWorkInventoryResult(sourceWork, oldInventory.workResultDigest);
+            const matchedPriorIndex = sourceWork && sourceWork.resultDigest !== oldInventory.workResultDigest
+              ? asArray(sourceWork.priorResults).findIndex(r => r?.result && r.resultDigest === oldInventory.workResultDigest)
+              : -1;
+            if (!matchedSourceWorkResult
+              || digest(matchedSourceWorkResult?.personInventory) !== digest(oldBody)) {
               throw new Error(`LIBRA_NATIVE_COPY_PENDING_HISTORY_INVENTORY_WORK_INVALID:T${turn}`);
             }
+            const inventory = rebaseNativeCopyPersonInventory(
+              matchedSourceWorkResult.personInventory,
+              {...bound.source, receiptKey: oldInventory.receiptKey},
+              {...bound.receipt, receiptKey: bound.receiptKey});
+            const inventoryRevisionId = digest({schema: inventory.schema,
+              receiptRevisionId: bound.receipt.revisionId,
+              registryDigest: inventory.registryDigest,
+              classifier: microProducerVersion,
+              validatedInventoryDigest: digest(inventory)});
+            const inventoryKey = key.personSpanInventory(targetScope,
+              targetWorldlineId, bound.receipt.sessionEpoch, turn,
+              bound.receipt.revisionId, inventoryRevisionId);
+            const reboundWorkResultDigest = matchedPriorIndex >= 0
+              ? string(boundWork.work.priorResults?.[matchedPriorIndex]?.resultDigest || boundWork.work.resultDigest || '')
+              : string(boundWork.work.resultDigest || '');
+            await writeNew(inventoryKey, {...inventory, receiptKey: bound.receiptKey,
+              inventoryRevisionId,
+              workKey: boundWork.workKey,
+              workResultDigest: reboundWorkResultDigest});
+            continue;
           }
           const inventory = rebaseNativeCopyPersonInventory(oldBody,
             {...bound.source, receiptKey: oldInventory.receiptKey},
@@ -55300,6 +55352,67 @@ function mountMemorySuiteReanalysisReview(container,config) {
         }
         return { jsonValid: true, envelope: null };
       };
+      const normalizeMicroCandidateEnvelope = (microValue, targetReceipt) => {
+        if (!isPlainObject(microValue) || !Array.isArray(microValue.claims)) return microValue;
+        const allowedTop = ['schema', 'scopeKey', 'worldlineId', 'sessionEpoch', 'turn',
+          'sourceRevisionId', 'sourceDigest', 'label', 'claims'];
+        const allowedClaim = ['changeKind', 'text', 'actor', 'target', 'temporalRole',
+          'certainty', 'epistemicStatus', 'stateChangeType', 'stateIntent', 'evidence'];
+        const allowedEvidence = ['role', 'messageId', 'startOffset', 'endOffset', 'exactQuote'];
+        const out = {};
+        for (const key of allowedTop) {
+          if (Object.prototype.hasOwnProperty.call(microValue, key) && microValue[key] !== undefined) out[key] = microValue[key];
+        }
+        out.schema = 'libra.micro_memory.v1';
+        if (!string(out.scopeKey) && targetReceipt?.scopeKey) out.scopeKey = string(targetReceipt.scopeKey);
+        if (!string(out.worldlineId) && targetReceipt?.worldlineId) out.worldlineId = string(targetReceipt.worldlineId);
+        if (out.sessionEpoch == null || out.sessionEpoch === '') out.sessionEpoch = Number(targetReceipt?.sessionEpoch || 0);
+        else if (typeof out.sessionEpoch === 'string' && /^\d+$/.test(out.sessionEpoch.trim())) out.sessionEpoch = Number(out.sessionEpoch.trim());
+        if (out.turn == null || out.turn === '') out.turn = Number(targetReceipt?.turn || 0);
+        else if (typeof out.turn === 'string' && /^\d+$/.test(out.turn.trim())) out.turn = Number(out.turn.trim());
+        if (!string(out.sourceRevisionId) && targetReceipt?.revisionId) out.sourceRevisionId = string(targetReceipt.revisionId);
+        if (!string(out.sourceDigest) && targetReceipt?.sourceDigest) out.sourceDigest = string(targetReceipt.sourceDigest);
+        if (typeof out.label === 'string' && out.label.length > 120) out.label = out.label.slice(0, 120);
+        out.claims = microValue.claims.map(claimValue => {
+          if (!isPlainObject(claimValue)) return claimValue;
+          const claim = {};
+          for (const key of allowedClaim) {
+            if (Object.prototype.hasOwnProperty.call(claimValue, key) && claimValue[key] !== undefined) claim[key] = claimValue[key];
+          }
+          if (claim.actor == null) claim.actor = '';
+          if (claim.target == null) claim.target = '';
+          if (!claim.stateChangeType) claim.stateChangeType = 'none';
+          if (claim.stateChangeType === 'none') delete claim.stateIntent;
+          if (isPlainObject(claim.evidence)) {
+            const ev = {};
+            for (const key of allowedEvidence) {
+              if (Object.prototype.hasOwnProperty.call(claim.evidence, key) && claim.evidence[key] !== undefined) ev[key] = claim.evidence[key];
+            }
+            claim.evidence = ev;
+          }
+          return claim;
+        });
+        return out;
+      };
+      const stripMicroTimeAdvance = microValue => isPlainObject(microValue)
+        && (Object.prototype.hasOwnProperty.call(microValue, 'timeAdvance')
+          || Object.prototype.hasOwnProperty.call(microValue, 'time_advance'))
+        ? (() => {
+            const copy = { ...microValue };
+            delete copy.timeAdvance;
+            delete copy.time_advance;
+            return copy;
+          })()
+        : microValue;
+      const evaluateMicroEnvelopeCandidate = (envelope, targetReceipt, knownReg) => {
+        const inv = knownReg === null ? null
+          : resolvePersonSpanInventory({ ...targetReceipt, receiptKey: targetReceipt.receiptKey }, knownReg,
+            envelope.personCandidates);
+        const cleaned = normalizeMicroCandidateEnvelope(stripMicroTimeAdvance(envelope.micro), targetReceipt);
+        const repaired = repairMicroEvidence(cleaned, targetReceipt);
+        const micro = validateMicroCandidate(completeMicroObservedStateIntents(repaired, targetReceipt, inv), targetReceipt);
+        return { inv, micro };
+      };
       const startedAt = Date.now();
       const microTimeoutMs = microProviderTimeoutMsForSettings(settings);
       // Fixed 120s window for both attempts (the librarian stage timeout is capped at 120s).
@@ -55319,16 +55432,48 @@ function mountMemorySuiteReanalysisReview(container,config) {
         });
         const firstRequests = Math.max(1, Number(result?.execution?.requestCount || 1));
         const firstParsed = result?.ok === true ? parseMicroProducerEnvelope(result.content) : null;
-        if ((providerOutputWasTruncated(result) || (result?.ok === true && !firstParsed?.envelope))
+        let firstValidation = null;
+        if (firstParsed?.envelope) {
+          let preRegistry = null;
+          try { preRegistry = await storage.getVerifiedJson(key.entityRegistry(scope), scope, null) || {}; }
+          catch (_) { preRegistry = null; }
+          firstValidation = evaluateMicroEnvelopeCandidate(
+            firstParsed.envelope,
+            { ...receipt, receiptKey: receipt.receiptKey },
+            preRegistry
+          );
+        }
+        const reasoningExhausted = result?.reasoningOnly === true
+          || /^(?:output_limit_before_final|reasoning_only)$/i.test(string(result?.reason || ''));
+        const candidateRejected = result?.ok === true && firstParsed?.envelope
+          && firstValidation?.micro?.status !== 'source_bound_candidate';
+        if ((providerOutputWasTruncated(result) || reasoningExhausted || (result?.ok === true && !firstParsed?.envelope) || candidateRejected)
           && firstRequests < maxPhysicalAttempts && Date.now() < deadlineAt) {
-          result = await LibraProviderBridge.callTask(LIBRARIAN_STAGE_ID,
-            systemPrompt + '\nRETRY: the previous response repeated claims, truncated, or omitted the libra.micro_producer_envelope.v1 wrapper. Return ONE complete JSON object with schema libra.micro_producer_envelope.v1, extract each distinct supported fact ONCE, omit duplicate paraphrases, and close the JSON. Do not impose a top-N or omit independent facts.', userPrompt, {
-              taskKind:'micro_memory',taskSettingsSnapshot:settings,signal,presetName:microPresetNameForSettings(settings),maxTokens:16384,reasoningBudgetCapTokens:4096,
-              timeoutMs:microTimeoutMs,deadlineAt,extraCalls:0,maxCorrectiveRetries:0,jsonMode:true,structuredTask:true,
-              __executionState: executionState,
-              validateMicroSubmission: options.validateSubmission,
-              forceNonStreaming:true,temp:0
-            });
+          const preRetry = await readActiveCompletedTurnReceipt(scope, receipt.worldlineId,
+            Number(receipt.sessionEpoch), Number(receipt.turn));
+          if (preRetry.status === 'verified' && preRetry.receipt.revisionId === receipt.revisionId
+            && preRetry.receipt.sourceDigest === receipt.sourceDigest) {
+            const routeInfo = result?.invocationPlan?.route;
+            const canDisableReasoning = routeInfo
+              ? (!routeInfo.forcedReasoning && !asArray(routeInfo.reasoningEfforts).length)
+              : true;
+            const disableReasoningOnRetry = (reasoningExhausted || providerOutputWasTruncated(result)) && canDisableReasoning;
+            const rejectReasons = candidateRejected
+              ? [...new Set(asArray(firstValidation?.micro?.rejected).map(r => string(r?.reason || '')).filter(Boolean))].slice(0, 4).join(', ')
+              : '';
+            const retryDirective = candidateRejected
+              ? `\nRETRY: the previous micro claims failed validation (${rejectReasons || 'micro_candidate_rejected'}). Copy binding fields verbatim from binding, quote exact contiguous spans from user/assistant text for every claim.evidence.exactQuote, keep actor/target inside exactQuote or "", and return ONE valid libra.micro_producer_envelope.v1 JSON object.`
+              : '\nRETRY: the previous response repeated claims, truncated, exhausted reasoning tokens, or omitted the libra.micro_producer_envelope.v1 wrapper. Return ONE complete JSON object with schema libra.micro_producer_envelope.v1, extract each distinct supported fact ONCE, omit duplicate paraphrases, and close the JSON. Do not impose a top-N or omit independent facts.';
+            result = await LibraProviderBridge.callTask(LIBRARIAN_STAGE_ID,
+              systemPrompt + retryDirective, userPrompt, {
+                taskKind:'micro_memory',taskSettingsSnapshot:settings,signal,presetName:microPresetNameForSettings(settings),maxTokens:16384,reasoningBudgetCapTokens:4096,
+                timeoutMs:microTimeoutMs,deadlineAt,extraCalls:0,maxCorrectiveRetries:0,jsonMode:true,structuredTask:true,
+                ...(disableReasoningOnRetry ? { disableReasoning: true, forceNoThinking: true } : {}),
+                __executionState: executionState,
+                validateMicroSubmission: options.validateSubmission,
+                forceNonStreaming:true,temp:0
+              });
+          }
         }
       } catch (error) {
         let activeAfterError = null;
@@ -55363,24 +55508,14 @@ function mountMemorySuiteReanalysisReview(container,config) {
       let registry;
       try { registry = await storage.getVerifiedJson(key.entityRegistry(scope), scope, null) || {}; }
       catch (error) { registry = null; }
-      const personInventory = registry === null ? null
-        : resolvePersonSpanInventory({ ...current.receipt, receiptKey: current.receiptKey }, registry,
-          envelope.personCandidates);
+      const { inv: personInventory, micro } = evaluateMicroEnvelopeCandidate(
+        envelope,
+        { ...current.receipt, receiptKey: current.receiptKey },
+        registry
+      );
       const nestedTimeAdvance = isPlainObject(envelope.micro)
         ? (envelope.micro.timeAdvance ?? envelope.micro.time_advance)
         : undefined;
-      const microInput = isPlainObject(envelope.micro)
-        && (Object.prototype.hasOwnProperty.call(envelope.micro, 'timeAdvance')
-          || Object.prototype.hasOwnProperty.call(envelope.micro, 'time_advance'))
-        ? (() => {
-            const copy = { ...envelope.micro };
-            delete copy.timeAdvance;
-            delete copy.time_advance;
-            return copy;
-          })()
-        : envelope.micro;
-      const micro = validateMicroCandidate(completeMicroObservedStateIntents(
-        repairMicroEvidence(microInput, current.receipt), current.receipt, personInventory), current.receipt);
       // Story clock report for this pair; missing or malformed counts as a gap, never as a guess.
       const timeAdvance = normalizeStoryClockAdvance(envelope.timeAdvance ?? envelope.time_advance)
         || normalizeStoryClockAdvance(nestedTimeAdvance);
@@ -55845,6 +55980,21 @@ function mountMemorySuiteReanalysisReview(container,config) {
           && digest(minimum.excerpt) === digest(record.excerpt);
       });
     };
+    const microWorkInventoryResult = (workValue, expectedDigest) => {
+      const work = asObject(workValue), wanted = string(expectedDigest || '');
+      if (work.schema !== 'libra.micro_work.v1' || !wanted) return null;
+      if (work.result && work.resultDigest === wanted && work.resultDigest === digest(work.result)) {
+        return work.result;
+      }
+      const prior = asArray(work.priorResults).find(row =>
+        !!row?.result && row.resultDigest === wanted && row.resultDigest === digest(row.result));
+      return prior ? prior.result : null;
+    };
+    const microWorkSupportsPersonInventory = (workValue, inventoryValue) => {
+      const work = asObject(workValue), inventory = asObject(inventoryValue);
+      if (work.schema !== 'libra.micro_work.v1' || work.receiptKey !== inventory.receiptKey) return false;
+      return Boolean(microWorkInventoryResult(work, inventory.workResultDigest));
+    };
     const validateMicroHandoffArchive = (archiveValue, ref = null) => {
       const archive = asObject(archiveValue);
       const sourceScopeKey = string(archive.sourceScopeKey || '');
@@ -55919,9 +56069,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
             || receipt.sourceDigest !== value.sourceDigest
             || !['known_mentions_only', 'classified_candidates'].includes(value.status)
             || value.status === 'classified_candidates'
-              && (work?.schema !== 'libra.micro_work.v1'
-                || work.receiptKey !== value.receiptKey
-                || work.resultDigest !== value.workResultDigest)) {
+              && !microWorkSupportsPersonInventory(work, value)) {
             throw new Error('LIBRA_MICRO_HANDOFF_INVENTORY_INVALID');
           }
         } else if (value.schema === 'libra.person_span_inventory_head.v1') {

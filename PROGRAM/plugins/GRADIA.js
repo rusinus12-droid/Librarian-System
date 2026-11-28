@@ -1,7 +1,7 @@
 //@name serial_gradation_agents_for_rp
-//@display-name GRADIA v1.3.1
+//@display-name GRADIA v1.3.2
 //@api 3.0
-//@version 1.3.1
+//@version 1.3.2
 //@allowed-ipc libra
 //@allowed-ipc hayaku_locator_continuity
 //@allowed-ipc flashback_memory
@@ -852,7 +852,7 @@
   };
 
   
-  const PLUGIN_VERSION = '1.3.1';
+  const PLUGIN_VERSION = '1.3.2';
   
   
   
@@ -1052,7 +1052,13 @@
   const LORE_PASSAGE_MAX_EVIDENCE_ITEMS = 12;
   // A present character's profile may take up to this much; its core sections come first.
   const LORE_PASSAGE_PROFILE_EVIDENCE_CHARS = 6000;
-  const LORE_PROFILE_CORE_HEADING_RE = /anchor|profile|direction|personality|core|identity|speech|voice|성격|말투|핵심|프로필|정체|연기|지침/i;
+  const LORE_PROFILE_CORE_HEADING_RE = /anchor|profile|basic\s*info(?:rmation)?|overview|role|position|affiliation|direction|personality|core|identity|speech|signature\s*line|voice|relationship|기본\s*정보|개요|포지션|소속|역할|관계|성격|말투|대사|핵심|프로필|정체|연기|지침/i;
+  const isUnrenderedInteractiveGreetingTemplate = (value = '') => {
+    const raw = text(value || '').trim();
+    if (!raw) return false;
+    if (/\{\{\s*#(?:if|if_pure|when)\b[\s\S]*?\{\{\s*\/(?:if|if_pure|when)\s*\}\}/i.test(raw)) return true;
+    return /<button\b[^>]*risu-trigger=/i.test(raw) && raw.length > 1200;
+  };
   const LORE_PASSAGE_EVIDENCE_CACHE_MAX = 2048;
   const LORE_FULL_TEXT_INDEX_VERSION = 'gradia_lore_full_text_passage_index_v2';
   const LORE_FULL_TEXT_INDEX_CACHE_MAX = 4096;
@@ -4995,13 +5001,27 @@ ${BIANCA_PERSONA_TEXT}`;
     const pool = pendingFrom > 0 ? completedHostMessages : host.messages;
     const poolIndexByRow = new Map(pool.map((row, idx) => [row, idx]));
     const uniqueHostIdCount = id => host.messages.filter(row => nativeTurnMessageId(row) === id).length;
-    const bindMessageToHostRow = (message, row) => {
+    const hostRowEffectiveId = (row, rowPoolIndex) => {
+      const nativeId = nativeTurnMessageId(row);
+      if (nativeId) return nativeId;
+      const rawRowText = contentToText(row?.data ?? row?.content ?? '').replace(/\r\n/g, '\n');
+      const role = currentTurnRole(row);
+      if (!role || !rawRowText.trim() || !Number.isInteger(rowPoolIndex) || rowPoolIndex < 0) return '';
+      return `host_row:${rowPoolIndex}:${createTextHasher().update(rawRowText).digest()}`;
+    };
+    const hasUniqueHostRowIdentity = (row, rowPoolIndex) => {
+      const nativeId = nativeTurnMessageId(row);
+      if (nativeId) return uniqueHostIdCount(nativeId) === 1;
+      return !!hostRowEffectiveId(row, rowPoolIndex);
+    };
+    const bindMessageToHostRow = (message, row, rowPoolIndex = poolIndexByRow.get(row)) => {
       const rawRowText = contentToText(row.data ?? row.content ?? '').replace(/\r\n/g, '\n');
-      const ref = { ...nativeTurnRef({ ...row, role: currentTurnRole(row), content: rawRowText }), scope: hostScope || null };
+      const effectiveId = hostRowEffectiveId(row, rowPoolIndex);
+      const ref = { ...nativeTurnRef({ ...row, role: currentTurnRole(row), content: rawRowText }), messageId: effectiveId || null, scope: hostScope || null };
       const isVerified = receiptMatches(hostScope, ref);
       return {
         ...message,
-        chatId: nativeTurnMessageId(row),
+        chatId: effectiveId,
         generationInfo: row.generationInfo,
         saying: row.saying,
         turnMeta: {
@@ -5024,8 +5044,8 @@ ${BIANCA_PERSONA_TEXT}`;
       if ((initialResolved.requestIndex >= 0 && index >= initialResolved.requestIndex) || (lastRequestAssistant >= 0 && index > lastRequestAssistant)) continue;
       const targetNarrative = narrative(message);
       const existingId = nativeTurnMessageId(message);
-      const candidates = pool.filter(row => {
-        if (!nativeTurnMessageId(row)) return false;
+      const candidates = pool.filter((row, rowPoolIdx) => {
+        if (!hostRowEffectiveId(row, rowPoolIdx)) return false;
         if (existingId && nativeTurnMessageId(row) !== existingId) return false;
         const rowRole = currentTurnRole(row);
         const rawText = contentToText(row.data ?? row.content ?? '').replace(/\r\n/g, '\n');
@@ -5045,13 +5065,13 @@ ${BIANCA_PERSONA_TEXT}`;
       if (candidates.length === 1) {
         const only = candidates[0];
         const pIdx = poolIndexByRow.get(only);
-        if (pIdx !== undefined && !usedPoolIndices.has(pIdx) && uniqueHostIdCount(nativeTurnMessageId(only)) === 1) {
+        if (pIdx !== undefined && !usedPoolIndices.has(pIdx) && hasUniqueHostRowIdentity(only, pIdx)) {
           picked = only;
         }
       } else if (candidates.length > 1) {
         const monotonic = candidates.filter(row => {
           const pIdx = poolIndexByRow.get(row);
-          return pIdx !== undefined && pIdx < upperPoolIdx && !usedPoolIndices.has(pIdx) && uniqueHostIdCount(nativeTurnMessageId(row)) === 1;
+          return pIdx !== undefined && pIdx < upperPoolIdx && !usedPoolIndices.has(pIdx) && hasUniqueHostRowIdentity(row, pIdx);
         });
         if (monotonic.length) picked = monotonic[monotonic.length - 1];
       }
@@ -5060,7 +5080,7 @@ ${BIANCA_PERSONA_TEXT}`;
       usedPoolIndices.add(pickedIdx);
       boundPoolIndex[index] = pickedIdx;
       upperPoolIdx = pickedIdx;
-      mapped[index] = bindMessageToHostRow(message, picked);
+      mapped[index] = bindMessageToHostRow(message, picked, pickedIdx);
     }
     // Positional sandwiching for older messages whose text was slightly trimmed/reformatted by a preset.
     for (let index = 0; index < mapped.length; index += 1) {
@@ -5079,12 +5099,12 @@ ${BIANCA_PERSONA_TEXT}`;
       if (prevIdx >= 0 && nextIdx >= 0 && nextIdx - prevIdx === 2) {
         const midIdx = prevIdx + 1;
         const midRow = pool[midIdx];
-        if (midRow && !usedPoolIndices.has(midIdx) && nativeTurnMessageId(midRow) && currentTurnRole(midRow) === currentTurnRole(message) && uniqueHostIdCount(nativeTurnMessageId(midRow)) === 1) {
+        if (midRow && !usedPoolIndices.has(midIdx) && hostRowEffectiveId(midRow, midIdx) && currentTurnRole(midRow) === currentTurnRole(message) && hasUniqueHostRowIdentity(midRow, midIdx)) {
           const rawText = contentToText(midRow.data ?? midRow.content ?? '').replace(/\r\n/g, '\n');
           if (!turnBlockReason({ ...midRow, role: currentTurnRole(midRow), content: rawText })) {
             usedPoolIndices.add(midIdx);
             boundPoolIndex[index] = midIdx;
-            mapped[index] = bindMessageToHostRow(message, midRow);
+            mapped[index] = bindMessageToHostRow(message, midRow, midIdx);
           }
         }
       }
@@ -5099,6 +5119,11 @@ ${BIANCA_PERSONA_TEXT}`;
       for (let j = index + 1; j < mapped.length; j += 1) {
         const nextRole = currentTurnRole(mapped[j]);
         if ((nextRole === 'user' || nextRole === 'assistant') && !isExternalMemoryInjectionMessage(mapped[j])) {
+          const inspectBody = stripPostprocessForPrivateRecentReading(contentToText(mapped[j]?.content ?? ''));
+          if (nextRole === 'user' && mapped[j]?.turnMeta?.currentInput !== true && boundPoolIndex[j] < 0
+            && (isSgaInjectionText(mapped[j]?.content) || isLikelyMetaUserMessage(inspectBody) || isOthersInfoMessage(inspectBody))) {
+            continue;
+          }
           nextMsgIdx = j;
           break;
         }
@@ -5112,12 +5137,30 @@ ${BIANCA_PERSONA_TEXT}`;
       }
       if (candIdx <= prevIdx || usedPoolIndices.has(candIdx)) continue;
       const candRow = pool[candIdx];
-      if (!candRow || !nativeTurnMessageId(candRow) || currentTurnRole(candRow) !== 'user' || uniqueHostIdCount(nativeTurnMessageId(candRow)) !== 1) continue;
+      if (!candRow || !hostRowEffectiveId(candRow, candIdx) || currentTurnRole(candRow) !== 'user' || !hasUniqueHostRowIdentity(candRow, candIdx)) continue;
       const rawText = contentToText(candRow.data ?? candRow.content ?? '').replace(/\r\n/g, '\n');
       if (turnBlockReason({ ...candRow, role: 'user', content: rawText })) continue;
       usedPoolIndices.add(candIdx);
       boundPoolIndex[index] = candIdx;
-      mapped[index] = bindMessageToHostRow(message, candRow);
+      mapped[index] = bindMessageToHostRow(message, candRow, candIdx);
+    }
+    const allCompletedPoolTurnsBound = pool.some((_, pIdx) => usedPoolIndices.has(pIdx)) && pool.every((row, pIdx) => {
+      if (usedPoolIndices.has(pIdx)) return true;
+      const rowRole = currentTurnRole(row);
+      if (!['user', 'assistant'].includes(rowRole)) return true;
+      if (pIdx === 0 && rowRole === 'assistant') return true;
+      const rawText = contentToText(row.data ?? row.content ?? '').replace(/\r\n/g, '\n');
+      return !!turnBlockReason({ ...row, role: rowRole, content: rawText });
+    });
+    if (allCompletedPoolTurnsBound) {
+      for (let index = 0; index < mapped.length; index += 1) {
+        if (boundPoolIndex[index] >= 0 || nativeTurnMessageId(mapped[index])) continue;
+        if ((initialResolved.requestIndex >= 0 && index >= initialResolved.requestIndex) || (lastRequestAssistant >= 0 && index > lastRequestAssistant)) continue;
+        const role = currentTurnRole(mapped[index]);
+        if (!['user', 'assistant'].includes(role)) continue;
+        if (isExternalMemoryInjectionMessage(mapped[index]) || mapped[index]?.turnMeta?.greeting === true || mapped[index]?.turnMeta?.referencePrelude === true) continue;
+        mapped[index] = { ...mapped[index], turnMeta: { ...mapped[index]?.turnMeta, blocked: 'preset_non_host_message' } };
+      }
     }
     // Bind the current request input to the unanswered native user region after the
     // last assistant. Keep the request-side prompt text intact while attaching the
@@ -5136,9 +5179,11 @@ ${BIANCA_PERSONA_TEXT}`;
       if (pendingUsers.length !== 1) throw nativeIdUnavailable('input_pending_ambiguous', { candidates: pendingUsers.length });
       const row = pendingUsers[0];
       const rowText = contentToText(row.data ?? row.content ?? '').replace(/\r\n/g, '\n');
-      if (!nativeTurnMessageId(row)) throw nativeIdUnavailable('input_row_missing');
+      const rowHostIndex = host.messages.indexOf(row);
+      const effectiveInputId = hostRowEffectiveId(row, rowHostIndex);
+      if (!effectiveInputId) throw nativeIdUnavailable('input_row_missing');
       if (turnBlockReason({ ...row, role: 'user', content: rowText })) throw nativeIdUnavailable('input_row_blocked');
-      if (host.messages.filter(message => nativeTurnMessageId(message) === nativeTurnMessageId(row)).length !== 1) throw nativeIdUnavailable('input_row_id_duplicate');
+      if (nativeTurnMessageId(row) && host.messages.filter(message => nativeTurnMessageId(message) === nativeTurnMessageId(row)).length !== 1) throw nativeIdUnavailable('input_row_id_duplicate');
       const expandedRowText = applyBasicRisuPlaceholdersForRag(rowText, host.characterName, host.userName);
       const comparableRow = comparableInput(rowText);
       const comparableExpandedRow = comparableInput(expandedRowText);
@@ -5179,7 +5224,7 @@ ${BIANCA_PERSONA_TEXT}`;
         if (i === resolved.requestIndex || currentTurnRole(mapped[i]) !== 'user') continue;
         const candidateText = comparableInput(contentToText(mapped[i]?.content ?? ''));
         if (
-          nativeTurnMessageId(mapped[i]) === nativeTurnMessageId(row)
+          nativeTurnMessageId(mapped[i]) === effectiveInputId
           || sameInput(comparableRow, candidateText)
           || sameInput(comparableExpandedRow, candidateText)
           || sameInput(wanted, candidateText)
@@ -5198,7 +5243,7 @@ ${BIANCA_PERSONA_TEXT}`;
       }
       mapped[resolved.requestIndex] = {
         ...mapped[resolved.requestIndex],
-        chatId: nativeTurnMessageId(row),
+        chatId: effectiveInputId,
         generationInfo: row.generationInfo,
         saying: row.saying,
         turnMeta: {
@@ -5207,7 +5252,7 @@ ${BIANCA_PERSONA_TEXT}`;
           currentInputProven: true,
           nativeContent: rowText,
           stageContent: expandedRowText,
-          ref: { ...nativeTurnRef(hostInput), scope: hostScope || null }
+          ref: { ...nativeTurnRef(hostInput), messageId: effectiveInputId || null, scope: hostScope || null }
         }
       };
     }
@@ -8020,6 +8065,7 @@ ${BIANCA_PERSONA_TEXT}`;
     if (/^(---|<\/?(?:Lore|Others Info|Last output|Past conversations|Image Commands|information)>|#\s*(?:Final Check|Tags|Expansion|Annotation Feature)|###\s*Status Interface)/i.test(body)) return true;
     if (/^system\s*:/i.test(body)) return true;
     if (/^Take my current input as inspiration/i.test(body)) return true;
+    if (/^(?:alright\.?\s*go\s*ahead\.?|okay\.?\s*(?:go\s*ahead|continue|proceed)\.?|understood\.?\s*(?:go\s*ahead|continue|proceed)?\.?|sure\.?\s*(?:go\s*ahead|continue)?\.?|go\s*ahead\.?|proceed\.?|begin\.?)$/i.test(body)) return true;
     if (body.length > 1800 && /(?:Response template|Narration Principles|Content Policy|Character Information|Basic Information|Long-Term Memory Archive)/i.test(body)) return true;
     return false;
   };
@@ -8796,6 +8842,18 @@ ${text(paired.leadingAssistant.content || '')}
       latestAssistantRaw,
       INPUT_ASSIST_TERMINAL_TAIL_MAX_CHARS
     );
+    let previousTurnLeadIn = '';
+    if (latestAssistant && terminalVisibleScene && latestAssistant.length > terminalVisibleScene.length + 120) {
+      const anchorProbe = terminalVisibleScene.slice(0, Math.min(80, terminalVisibleScene.length)).trim();
+      const splitAt = anchorProbe ? latestAssistant.lastIndexOf(anchorProbe) : -1;
+      if (splitAt > 120) {
+        previousTurnLeadIn = latestAssistant.slice(0, splitAt).trim();
+      } else {
+        const approxCut = Math.max(0, latestAssistant.length - terminalVisibleScene.length);
+        const paraBoundary = latestAssistant.lastIndexOf('\n\n', approxCut + 80);
+        previousTurnLeadIn = latestAssistant.slice(0, paraBoundary > 80 ? paraBoundary : approxCut).trim();
+      }
+    }
     const privatePreviousTurnText = deriveNarrativeContinuityCopy(turnWindow.previousTurnText || '');
     const privateEarlierTurnsText = deriveNarrativeContinuityCopy(turnWindow.earlierTurnsText || '');
     const privateCompleteTurnsText = deriveNarrativeContinuityCopy(turnWindow.completeTurnsText || '');
@@ -8822,6 +8880,7 @@ ${text(paired.leadingAssistant.content || '')}
       latestAssistant,
       latestAssistantRaw,
       terminalVisibleScene,
+      previousTurnLeadIn,
       previousTurnUser: turnWindow.previousTurnUser,
       previousTurnAssistant: latestAssistant,
       previousTurnText: privatePreviousTurnText,
@@ -9940,13 +9999,37 @@ ${text(paired.leadingAssistant.content || '')}
       .filter(item => item?.role === 'assistant').length;
     if (storedAssistantCount === 0) {
       const candidate = candidates[candidates.length - 1];
-      return {
-        message: candidate.content,
-        source: 'request:leading-assistant',
-        index: -1,
-        matchedKnownGreeting: false,
-        candidateCount: candidates.length
-      };
+      if (candidate && !isUnrenderedInteractiveGreetingTemplate(candidate.content)) {
+        return {
+          message: candidate.content,
+          source: 'request:leading-assistant',
+          index: -1,
+          matchedKnownGreeting: false,
+          candidateCount: candidates.length
+        };
+      }
+    } else {
+      const storedContents = (Array.isArray(storedMessages) ? storedMessages : [])
+        .map(item => text(item?.content || '').trim())
+        .filter(Boolean);
+      const firstStoredRequestIndex = normalizeMessages(requestMessages)
+        .filter(item => item.index < cutoff && (item.role === 'user' || item.role === 'assistant'))
+        .find(item => {
+          const body = text(item.content || '').trim();
+          return body && storedContents.some(stored => sameRagChatContent(body, stored));
+        })?.index ?? -1;
+      const leadingCandidate = firstStoredRequestIndex > 0
+        ? candidates.find(item => item.index < firstStoredRequestIndex && !isUnrenderedInteractiveGreetingTemplate(item.content))
+        : null;
+      if (leadingCandidate) {
+        return {
+          message: leadingCandidate.content,
+          source: 'request:leading-assistant',
+          index: -1,
+          matchedKnownGreeting: false,
+          candidateCount: candidates.length
+        };
+      }
     }
     return { ...fallback, source: 'request-no-safe-greeting', candidateCount: candidates.length };
   };
@@ -9993,7 +10076,9 @@ ${text(paired.leadingAssistant.content || '')}
     );
     const indexedGreeting = resolveCurrentFirstMessageForRag(character, chat);
     const greeting = requestGreeting.message ? requestGreeting : indexedGreeting;
-    const cleanGreeting = sanitizeMessageContentForHistory('assistant', greeting.message || '');
+    const rawGreetingText = text(greeting.message || '').trim();
+    const skipUnrenderedGreeting = !requestGreeting.message && isUnrenderedInteractiveGreetingTemplate(rawGreetingText);
+    const cleanGreeting = skipUnrenderedGreeting ? '' : sanitizeMessageContentForHistory('assistant', rawGreetingText);
     let messages = normalized.slice();
     let firstMessageIncluded = false;
     if (cleanGreeting && !(messages[0]?.role === 'assistant' && sameRagChatContent(messages[0]?.content, cleanGreeting))) {
@@ -10079,6 +10164,7 @@ ${text(paired.leadingAssistant.content || '')}
     recent.latestAssistantRaw = projected.latestAssistantRaw;
     recent.latestAssistant = projected.latestAssistant;
     recent.terminalVisibleScene = projected.terminalVisibleScene;
+    recent.previousTurnLeadIn = projected.previousTurnLeadIn;
     recent.previousTurnUser = projected.previousTurnUser;
     recent.previousTurnAssistant = projected.previousTurnAssistant;
     recent.previousTurnText = projected.previousTurnText;
@@ -15650,11 +15736,13 @@ ${passage.text || ''}`, 420));
       );
       // The profile of a character named in this scene keeps its core sections, within the
       // stage's fair share of the lore budget.
-      const profileFill = protection.exactIdentity === true && loreRerankerProfileTraits(entry.lore).profileLike === true;
+      const profileLike = loreRerankerProfileTraits(entry.lore).profileLike === true;
+      const profileFill = profileLike && (protection.exactIdentity === true || protection.injectionProtected === true);
+      const profileFloor = profileFill ? Math.min(LORE_PASSAGE_PROFILE_EVIDENCE_CHARS, Math.max(2400, budgetShareCap)) : 0;
       const dynamicEvidenceChars = Math.min(
         12000,
         sourceChars || 12000,
-        Math.max(600, Math.min(anchorScaled, budgetShareCap), profileFill ? Math.min(LORE_PASSAGE_PROFILE_EVIDENCE_CHARS, budgetShareCap) : 0)
+        Math.max(600, Math.min(anchorScaled, budgetShareCap), profileFloor)
       );
       return loreBuildPassageEvidence(entry.lore, evidenceQuery, {
         protected: protection.injectionProtected,
@@ -16164,6 +16252,10 @@ ${passage.text || ''}`, 420));
       const depthPromptText = typeof character.depth_prompt === 'string'
         ? character.depth_prompt
         : character.depth_prompt?.prompt;
+      const rawFirstMessage = text(character.firstMessage ?? character.first_message ?? '');
+      const firstMessageBudgetCost = isUnrenderedInteractiveGreetingTemplate(rawFirstMessage)
+        ? 0
+        : Math.min(rawFirstMessage.length, 4000);
       nonLoreChars += [
         character.description ?? character.desc,
         character.personality,
@@ -16171,15 +16263,14 @@ ${passage.text || ''}`, 420));
         character.systemPrompt ?? character.system_prompt,
         character.char_persona,
         character.exampleDialogue ?? character.mes_example,
-        character.firstMessage ?? character.first_message,
         character.postHistoryInstructions ?? character.post_history_instructions,
         character.replaceGlobalNote ?? character.globalNote ?? character.global_note,
         character.additionalText ?? character.additional_text,
         depthPromptText
-      ].map(value => text(value || '').length).reduce((sum, value) => sum + value, 0) + 240;
+      ].map(value => text(value || '').length).reduce((sum, value) => sum + value, 0) + firstMessageBudgetCost + 240;
     }
     const effective = Math.max(1000, Number(capacity.effectiveBudgetChars || REFERENCE_PROFILE_CAPS.balanced));
-    const minimumLoreBudget = Math.min(effective, 2400);
+    const minimumLoreBudget = Math.min(effective, Math.max(4000, Math.floor(effective * 0.35)));
     const reservableNonLore = Math.max(0, effective - minimumLoreBudget);
     const reservedNonLore = Math.min(reservableNonLore, Math.max(0, nonLoreChars));
     const loreBudgetChars = Math.max(minimumLoreBudget, Math.min(effective, effective - reservedNonLore));
@@ -18195,7 +18286,7 @@ ${passage.text || ''}`, 420));
     ];
     return fields
       .map(([field, content], sourceOrder) => ({ field, content: text(content || '').trim(), sourceOrder }))
-      .filter(item => item.content)
+      .filter(item => item.content && !(item.field === 'first_message' && isUnrenderedInteractiveGreetingTemplate(item.content)))
       .map(item => ({
         id: `character-definition:${item.field}:${referenceContentHash(item.content)}`,
         sourceType: 'character_definition',
@@ -40249,8 +40340,13 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const previousText = ledger?.previousRecord?.text || '';
     const sourceRules = gradiaEffectiveSourceRules(settings);
     const systemContext = compact(recent.systemContext || '', 4000) || (koLang ? '(별도 시스템/개발자 메시지 없음)' : '(no extra system/developer messages)');
-    const recentChat = compactRecentTurnsTail(gradiaProjectSourceText(recent.earlierTurnsText || '', sourceRules), 2200) || (koLang ? '(그보다 앞선 완료 RP 턴 없음)' : '(no earlier completed turns)');
+    const earlierTurnsBudget = clampInt(Math.max(2400, Math.max(1, Number(settings?.turnWindow || DEFAULT_RECENT_TURNS) - 1) * 1400), 2400, 12000);
+    const recentChat = compactRecentTurnsTail(gradiaProjectSourceText(recent.earlierTurnsText || '', sourceRules), earlierTurnsBudget) || (koLang ? '(그보다 앞선 완료 RP 턴 없음)' : '(no earlier completed turns)');
     const previousUserInput = gradiaProjectSourceText(previousUserInputForPrompt(recent), sourceRules);
+    const previousTurnLeadIn = compactMiddle(
+      gradiaProjectSourceText(recent.previousTurnLeadIn || '', sourceRules),
+      5500
+    );
     const terminalScene = compactMiddle(
       gradiaProjectSourceText(recent.terminalVisibleScene || recent.inputAssistTerminalVisibleScene || recent.sceneAnchor || '', sourceRules),
       INPUT_ASSIST_TERMINAL_TAIL_MAX_CHARS
@@ -40305,6 +40401,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
       buildAuthoritativeCommitmentGuardBlock(submittedCurrentInput(recent), '', settings),
       '',
       previousUserInput ? `${koLang ? '[직전 유저 입력 — 이미 일어난 일, 아래 직전 AI 응답이 이에 답했다]' : '[PREVIOUS USER INPUT — ALREADY HAPPENED; PRECEDING ASSISTANT RESPONSE ANSWERED THIS]'}\n${previousUserInput}\n` : '',
+      previousTurnLeadIn ? `${koLang ? '[직전 AI 응답 앞부분 — 직전 턴 말투·대사·사건 연속성 기준 (아래 종결부로 이어짐)]' : '[PRECEDING TURN LEAD-IN — PRIOR DIALOGUE, SPEECH STYLE, AND EVENTS LEADING INTO TERMINAL STATE]'}\n${previousTurnLeadIn}\n` : '',
       '[EXACT TERMINAL SCENE STATE — retain at prompt tail]',
       terminalScene,
       recent.inputAssistGeneratedContinuation
@@ -40325,7 +40422,8 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const sourceRules = gradiaEffectiveSourceRules(settings);
     const systemContext = compact(recent.systemContext || '', 4000) || (koLang ? '(별도 시스템/개발자 메시지 없음)' : '(no extra system/developer messages)');
     const previousDraft = stageDraft(previous) || (koLang ? '(직전 에이전트 초안 없음)' : '(no previous stage draft)');
-    const previousChat = compactRecentTurnsTail(gradiaProjectSourceText(recent.completeTurnsText || recent.visibleText || recent.text || '', sourceRules), 4200) || (koLang ? '(이전 완료 챗 없음)' : '(no earlier completed chat)');
+    const previousChatBudget = clampInt(Math.max(4200, Math.max(1, Number(settings?.turnWindow || DEFAULT_RECENT_TURNS)) * 1500), 4200, 12000);
+    const previousChat = compactRecentTurnsTail(gradiaProjectSourceText(recent.completeTurnsText || recent.visibleText || recent.text || '', sourceRules), previousChatBudget) || (koLang ? '(이전 완료 챗 없음)' : '(no earlier completed chat)');
     const runId = recent?.runLineage?.runId || '';
     const currentInputHash = recent?.runLineage?.currentInputHash || stableDraftHash(submittedCurrentInput(recent));
     const inputDraftHash = stableDraftHash(previousDraft);
@@ -42133,9 +42231,13 @@ Use edits: [] when the current draft already satisfies this stage. Focus edits o
     const profileId = normalizeChoice(settings?.quickProfile || 'custom', QUICK_PROFILE_IDS, 'custom');
     const profileScale = profileId === 'fast' ? 0.72 : profileId === 'quality' || profileId === 'custom' ? 1.15 : 1;
     const terminalSceneBudget = INPUT_ASSIST_TERMINAL_TAIL_MAX_CHARS;
+    const previousTurnLeadIn = compactMiddle(
+      gradiaProjectSourceText(recent.previousTurnLeadIn || '', gradiaEffectiveSourceRules(settings)),
+      Math.max(2400, Math.floor(4200 * profileScale))
+    );
     const olderFacts = buildHistoricalContinuityFacts(
       recent.earlierTurnsText || '',
-      Math.max(600, Math.floor(1100 * profileScale))
+      Math.max(1200, Math.floor(2200 * profileScale))
     );
     const inherited = compactMiddle(buildConstraintBlock(ledger, stageName), Math.max(1200, Math.floor(2600 * profileScale)));
     const customTemplate = stageCustomPrompt(settings, stageName);
@@ -42220,6 +42322,7 @@ Use edits: [] when the current draft already satisfies this stage. Focus edits o
       buildAuthoritativeCommitmentGuardBlock(submittedCurrentInput(recent), previousDraft),
       '',
       gradiaProjectSourceText(previousUserInputForPrompt(recent), gradiaEffectiveSourceRules(settings)) ? `[PREVIOUS USER INPUT — ALREADY HAPPENED; THE TERMINAL SCENE ANSWERS IT]\n${gradiaProjectSourceText(previousUserInputForPrompt(recent), gradiaEffectiveSourceRules(settings))}\n` : '',
+      previousTurnLeadIn ? `[PRECEDING TURN LEAD-IN — PRIOR SPEECH STYLE AND EVENTS]\n${previousTurnLeadIn}\n` : '',
       '[LATEST TERMINAL SCENE STATE]',
       compactMiddle(
         gradiaProjectSourceText(recent.terminalVisibleScene || recent.inputAssistTerminalVisibleScene || recent.sceneAnchor || '', gradiaEffectiveSourceRules(settings)),

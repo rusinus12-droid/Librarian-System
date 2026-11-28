@@ -1,7 +1,7 @@
 //@name flashback_memory
-//@display-name FLASHBACK Memory v2.2.3
+//@display-name FLASHBACK Memory v2.2.4
 //@api 3.0
-//@version 2.2.3
+//@version 2.2.4
 //@allowed-ipc serial_gradation_agents_for_rp
 //@allowed-ipc flashback_hayaku_bridge
 //@allowed-ipc libra
@@ -1340,7 +1340,7 @@ const MemorySuiteExecutionContract = (() => {
   const PLUGIN_STORAGE_ID = 'vector_rag_memory';
   const PLUGIN_SLUG = 'flashback_memory';
   const PLUGIN_NAME = 'FLASHBACK Memory';
-const PLUGIN_VERSION = '2.2.3';
+const PLUGIN_VERSION = '2.2.4';
   const FLASHBACK_CAPTURE_BACKENDS = Object.freeze({
     CHAT_OUTPUT_V3: 'chat_output_v3',
     SCRIPT_OUTPUT_LEGACY: 'script_output_legacy',
@@ -41770,6 +41770,7 @@ const MemorySuiteHealthRecovery = (() => {
     if (/^(---|<\/?(?:Lore|Others Info|Last output|Past conversations|Image Commands|information)>|#\s*(?:Final Check|Tags|Expansion|Annotation Feature)|###\s*Status Interface)/i.test(body)) return true;
     if (/^system\s*:/i.test(body)) return true;
     if (/^Take my current input as inspiration/i.test(body)) return true;
+    if (/^(?:alright\.?\s*go\s*ahead\.?|okay\.?\s*(?:go\s*ahead|continue|proceed)\.?|understood\.?\s*(?:go\s*ahead|continue|proceed)?\.?|sure\.?\s*(?:go\s*ahead|continue)?\.?|go\s*ahead\.?|proceed\.?|begin\.?)$/i.test(body)) return true;
     if (/^(?:Gate\s*\d+|Now respond\b|I will report you to the System\b|OUTPUT LANGUAGE\b|GLOBAL NOTE\b|THE ARRANGEMENT\b|LET SOLISTE PLAY\b)/i.test(body)) return true;
     if (/(?:<\/?lb-process\b|\blb-xnai-(?:editing|gen)\b|\bLightBoard\s+Backend\b|\b(?:positive|negative)\s+prompt\b|\b(?:sampler|cfg\s*scale|steps|seed|checkpoint|lora|vae)\s*:|\btranslate\s+(?:the\s+following|to\b)|(?:오직\s*)?(?:json|xml)\s*만\s*(?:출력|반환|응답)|\b(?:json|xml)\s+only\b)/i.test(body)) return true;
     if (body.length > 1800 && /(?:Response template|Narration Principles|Content Policy|Character Information|Basic Information|Long-Term Memory Archive)/i.test(body)) return true;
@@ -41929,12 +41930,18 @@ const MemorySuiteHealthRecovery = (() => {
     // Provenance distinguishes chat input from appended prompt rows within the
     // same turn. An ID on an older, completed turn must not outrank a new user.
     const explicit = candidate => ['explicit_wrapper','inline_wrapper'].includes(candidate.source) ? 1 : 0;
-    const boundaries=[];let lastAssistant=-1;
+    const hasAnyProvenance = normalized.some(hasFlashbackChatProvenance);
+    const boundaries=[], provenanceBoundaries=[];
+    let lastAssistant=-1, lastProvenanceAssistant=-1;
     for(let i=0;i<normalized.length;i++){
       boundaries[i]=lastAssistant;
-      if(i!==terminalPrefillIndex && /^(?:assistant|char)$/i.test(flashbackCurrentTurnRole(normalized[i])||''))lastAssistant=i;
+      provenanceBoundaries[i]=lastProvenanceAssistant;
+      if(i!==terminalPrefillIndex && /^(?:assistant|char)$/i.test(flashbackCurrentTurnRole(normalized[i])||'')){
+        lastAssistant=i;
+        if(hasFlashbackChatProvenance(normalized[i]))lastProvenanceAssistant=i;
+      }
     }
-    const boundary = candidate => boundaries[candidate.start] ?? -1;
+    const boundary = candidate => (hasAnyProvenance ? provenanceBoundaries[candidate.start] : boundaries[candidate.start]) ?? -1;
     const authority = candidate => candidate.source==='request_provenance_user' ? 1 : 0;
     candidates.sort((a,b)=>boundary(b)-boundary(a)||explicit(b)-explicit(a)||authority(b)-authority(a)||b.end-a.end||b.start-a.start);
     const selected=candidates[0],start=selected?.start??-1,end=selected?.end??-1,message=normalized[start]||null;
@@ -60733,8 +60740,27 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           targetWriteStarted = true;
           const saved = await saveScopeRecords(target.scope, rebound, settings, target.scope, { portableCopyFinalReadback: true });
           const worldline = await saveTurnWorldline(target.scope.scopeKey, reconciled.worldline);
+          const episodeSettings = await loadSettings();
+          const sourceResponseRecords = payload.records.filter(r => isResponseMemoryRecord(r) && !r.autoEpisode && !isResponseDerivedIndexRecord(r));
+          const sourceEpisodeRecords = payload.records.filter(r => isResponseDerivedIndexRecord(r));
+          const savedResponseRecords = saved.records.filter(r => isResponseMemoryRecord(r) && !r.autoEpisode && !isResponseDerivedIndexRecord(r));
+          const savedEpisodeRecords = saved.records.filter(r => isResponseDerivedIndexRecord(r));
+          const sourceEpisodeFresh = Boolean(
+            payload.sourceManifest?.episodeSourceDigest
+            && textValue(payload.sourceManifest.episodeSourceDigest) === episodeSourceDigestForRecords(sourceResponseRecords, episodeSettings)
+            && !missingEpisodeIndexForEligibleTurns(sourceResponseRecords, sourceEpisodeRecords, episodeSettings)
+          );
+          const restoredEpisodesIntact = (savedEpisodeRecords.length > 0 || sourceEpisodeFresh)
+            && !missingEpisodeIndexForEligibleTurns(savedResponseRecords, savedEpisodeRecords, episodeSettings);
+          const restoredEpisodeFields = restoredEpisodesIntact ? {
+            episodeSourceDigest: episodeSourceDigestForRecords(savedResponseRecords, episodeSettings),
+            episodeIndexedAt: textValue(payload.sourceManifest?.episodeIndexedAt) || copiedAt,
+            episodeCount: savedEpisodeRecords.length,
+            episodeChildCount: savedEpisodeRecords.reduce((sum, rec) => sum + (Array.isArray(rec.childIds) ? rec.childIds.length : Number(rec.childCount || 0)), 0)
+          } : {};
           const marked = await saveScopeManifest({
             ...saved.manifest,
+            ...restoredEpisodeFields,
             turnWorldlineLiveHash: worldline.liveHash,
             turnWorldlineRevision: worldline.revision,
             turnWorldlineBindingPolicyVersion: TURN_WORLDLINE_BINDING_POLICY_VERSION,
