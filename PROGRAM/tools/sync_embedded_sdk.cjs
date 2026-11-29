@@ -15,18 +15,24 @@ const selectedPlugin = pluginArgIndex >= 0 ? String(process.argv[pluginArgIndex 
 
 if(selectedPlugin&&!Object.hasOwn(STORAGE_VARIANTS,selectedPlugin))throw Error('storage_sdk_variant_unknown:'+selectedPlugin);
 const plannedWrites=[];
-for (const [name, {embedsCompute}] of Object.entries(STORAGE_VARIANTS)) {
+for (const [name, {embedsStorageSdk,embedsCompute}] of Object.entries(STORAGE_VARIANTS)) {
   if (selectedPlugin && name !== selectedPlugin) continue;
   const pluginPath = path.join(root, 'plugins', name);
   const original = fs.readFileSync(pluginPath, 'utf8');
   extractStorageSdk(original,name);
   const sdk=expectedStorageSdk(root,name,original);
-  if (!embeddedSdkPattern.test(original)) throw new Error(`embedded_sdk_block_not_found:${name}`);
-  let updated = original.replace(embeddedSdkPattern, sdk);
-  if (hostLineagePattern.test(updated)) updated = updated.replace(hostLineagePattern, hostLineageSdk);
-  else updated = updated.replace(embeddedSdkPattern, `${hostLineageSdk}\n\n${sdk}`);
+  let updated = original;
+  if (embedsStorageSdk !== false) {
+    if (!embeddedSdkPattern.test(original)) throw new Error(`embedded_sdk_block_not_found:${name}`);
+    updated = original.replace(embeddedSdkPattern, sdk);
+    if (hostLineagePattern.test(updated)) updated = updated.replace(hostLineagePattern, hostLineageSdk);
+    else updated = updated.replace(embeddedSdkPattern, `${hostLineageSdk}\n\n${sdk}`);
+    if ((updated.split(sdk).length - 1) !== 1) throw new Error(`embedded_sdk_sync_ambiguous:${name}`);
+  } else {
+    if (!hostLineagePattern.test(updated)) throw new Error(`embedded_host_lineage_not_found:${name}`);
+    updated = updated.replace(hostLineagePattern, hostLineageSdk);
+  }
   if ((updated.split(hostLineageSdk).length - 1) !== 1) throw new Error(`embedded_host_lineage_sync_ambiguous:${name}`);
-  if ((updated.split(sdk).length - 1) !== 1) throw new Error(`embedded_sdk_sync_ambiguous:${name}`);
   const computeMarkerCount = (updated.match(/\/\* LIBRARIAN SYSTEM COMPUTE SDK v/g) || []).length;
   if (embedsCompute) {
     if (computeMarkerCount === 0) {

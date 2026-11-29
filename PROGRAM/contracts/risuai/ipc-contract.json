@@ -79,6 +79,9 @@
         "hayaku_locator_continuity",
         "flashback_memory",
         "flashback_hayaku_bridge"
+      ],
+      "optionalExternalAllowedIPC": [
+        "araya"
       ]
     }
   }

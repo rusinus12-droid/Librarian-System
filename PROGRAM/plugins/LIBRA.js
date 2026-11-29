@@ -15379,7 +15379,7 @@ const memorySuiteLibraResolveKeyScope = async ({ key, currentScope, registry }) 
         .sort((a, b) => b.length - a.length);
       if (ids.some(id => tail === id || tail.startsWith(`${id}:`))) return { kind: 'scope', ...candidate };
     }
-    const match = tail.match(/^(.+?):(?:source-evidence:|source-edit-consent:|source-receipt:|source-receipt-head:|source-receipt-capture:|receipt-recovery:|person-span-inventory:|person-span-inventory-head:|micro-work:|micro-memory:|micro-memory-head:|micro-vector:|state-vector:|micro-state-admission:|memory-review:|manifest$|story-arc$|continuity-state$|memory:|vector:|work:|run:|predecessor:|predecessor-vector:|recall-catalog:|story-clock:|lens:|pending-live-boundaries:|canonical-variants:|canonical-job:|canonical-job-head:|canonical-adoption-transaction:|continuity-delta:|continuity-overrides:|candidate-work:|portable-restore-snapshot:|portable-restore-journal:|portable-import-journal:)/);
+    const match = tail.match(/^(.+?):(?:source-evidence:|source-edit-consent:|source-receipt:|source-receipt-head:|source-receipt-capture:|receipt-recovery:|person-span-inventory:|person-span-inventory-head:|micro-work:|micro-memory:|micro-memory-head:|micro-vector:|state-vector:|micro-state-admission:|memory-review:|manifest$|story-arc$|continuity-state$|memory:|vector:|work:|run:|predecessor:|predecessor-vector:|recall-catalog:|story-clock:|memory-settings-override:|lens:|pending-live-boundaries:|canonical-variants:|canonical-job:|canonical-job-head:|canonical-adoption-transaction:|continuity-delta:|continuity-overrides:|candidate-work:|portable-restore-snapshot:|portable-restore-journal:|portable-import-journal:)/);
     const scopeId = String(match?.[1] || '').trim();
     if (scopeId) return { kind: 'scope', scopeId, scopeKey: scopeId, aliases: [scopeId], label: scopeId };
     return { kind: 'scope', scopeAlias: tail };
@@ -15879,11 +15879,17 @@ async function memorySuiteLibraDiscoverGlobalScopes(input = {}) {
       && rows.some(row => row.space === 'local' && row.location === 'server' && !row.deleted)) pairedVectorKeys.add(key);
   }
   const vectorTransferLayout = value => {
-    const {keys,lengths,floatCount,byteLength} = value;
+    const {keys,lengths,floatCount,byteLength,encoding,scales} = value;
     if (!Array.isArray(keys) || !Array.isArray(lengths) || !keys.length || keys.length !== lengths.length
       || new Set(keys).size !== keys.length || keys.some(key => !str(key) || key === '__proto__')
       || lengths.some(n => !Number.isInteger(n) || n < 1 || n > 65536)
-      || lengths.reduce((sum,n) => sum+n,0) !== floatCount || floatCount*4 !== byteLength) return '';
+      || lengths.reduce((sum,n) => sum+n,0) !== floatCount) return '';
+    if (encoding === 'int8_base64_v1') {
+      if (!Array.isArray(scales) || scales.length !== keys.length || scales.some(s => !Number.isFinite(Number(s)) || Number(s) <= 0)) return '';
+      if (floatCount !== byteLength) return '';
+      return JSON.stringify([keys,lengths,'int8_base64_v1']);
+    }
+    if (floatCount*4 !== byteLength) return '';
     return JSON.stringify([keys,lengths]);
   };
   const vectorTransferProof = payload => {
@@ -15894,13 +15900,25 @@ async function memorySuiteLibraDiscoverGlobalScopes(input = {}) {
     try { binary = atob(payload.data); } catch (_) { return null; }
     if (binary.length !== payload.byteLength) return null;
     const bytes = Uint8Array.from(binary,char => char.charCodeAt(0));
-    const floats = new Float32Array(bytes.buffer), vectors = Object.create(null);
+    const vectors = Object.create(null);
     let offset = 0;
-    for (const [index,key] of payload.keys.entries()) {
-      const end = offset+payload.lengths[index];
-      const values = floats.subarray(offset,end);
-      if (!values.every(Number.isFinite) || !values.some(value => value !== 0)) return null;
-      vectors[key] = values; offset = end;
+    if (payload.encoding === 'int8_base64_v1') {
+      for (const [index,key] of payload.keys.entries()) {
+        const len = payload.lengths[index];
+        const scale = Number(payload.scales[index]);
+        const values = new Float32Array(len);
+        for (let i = 0; i < len; i += 1) values[i] = (bytes[offset + i] - 128) * scale;
+        if (!values.every(Number.isFinite) || !values.some(value => value !== 0)) return null;
+        vectors[key] = values; offset += len;
+      }
+    } else {
+      const floats = new Float32Array(bytes.buffer);
+      for (const [index,key] of payload.keys.entries()) {
+        const end = offset+payload.lengths[index];
+        const values = floats.subarray(offset,end);
+        if (!values.every(Number.isFinite) || !values.some(value => value !== 0)) return null;
+        vectors[key] = values; offset = end;
+      }
     }
     // Hash the native vector JSON a field at a time to bound temporary allocations.
     let hash = 2166136261, length = 0;
@@ -15918,7 +15936,7 @@ async function memorySuiteLibraDiscoverGlobalScopes(input = {}) {
     const digest = `${(Math.imul(hash ^ 31,16777619) >>> 0).toString(16).padStart(8,'0')}:${length+1}`;
     return digest === payload.vectorHash ? JSON.stringify([payload.storageKey,payload.profileId,layout]) : null;
   };
-  const families = /^(?:manifest$|story-arc$|continuity-state$|state-projection$|(?:state-projection-cache|source-evidence|source-edit-consent|source-receipt|source-receipt-head|source-receipt-capture|receipt-recovery|person-span-inventory|person-span-inventory-head|micro-work|micro-memory|micro-memory-head|micro-vector|state-vector|micro-state-admission|inherited-micro-state-admission|micro-handoff-archive|memory-review|memory|vector|work|run|predecessor|predecessor-vector|recall-catalog|story-clock|context-cutter|lens|evidence-link-index|lore-link-index|lore-link-mapping|pending-live-boundaries|canonical-variants|canonical-job|canonical-job-head|canonical-adoption-transaction|continuity-delta|continuity-overrides|candidate-work|portable-restore-snapshot|portable-restore-journal|portable-import-journal|entity-registry|entity-admission|manual-state-disposition|state-observation|state-pipeline-receipt|state-corrections|state-correction-meta|state-correction-commit|state-worldline-meta|state-replay-cache|state-replay-errors|state-tracking-journal|unified-migration|planner-narrative-direction|story-arc-migration|embedding-metadata-migration):)/;
+  const families = /^(?:manifest$|story-arc$|continuity-state$|state-projection$|(?:state-projection-cache|source-evidence|source-edit-consent|source-receipt|source-receipt-head|source-receipt-capture|receipt-recovery|person-span-inventory|person-span-inventory-head|micro-work|micro-memory|micro-memory-head|micro-vector|state-vector|micro-state-admission|inherited-micro-state-admission|micro-handoff-archive|memory-review|memory|vector|work|run|predecessor|predecessor-vector|recall-catalog|story-clock|context-cutter|memory-settings-override|lens|evidence-link-index|lore-link-index|lore-link-mapping|pending-live-boundaries|canonical-variants|canonical-job|canonical-job-head|canonical-adoption-transaction|continuity-delta|continuity-overrides|candidate-work|portable-restore-snapshot|portable-restore-journal|portable-import-journal|entity-registry|entity-admission|manual-state-disposition|state-observation|state-pipeline-receipt|state-corrections|state-correction-meta|state-correction-commit|state-worldline-meta|state-replay-cache|state-replay-errors|state-tracking-journal|unified-migration|planner-narrative-direction|story-arc-migration|embedding-metadata-migration):)/;
   for (const row of records) {
     if (['control','artifact'].includes(row.classification)) continue;
     const key = row.logicalKey, value = await parse(row);
@@ -19824,6 +19842,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   };
 
 
+  const isSyntheticUserMeta = value => /^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(text(value).trim());
+
   const isLikelyMetaUserMessage = (value) => {
     const body = text(value).trim();
     if (!body) return true;
@@ -20195,13 +20215,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const rawBody = rawCurrentTurnBody(message);
       const stripped = compact(stripLegacyResponseArtifacts(rawBody), 6000);
       if (!stripped || isBackstageUserPayload(rawBody) || isExternalMemoryInjectionPayload(rawBody)) continue;
-      if (isLikelyMetaUserMessage(stripped)) continue;
+      if (isLikelyMetaUserMessage(stripped) || isSyntheticUserMeta(rawBody)) continue;
       if (CurrentInputRequestKind.isModuleOnlyPrompt(stripped) || CurrentInputRequestKind.isHardAuxiliaryPrompt(stripped)) continue;
       legacyCandidates.push({ index: i, text: stripped, message });
       if (legacyCandidates.length >= 2) break;
     }
 
-    const allowLegacyTailFallback = !hasAnyProvenance && terminalPrefillIndex < 0 && legacyCandidates.length > 0;
+    const allowLegacyTailFallback = !hasAnyProvenance && legacyCandidates.length > 0;
     if (legacyCandidates.length === 1 || allowLegacyTailFallback) {
       const selected = legacyCandidates[0];
       return {
@@ -22982,10 +23002,231 @@ function summarizeAgentCbsTag(rawContent) {
       }
     };
   };
+  const EDIT_PROCESS_REGEX_TTL_MS = 60000;
+  const EDIT_PROCESS_MAX_PATTERN_CHARS = 2000;
+  const EDIT_PROCESS_MAX_INPUT_CHARS = 200000;
+  const editProcessCompiledCache = new Map();
+  const editProcessScopeCache = new Map();
+  const activeEditProcessState = { scopeKey: '', scripts: [], updatedAt: 0 };
+  const ragEditProcessScriptsMap = new WeakMap();
+
+  const evalLightCbs = (input, ctx = {}, depth = 0) => {
+    const str = String(input ?? '');
+    if (!str || depth > 16 || !str.includes('{{')) return str;
+    const chatVars = ctx.chatVars && typeof ctx.chatVars === 'object' ? ctx.chatVars : (ctx.chatVars = {});
+    const globalVars = ctx.globalVars && typeof ctx.globalVars === 'object' ? ctx.globalVars : {};
+    const evalSimple = expr => {
+      const inner = String(expr || '').trim();
+      if (!inner || /^(?:specialcomment|inlay)::/i.test(inner)) return `{{${inner}}}`;
+      const parts = inner.split('::');
+      const cmd = (parts[0] || '').trim().toLowerCase();
+      if (cmd === 'user') return String(ctx.personaName ?? ctx.userName ?? 'User');
+      if (cmd === 'char' || cmd === 'bot') return String(ctx.charName ?? ctx.characterName ?? 'Character');
+      if (cmd === 'chat_index') return String(ctx.chatIndex ?? 0);
+      if (cmd === 'getvar' || cmd === 'var') return String(chatVars[parts[1]] ?? 'null');
+      if (cmd === 'getglobalvar') return String(globalVars[parts[1]] ?? 'null');
+      if (cmd === 'setvar') { chatVars[parts[1]] = String(parts[2] ?? ''); return ''; }
+      if (cmd === 'equal') return String(evalLightCbs(parts[1] || '', ctx, depth + 1) === evalLightCbs(parts[2] || '', ctx, depth + 1));
+      if (cmd === 'greater_equal') return String(Number(evalLightCbs(parts[1] || '0', ctx, depth + 1)) >= Number(evalLightCbs(parts[2] || '0', ctx, depth + 1)));
+      if (cmd === 'or') return String(parts.slice(1).some(p => { const v = evalLightCbs(p, ctx, depth + 1); return v === 'true' || v === '1'; }));
+      return `{{${inner}}}`;
+    };
+    let out = '';
+    for (let i = 0; i < str.length;) {
+      const m = str.slice(i).match(/^\{\{#(if|when)(?:::|\s+)/i);
+      if (m) {
+        let bd = 1, p = i + 2;
+        while (p < str.length && bd > 0) {
+          if (str[p] === '{' && str[p + 1] === '{') { bd += 1; p += 2; }
+          else if (str[p] === '}' && str[p + 1] === '}') { bd -= 1; if (bd === 0) break; p += 2; }
+          else p += 1;
+        }
+        const closeTag = `{{/${m[1].toLowerCase()}}}`;
+        const endIdx = bd === 0 ? str.toLowerCase().indexOf(closeTag, p + 2) : -1;
+        if (bd === 0 && endIdx >= 0) {
+          const cond = str.slice(i + m[0].length, p);
+          const body = str.slice(p + 2, endIdx);
+          const val = evalLightCbs(cond, ctx, depth + 1).trim().toLowerCase();
+          if (val && val !== 'false' && val !== '0' && val !== 'null') {
+            out += evalLightCbs(body, ctx, depth + 1).replace(/^\r?\n|\r?\n$/g, '');
+          }
+          i = endIdx + closeTag.length;
+          continue;
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    for (let pass = 0; pass < 4 && out.includes('{{'); pass += 1) {
+      const next = out.replace(/\{\{([^{}]+)\}\}/g, (_, inner) => evalSimple(inner));
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  };
+
+  const normalizeEditProcessRegexEntry = entry => {
+    if (!entry || typeof entry !== 'object') return null;
+    const normalized = {
+      comment: String(entry.comment ?? ''),
+      in: String(entry.in ?? ''),
+      out: String(entry.out ?? ''),
+      type: String(entry.type ?? ''),
+      ableFlag: Boolean(entry.ableFlag),
+      flag: typeof entry.flag === 'string' ? entry.flag : ''
+    };
+    if (normalized.type !== 'editprocess' || !normalized.in || normalized.out.startsWith('@@')) return null;
+    return normalized;
+  };
+
+  const sortEditProcessScripts = list => {
+    if (!Array.isArray(list) || !list.length) return [];
+    const bucketOf = f => f.includes('<move_top>') ? 0 : (f.includes('<move_bottom>') ? 2 : 1);
+    const orderOf = f => { const m = /<order\s+(-?\d+)>/i.exec(f); return m ? Number(m[1]) : 0; };
+    const entries = [];
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const s = normalizeEditProcessRegexEntry(list[idx]);
+      if (!s) continue;
+      const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+      entries.push({ s, flagText, bucket: bucketOf(flagText), order: orderOf(flagText), idx });
+    }
+    entries.sort((a, b) => (a.bucket - b.bucket) || (b.order - a.order) || (a.idx - b.idx));
+    return entries.map(item => item.s);
+  };
+
+  const compileEditProcessFlags = entry => {
+    const flagText = entry?.ableFlag ? String(entry.flag || 'g') : 'g';
+    const meta = (flagText.includes('<ignore_case>') ? 'i' : '')
+      + (flagText.includes('<multiline>') ? 'm' : '')
+      + (flagText.includes('<dotall>') ? 's' : '')
+      + (flagText.includes('<global>') ? 'g' : '');
+    const cleanedFlags = flagText.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
+    let flags = Array.from(new Set((cleanedFlags + meta).split(''))).join('');
+    if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
+    return flags;
+  };
+
+  const getCompiledEditProcessRegex = (pattern, flags) => {
+    const cacheKey = `${flags}\u0000${pattern}`;
+    const hit = editProcessCompiledCache.get(cacheKey);
+    if (hit) return hit;
+    const compiled = new RegExp(pattern, flags);
+    if (editProcessCompiledCache.size >= 256) editProcessCompiledCache.delete(editProcessCompiledCache.keys().next().value);
+    editProcessCompiledCache.set(cacheKey, compiled);
+    return compiled;
+  };
+
+  const runEditProcessRegexScripts = (inputText, scripts, cbsFn = null) => {
+    let cur = String(inputText ?? '').replace(/\r\n/g, '\n');
+    if (!cur || !Array.isArray(scripts) || !scripts.length || cur.length > EDIT_PROCESS_MAX_INPUT_CHARS) return cur;
+    const sorted = sortEditProcessScripts(scripts);
+    for (const s of sorted) {
+      try {
+        const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+        const inPattern = (s.ableFlag && flagText.includes('<cbs>') && s.in.includes('{{') && typeof cbsFn === 'function')
+          ? String(cbsFn(s.in))
+          : s.in;
+        if (!inPattern || inPattern.length > EDIT_PROCESS_MAX_PATTERN_CHARS) continue;
+        const re = getCompiledEditProcessRegex(inPattern, compileEditProcessFlags(s));
+        re.lastIndex = 0;
+        if (!re.test(cur)) continue;
+        re.lastIndex = 0;
+        let rawOut = String(s.out ?? '').replace(/\\n/g, '\n');
+        if (flagText.includes('<no_end_nl>') && rawOut.endsWith('\n')) rawOut = rawOut.slice(0, -1);
+        cur = cur.replace(re, (...args) => {
+          const whole = args[0];
+          const hasGroups = args.length >= 4 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null && typeof args[args.length - 2] === 'string';
+          const groups = hasGroups ? args[args.length - 1] : null;
+          const inputStr = hasGroups ? args[args.length - 2] : args[args.length - 1];
+          const offset = hasGroups ? args[args.length - 3] : args[args.length - 2];
+          const caps = hasGroups ? args.slice(1, -3) : args.slice(1, -2);
+          const substituted = rawOut.replace(/\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g, (tok, gName, numStr) => {
+            if (tok === '$$') return '$';
+            if (tok === '$&') return whole;
+            if (tok === '$`') return typeof inputStr === 'string' ? inputStr.slice(0, offset) : '';
+            if (tok === "$'") return typeof inputStr === 'string' ? inputStr.slice(offset + whole.length) : '';
+            if (gName !== undefined) return groups && groups[gName] !== undefined ? String(groups[gName]) : '';
+            const n = parseInt(numStr, 10);
+            if (n === 0) return whole;
+            return (n >= 1 && n <= caps.length && caps[n - 1] !== undefined) ? String(caps[n - 1]) : '';
+          });
+          return (substituted.includes('{{') && typeof cbsFn === 'function') ? String(cbsFn(substituted)) : substituted;
+        });
+      } catch (_) {}
+    }
+    return cur;
+  };
+
+  const collectEditProcessScripts = (charObj = null, dbObj = null, chatObj = null, options = {}) => {
+    const scopeKey = String(options.scopeKey || charObj?.chaId || charObj?.id || '__default__');
+    const nowMs = Date.now();
+    const cached = !options.force ? editProcessScopeCache.get(scopeKey) : null;
+    if (cached && nowMs - cached.at < EDIT_PROCESS_REGEX_TTL_MS && !options.charObjChanged) {
+      if (options.useCache !== false) return cached.scripts;
+    }
+    const collected = [];
+    if (options.useCharRegex !== false && charObj && typeof charObj === 'object') {
+      const charScripts = Array.isArray(charObj.customscript)
+        ? charObj.customscript
+        : (Array.isArray(charObj.customScripts) ? charObj.customScripts : []);
+      for (const entry of charScripts) {
+        const normalized = normalizeEditProcessRegexEntry(entry);
+        if (normalized) collected.push(normalized);
+      }
+    }
+    if (options.useModuleRegex !== false && dbObj && typeof dbObj === 'object') {
+      const modulePools = [dbObj.modules, dbObj.installedModules, dbObj.customModules].filter(Array.isArray);
+      if (modulePools.length) {
+        const enabledIds = new Set([
+          ...(Array.isArray(dbObj.enabledModules) ? dbObj.enabledModules : []),
+          ...(Array.isArray(chatObj?.modules) ? chatObj.modules : []),
+          ...(Array.isArray(charObj?.modules) ? charObj.modules : [])
+        ].map(v => String(v || '').trim()).filter(Boolean));
+        const seenMod = new Set();
+        for (const pool of modulePools) {
+          for (const mod of pool) {
+            if (!mod || typeof mod !== 'object') continue;
+            const modId = String(mod.id || mod.name || mod.namespace || '').trim();
+            if (!modId || !enabledIds.has(modId) || seenMod.has(modId)) continue;
+            seenMod.add(modId);
+            const modScripts = Array.isArray(mod.regex) ? mod.regex : (Array.isArray(mod.customScripts) ? mod.customScripts : []);
+            for (const entry of modScripts) {
+              const normalized = normalizeEditProcessRegexEntry(entry);
+              if (normalized) collected.push(normalized);
+            }
+          }
+        }
+      }
+    }
+    const sorted = sortEditProcessScripts(collected);
+    if (editProcessScopeCache.size >= 32) editProcessScopeCache.delete(editProcessScopeCache.keys().next().value);
+    editProcessScopeCache.set(scopeKey, { scripts: sorted, at: nowMs });
+    return sorted;
+  };
+
+  const preprocessTextWithEditProcess = (inputText, scripts = [], cbsContext = null) => {
+    const raw = text(inputText || '');
+    if (!raw) return raw;
+    const ctx = cbsContext && typeof cbsContext === 'object' ? {
+      charName: cbsContext.characterName || cbsContext.charName || 'Character',
+      personaName: cbsContext.userName || cbsContext.personaName || 'User',
+      chatVars: cbsContext.chatVars || {},
+      globalVars: cbsContext.globalVars || {},
+      chatIndex: cbsContext.chatIndex ?? 0
+    } : {};
+    const cbsFn = s => (cbsContext && typeof renderAgentCbsMessages === 'function'
+      ? (renderAgentCbsMessages([{ role: 'system', content: String(s ?? '') }], cbsContext, { label: 'editprocess', debugLog: false })?.messages?.[0]?.content ?? evalLightCbs(s, ctx))
+      : evalLightCbs(s, ctx));
+    const afterCbs = raw.includes('{{') ? String(cbsFn(raw)) : raw;
+    return Array.isArray(scripts) && scripts.length ? runEditProcessRegexScripts(afterCbs, scripts, cbsFn) : afterCbs;
+  };
+
   const ragCbsRenderCache = new WeakMap();
   const renderRagCbsText = (value, cbsContext, label = 'RAG') => {
     const raw = text(value || '');
-    if (!cbsContext || !raw.includes('{{')) return raw;
+    if (!cbsContext) return raw;
+    const epScripts = ragEditProcessScriptsMap.get(cbsContext) || [];
+    if (!raw.includes('{{') && !epScripts.length) return raw;
     let bucket = ragCbsRenderCache.get(cbsContext);
     if (!bucket) {
       bucket = new Map();
@@ -22993,8 +23234,14 @@ function summarizeAgentCbsTag(rawContent) {
     } else if (bucket.has(raw)) {
       return bucket.get(raw);
     }
-    const rendered = renderAgentCbsMessages([{ role: 'system', content: raw }], cbsContext, { label, debugLog: Runtime.settings?.debugLog === true });
-    const out = rendered.messages?.[0]?.content ?? raw;
+    const rendered = raw.includes('{{')
+      ? renderAgentCbsMessages([{ role: 'system', content: raw }], cbsContext, { label, debugLog: Runtime.settings?.debugLog === true })
+      : null;
+    let out = rendered?.messages?.[0]?.content ?? raw;
+    if (epScripts.length) {
+      const cbsFn = s => renderAgentCbsMessages([{ role: 'system', content: String(s ?? '') }], cbsContext, { label: `${label}:ep`, debugLog: false })?.messages?.[0]?.content ?? evalLightCbs(s);
+      out = runEditProcessRegexScripts(out, epScripts, cbsFn);
+    }
     if (bucket.size >= 256) bucket.delete(bucket.keys().next().value);
     bucket.set(raw, out);
     return out;
@@ -23319,6 +23566,14 @@ function summarizeAgentCbsTag(rawContent) {
     const currentTurnResolution = seedRecent?.currentTurnResolution?.text ? seedRecent.currentTurnResolution : resolveCurrentTurnEvidence(requestMessages);
     const actualChatContext = await loadActualChatContextForRag(character, chatInfo, requestMessages, currentTurnResolution, persona, settings.debugLog);
     const cbsContext = buildAgentCbsContext({ character, db, persona, currentChatContext: chatInfo, chatContext: actualChatContext });
+    const editProcessScripts = collectEditProcessScripts(character, db, chatInfo?.chat, {
+      scopeKey: String(character?.chaId || character?.id || '__default__'),
+      useCache: false
+    });
+    if (editProcessScripts.length) ragEditProcessScriptsMap.set(cbsContext, editProcessScripts);
+    activeEditProcessState.scopeKey = String(character?.chaId || character?.id || '');
+    activeEditProcessState.scripts = editProcessScripts;
+    activeEditProcessState.updatedAt = Date.now();
     const authorNote = resolveCurrentChatAuthorNote(chatInfo.chat, cbsContext);
     const candidates = collectRisuLorebookCandidates(character, db, chatInfo.chat, persona, {
       selectedModuleLoreIds: settings.selectedModuleLoreIds,
@@ -26849,7 +27104,10 @@ function summarizeAgentCbsTag(rawContent) {
 
   const normalizeRequestType = (type) => text(type || '').trim().toLowerCase();
 
-  const isMainNarrativeRequest = (type) => normalizeRequestType(type) === 'model';
+  const isMainNarrativeRequest = (type) => {
+    const norm = normalizeRequestType(type);
+    return norm === 'model' || norm === 'main';
+  };
 
 
   const responseBodyToText = async (response, onChunk = null) => {
@@ -27979,11 +28237,11 @@ function summarizeAgentCbsTag(rawContent) {
       if (plainText) { out += plainText; sawDelta = true; }
       const candidateParts = obj.candidates?.[0]?.content?.parts || obj.candidates?.[0]?.content?.Parts || [];
       if (Array.isArray(candidateParts) && candidateParts.length) {
-        const chunk = candidateParts.map(part => text(part?.text || '')).join('');
+        const chunk = candidateParts.filter(part => part?.thought !== true).map(part => text(part?.text || '')).join('');
         if (chunk) { out += chunk; sawDelta = true; }
       }
       if (Array.isArray(obj.content) && obj.content.length) {
-        const chunk = obj.content.map(block => text(block?.text || '')).join('');
+        const chunk = obj.content.filter(block => block?.type !== 'thinking' && block?.type !== 'redacted_thinking').map(block => text(block?.text || '')).join('');
         if (chunk && !sawDelta) out += chunk;
       }
       if (obj?.delta?.type === 'input_json_delta') toolJson += text(obj.delta.partial_json || '');
@@ -35896,6 +36154,11 @@ function createLibraReadonlySourceContext(owner) {
     const LOCAL_VECTOR_REF_SCHEMA = 'libra.local_vector_ref.v1';
     const LOCAL_VECTOR_STORAGE_MODE = 'safe_local_float32_v1';
     const PLUGIN_VECTOR_STORAGE_MODE = 'plugin_float32_base64_v1';
+    const PLUGIN_VECTOR_STORAGE_MODE_INT8 = 'plugin_int8_base64_v1';
+    const isCurrentPortableVectorStorageMode = mode => mode === PLUGIN_VECTOR_STORAGE_MODE || mode === PLUGIN_VECTOR_STORAGE_MODE_INT8;
+    const LIBRA_CUT_VAR = 'libra_cut';
+    const LLM_CIRCUIT_FAILURE_THRESHOLD = 2;
+    const LLM_CIRCUIT_COOLDOWN_MS = 180000;
     const PORTABLE_VECTOR_PAYLOAD_FIELD = 'portableVectorPayload';
     const EMBEDDING_VECTOR_MIGRATION_SCHEMA = 'libra.embedding_vector_migration.v1';
     const EMBEDDING_VECTOR_MIGRATION_MARKER_SCHEMA = 'libra.embedding_vector_migration_marker.v1';
@@ -36078,7 +36341,8 @@ function createLibraReadonlySourceContext(owner) {
       contextCutterTrimPercent: 30,
       contextCutterPreserveMessages: 6,
       contextCutterOnlyMemorized: true,
-      contextCutterTokenizer: 'tiktoken'
+      contextCutterTokenizer: 'tiktoken',
+      canonicalVectorQuantization: 'int8'
     });
     const DEFAULT_EMBEDDING = Object.freeze({
       enabled: true,
@@ -36106,7 +36370,13 @@ function createLibraReadonlySourceContext(owner) {
 
     const state = {
       settings: null,
+      chatSettingsOverrides: new Map(),
+      llmCircuitBreakers: new Map(),
       contextCutterStates: new Map(),
+      contextCutterActiveCut: new Map(),
+      contextCutterCurrentScopeKey: '',
+      contextCutterCutMode: null,
+      contextCutterCutWritten: new Map(),
       embeddingSettings: null,
       embeddingMigrated: false,
       embeddingRebuild: null,
@@ -37743,7 +38013,37 @@ function createLibraReadonlySourceContext(owner) {
       return value;
     };
 
-    const packProjectionForLocalStorage = (storageKey, record) => {
+    const resolveCanonicalVectorQuantization = (options = {}) => {
+      const explicit = string(options?.quantization || state.settings?.canonicalVectorQuantization || DEFAULT_SETTINGS.canonicalVectorQuantization || 'int8').toLowerCase();
+      return explicit === 'float32' ? 'float32' : 'int8';
+    };
+
+    const quantizeCanonicalVectorRowsInt8 = vectorRows => {
+      const floatCount = vectorRows.reduce((sum, row) => sum + row.vector.length, 0);
+      const q8Bytes = new Uint8Array(floatCount);
+      const scales = [];
+      const reconstructed = new Float32Array(floatCount);
+      let offset = 0;
+      for (const row of vectorRows) {
+        const vec = row.vector;
+        let maxAbs = 0;
+        for (let i = 0; i < vec.length; i += 1) {
+          const av = Math.abs(vec[i]);
+          if (av > maxAbs) maxAbs = av;
+        }
+        const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+        scales.push(scale);
+        for (let i = 0; i < vec.length; i += 1) {
+          const q = Math.max(1, Math.min(255, Math.round(vec[i] / scale) + 128));
+          q8Bytes[offset + i] = q;
+          reconstructed[offset + i] = (q - 128) * scale;
+        }
+        offset += vec.length;
+      }
+      return { bytes: q8Bytes, scales, reconstructed, floatCount };
+    };
+
+    const packProjectionForLocalStorage = (storageKey, record, options = {}) => {
       const sourceEntries = asObject(record?.entries);
       const vectorRows = Object.entries(sourceEntries)
         .filter(([, entry]) => Array.isArray(entry?.vector) && entry.vector.length)
@@ -37752,13 +38052,24 @@ function createLibraReadonlySourceContext(owner) {
       const keys = vectorRows.map(row => row.keyName);
       const lengths = vectorRows.map(row => row.vector.length);
       const floatCount = lengths.reduce((sum, length) => sum + length, 0);
-      const floats = new Float32Array(floatCount);
-      let offset = 0;
-      for (const row of vectorRows) {
-        floats.set(row.vector, offset);
-        offset += row.vector.length;
+      const quantization = resolveCanonicalVectorQuantization(options);
+      let bytes;
+      let floats;
+      let scales = null;
+      if (quantization === 'int8') {
+        const quantized = quantizeCanonicalVectorRowsInt8(vectorRows);
+        bytes = quantized.bytes;
+        floats = quantized.reconstructed;
+        scales = quantized.scales;
+      } else {
+        floats = new Float32Array(floatCount);
+        let offset = 0;
+        for (const row of vectorRows) {
+          floats.set(row.vector, offset);
+          offset += row.vector.length;
+        }
+        bytes = new Uint8Array(floats.buffer);
       }
-      const bytes = new Uint8Array(floats.buffer);
       const canonicalFloat32Vectors = {};
       let canonicalOffset = 0;
       keys.forEach((keyName, index) => {
@@ -37767,11 +38078,13 @@ function createLibraReadonlySourceContext(owner) {
         canonicalOffset += length;
       });
       const localKey = localVectorPayloadKey(storageKey);
+      const storageMode = quantization === 'int8' ? PLUGIN_VECTOR_STORAGE_MODE_INT8 : PLUGIN_VECTOR_STORAGE_MODE;
       const payload = {
         schema: LOCAL_VECTOR_PAYLOAD_SCHEMA,
         localKey,
         storageKey: String(storageKey || ''),
         profileId: string(record?.profileId || ''),
+        ...(quantization === 'int8' ? { encoding: 'int8_base64_v1', scales } : {}),
         vectorHash: digest(canonicalFloat32Vectors),
         sourceVectorHash: string(record?.vectorHash || ''),
         keys,
@@ -37786,6 +38099,7 @@ function createLibraReadonlySourceContext(owner) {
         localKey,
         storageKey: String(storageKey || ''),
         vectorHash: payload.vectorHash,
+        ...(quantization === 'int8' ? { encoding: 'int8_base64_v1' } : {}),
         keys,
         lengths,
         floatCount,
@@ -37804,7 +38118,7 @@ function createLibraReadonlySourceContext(owner) {
         // read cache for the same payload.
         [PORTABLE_VECTOR_PAYLOAD_FIELD]: payload,
         localVectorRef,
-        vectorStorageMode: PLUGIN_VECTOR_STORAGE_MODE,
+        vectorStorageMode: storageMode,
         vectorPayloadPortable: true,
         vectorPayloadLocal: false
       };
@@ -37817,20 +38131,44 @@ function createLibraReadonlySourceContext(owner) {
       const lengths = asArray(payload.lengths).map(item => Math.max(0, Number(item) || 0));
       if (!keys.length || keys.length !== lengths.length || new Set(keys).size !== keys.length || lengths.some(n => !Number.isInteger(n) || n < 1 || n > 65536)) throw new Error('LIBRA local vector payload index is invalid.');
       const bytes = libraBase64ToBytes(payload.data || '');
-      const expectedBytes = lengths.reduce((sum, length) => sum + length, 0) * 4;
-      if (bytes.byteLength !== expectedBytes || (Number(payload.byteLength || 0) && Number(payload.byteLength) !== expectedBytes)) {
-        throw new Error(`LIBRA local vector payload byte length mismatch: expected ${expectedBytes}, received ${bytes.byteLength}`);
-      }
-      const aligned = new Uint8Array(bytes.byteLength);
-      aligned.set(bytes);
-      const floats = new Float32Array(aligned.buffer);
+      const totalFloats = lengths.reduce((sum, length) => sum + length, 0);
+      const isInt8 = payload.encoding === 'int8_base64_v1';
       const vectors = {};
-      let offset = 0;
-      keys.forEach((keyName, index) => {
-        const length = lengths[index];
-        vectors[keyName] = MemorySuiteExecutionContract.vector(Array.from(floats.subarray(offset, offset + length)));
-        offset += length;
-      });
+      if (isInt8) {
+        const scales = asArray(payload.scales).map(Number);
+        if (scales.length !== keys.length || scales.some(s => !Number.isFinite(s) || s <= 0)) {
+          throw new Error('LIBRA local vector payload scales are invalid.');
+        }
+        const expectedBytes = totalFloats;
+        if (bytes.byteLength !== expectedBytes || (Number(payload.byteLength || 0) && Number(payload.byteLength) !== expectedBytes)) {
+          throw new Error(`LIBRA local vector payload byte length mismatch: expected ${expectedBytes}, received ${bytes.byteLength}`);
+        }
+        const reconstructed = new Float32Array(totalFloats);
+        let offset = 0;
+        keys.forEach((keyName, index) => {
+          const length = lengths[index];
+          const scale = scales[index];
+          for (let i = 0; i < length; i += 1) {
+            reconstructed[offset + i] = (bytes[offset + i] - 128) * scale;
+          }
+          vectors[keyName] = MemorySuiteExecutionContract.vector(Array.from(reconstructed.subarray(offset, offset + length)));
+          offset += length;
+        });
+      } else {
+        const expectedBytes = totalFloats * 4;
+        if (bytes.byteLength !== expectedBytes || (Number(payload.byteLength || 0) && Number(payload.byteLength) !== expectedBytes)) {
+          throw new Error(`LIBRA local vector payload byte length mismatch: expected ${expectedBytes}, received ${bytes.byteLength}`);
+        }
+        const aligned = new Uint8Array(bytes.byteLength);
+        aligned.set(bytes);
+        const floats = new Float32Array(aligned.buffer);
+        let offset = 0;
+        keys.forEach((keyName, index) => {
+          const length = lengths[index];
+          vectors[keyName] = MemorySuiteExecutionContract.vector(Array.from(floats.subarray(offset, offset + length)));
+          offset += length;
+        });
+      }
       const expectedHash = string(ref?.vectorHash || payload.vectorHash || '');
       const actualHash = digest(vectors);
       if (expectedHash && actualHash !== expectedHash) throw new Error('LIBRA local vector payload digest mismatch.');
@@ -38599,6 +38937,7 @@ function createLibraReadonlySourceContext(owner) {
       storyArc: scope => `${PREFIX}:scope:${scope.scopeKey}:story-arc`,
       storyClock: scope => `${PREFIX}:scope:${scope.scopeKey}:story-clock:v1`,
       contextCutter: scope => `${PREFIX}:scope:${scope.scopeKey}:context-cutter:v1`,
+      memorySettingsOverride: scope => `${PREFIX}:scope:${typeof scope === 'string' ? scope : scope.scopeKey}:memory-settings-override:v1`,
       continuityState: scope => `${PREFIX}:scope:${scope.scopeKey}:continuity-state`,
       canonicalVariantIndex: scope => `${PREFIX}:scope:${scope.scopeKey}:canonical-variants:v1`,
       canonicalJob: (scope, jobId) => `${PREFIX}:scope:${scope.scopeKey}:canonical-job:${String(jobId || '')}`,
@@ -40011,6 +40350,7 @@ function createLibraReadonlySourceContext(owner) {
         contextCutterPreserveMessages: Math.floor(clamp(source.contextCutterPreserveMessages, 2, 50, DEFAULT_SETTINGS.contextCutterPreserveMessages)),
         contextCutterOnlyMemorized: source.contextCutterOnlyMemorized !== false,
         contextCutterTokenizer: normalizeChoice(source.contextCutterTokenizer, ['tiktoken', 'claude', 'gemini', 'deepseek'], DEFAULT_SETTINGS.contextCutterTokenizer),
+        canonicalVectorQuantization: normalizeChoice(source.canonicalVectorQuantization, ['int8', 'float32'], DEFAULT_SETTINGS.canonicalVectorQuantization),
         recallSimilarityWeight: recallBlend.similarity,
         recallRecencyWeight: recallBlend.recency,
         autoCatchUpEnabled: true, // always on: missed 5-turn batches are always caught up; the toggle was removed
@@ -40178,7 +40518,7 @@ function createLibraReadonlySourceContext(owner) {
       const hasPayload = projectionHasVectorPayload(vectorRecord);
       const portablePayload = asObject(vectorRecord?.[PORTABLE_VECTOR_PAYLOAD_FIELD]);
       const alreadyPortable = portablePayload?.schema === LOCAL_VECTOR_PAYLOAD_SCHEMA
-        && string(vectorRecord?.vectorStorageMode || '') === PLUGIN_VECTOR_STORAGE_MODE;
+        && isCurrentPortableVectorStorageMode(string(vectorRecord?.vectorStorageMode || ''));
       const alreadyCurrent = string(vectorRecord?.configHash || '') === string(targetSignature || '') && alreadyPortable;
       if (alreadyCurrent) return { migrated: false, alreadyCurrent: true, reason: 'already_current', vectorKey, compatibility };
       if (!hasPayload) return { migrated: false, reason: 'vector_payload_unavailable', vectorKey, compatibility };
@@ -40215,7 +40555,7 @@ function createLibraReadonlySourceContext(owner) {
       const persistedPayload = asObject(persisted?.[PORTABLE_VECTOR_PAYLOAD_FIELD]);
       if (!persisted || string(persisted.configHash || '') !== string(targetSignature || '')
         || persistedPayload?.schema !== LOCAL_VECTOR_PAYLOAD_SCHEMA
-        || string(persisted.vectorStorageMode || '') !== PLUGIN_VECTOR_STORAGE_MODE) {
+        || !isCurrentPortableVectorStorageMode(string(persisted.vectorStorageMode || ''))) {
         throw new Error(`LIBRA legacy vector portable migration readback failed: ${vectorKey}`);
       }
       // Decode the durable pluginStorage payload once so a malformed write can never
@@ -40373,7 +40713,7 @@ function createLibraReadonlySourceContext(owner) {
               && storedSpace.compatible
               && string(storedRecord.configHash || '') === targetSignature
               && storedPortable?.schema === LOCAL_VECTOR_PAYLOAD_SCHEMA
-              && string(storedRecord.vectorStorageMode || '') === PLUGIN_VECTOR_STORAGE_MODE) {
+              && isCurrentPortableVectorStorageMode(string(storedRecord.vectorStorageMode || ''))) {
               summary.alreadyCurrent += 1;
               continue;
             }
@@ -40656,6 +40996,111 @@ function createLibraReadonlySourceContext(owner) {
         throw error;
       }
     });
+
+    const normalizeScopeKeyString = value => string(typeof value === 'string' ? value : value?.scopeKey || '').trim();
+    const computeSparseMemorySettingsDiff = (patch, baseSettings) => {
+      const base = normalizeSettings(baseSettings || DEFAULT_SETTINGS);
+      const merged = normalizeSettings({ ...base, ...asObject(patch) });
+      const sparse = {};
+      for (const [k, v] of Object.entries(merged)) {
+        if (k === 'memoryEngine' || k === 'librarianPolicyVersion') continue;
+        if (stableReferenceJson(v) !== stableReferenceJson(base[k])) sparse[k] = v;
+      }
+      return sparse;
+    };
+    const loadChatMemorySettingsOverride = async (scopeOrKey, options = {}) => {
+      const scopeKey = normalizeScopeKeyString(scopeOrKey);
+      if (!scopeKey) return {};
+      if (options.force !== true && state.chatSettingsOverrides.has(scopeKey)) {
+        return clone(state.chatSettingsOverrides.get(scopeKey));
+      }
+      const raw = await storage.getJson(key.memorySettingsOverride(scopeKey), null).catch(() => null);
+      const sparse = raw && typeof raw === 'object' && !Array.isArray(raw) && isPlainObject(raw.overrides)
+        ? clone(raw.overrides)
+        : (isPlainObject(raw) ? clone(raw) : {});
+      state.chatSettingsOverrides.set(scopeKey, sparse);
+      return clone(sparse);
+    };
+    const loadEffectiveMemorySettings = async (scopeOrKey, options = {}) => {
+      const base = options.baseSettings ? normalizeSettings(options.baseSettings) : await loadMemorySettings(options);
+      const scopeKey = normalizeScopeKeyString(scopeOrKey);
+      if (!scopeKey) return base;
+      const override = await loadChatMemorySettingsOverride(scopeKey, options);
+      if (!override || !Object.keys(override).length) return base;
+      return normalizeSettings({ ...base, ...override });
+    };
+    const saveChatMemorySettingsOverride = async (scopeOrKey, patch = {}) => {
+      const scopeKey = normalizeScopeKeyString(scopeOrKey);
+      if (!scopeKey) throw new Error('LIBRA_CHAT_OVERRIDE_SCOPE_REQUIRED');
+      const base = await loadMemorySettings();
+      const existing = await loadChatMemorySettingsOverride(scopeKey);
+      const sparse = computeSparseMemorySettingsDiff({ ...existing, ...asObject(patch) }, base);
+      state.chatSettingsOverrides.set(scopeKey, sparse);
+      const storageKey = key.memorySettingsOverride(scopeKey);
+      if (!Object.keys(sparse).length) {
+        await storage.remove(storageKey).catch(() => false);
+      } else {
+        await storage.setJson(storageKey, {
+          schema: 'libra.chat_settings_override.v1',
+          scopeKey,
+          overrides: sparse,
+          updatedAt: nowIso()
+        });
+      }
+      return await loadEffectiveMemorySettings(scopeKey, { baseSettings: base });
+    };
+    const clearChatMemorySettingsOverride = async scopeOrKey => {
+      const scopeKey = normalizeScopeKeyString(scopeOrKey);
+      if (!scopeKey) return false;
+      state.chatSettingsOverrides.delete(scopeKey);
+      await storage.remove(key.memorySettingsOverride(scopeKey)).catch(() => false);
+      return true;
+    };
+
+    const llmCircuitKey = (scopeOrKey, lane = 'default') => `${normalizeScopeKeyString(scopeOrKey) || 'global'}:${string(lane || 'default')}`;
+    const getLlmCircuitState = (scopeOrKey, lane = 'default') => {
+      const k = llmCircuitKey(scopeOrKey, lane);
+      const entry = state.llmCircuitBreakers.get(k);
+      if (!entry) return { key: k, failStreak: 0, pausedUntil: 0, open: false, lastErrorCode: '', openedAt: 0, cooldownMs: LLM_CIRCUIT_COOLDOWN_MS };
+      const open = Number(entry.pausedUntil || 0) > Date.now();
+      return { key: k, ...entry, open };
+    };
+    const isLlmCircuitOpen = (scopeOrKey, lane = 'default') => getLlmCircuitState(scopeOrKey, lane).open;
+    const recordLlmCircuitSuccess = (scopeOrKey, lane = 'default') => {
+      const k = llmCircuitKey(scopeOrKey, lane);
+      state.llmCircuitBreakers.set(k, { failStreak: 0, pausedUntil: 0, lastErrorCode: '', openedAt: 0, cooldownMs: LLM_CIRCUIT_COOLDOWN_MS });
+    };
+    const recordLlmCircuitFailure = (scopeOrKey, lane = 'default', error = null, options = {}) => {
+      const k = llmCircuitKey(scopeOrKey, lane);
+      const prev = state.llmCircuitBreakers.get(k) || { failStreak: 0, pausedUntil: 0, lastErrorCode: '', openedAt: 0, cooldownMs: LLM_CIRCUIT_COOLDOWN_MS };
+      const threshold = Math.max(1, Number(options.threshold || LLM_CIRCUIT_FAILURE_THRESHOLD) || LLM_CIRCUIT_FAILURE_THRESHOLD);
+      const cooldownMs = Math.max(1000, Number(options.cooldownMs || LLM_CIRCUIT_COOLDOWN_MS) || LLM_CIRCUIT_COOLDOWN_MS);
+      const failStreak = Number(prev.failStreak || 0) + 1;
+      const now = Date.now();
+      const tripped = failStreak >= threshold;
+      const next = {
+        failStreak,
+        pausedUntil: tripped ? now + cooldownMs : 0,
+        lastErrorCode: compact(string(error?.code || error?.reason || error?.message || 'provider_failed'), 120),
+        openedAt: tripped ? now : 0,
+        cooldownMs
+      };
+      state.llmCircuitBreakers.set(k, next);
+      return { key: k, ...next, open: tripped };
+    };
+    const resetLlmCircuitBreaker = (scopeOrKey, lane = 'default') => {
+      if (!scopeOrKey && !lane) {
+        state.llmCircuitBreakers.clear();
+        return true;
+      }
+      if (scopeOrKey && !lane) {
+        const prefix = `${normalizeScopeKeyString(scopeOrKey)}:`;
+        for (const k of [...state.llmCircuitBreakers.keys()]) if (k.startsWith(prefix)) state.llmCircuitBreakers.delete(k);
+        return true;
+      }
+      state.llmCircuitBreakers.delete(llmCircuitKey(scopeOrKey, lane));
+      return true;
+    };
 
     const listPerformancePresets = () => [
       ...Object.entries(PERFORMANCE_PRESETS).map(([idValue, values]) => ({
@@ -41143,7 +41588,7 @@ function createLibraReadonlySourceContext(owner) {
   // Illustration payloads are presentation, never a narrative revision. Keep
   // non-image text inside the tag and all unrelated markup byte-for-byte.
   const stripIllustrationOnlyCarriers = value => memorySuiteProjectSourceTags(value, 'libra');
-    const cleanMessageText = (role, value) => {
+    const cleanMessageText = (role, value, options = null) => {
       const item = value?.msg && typeof value.msg === 'object' ? value.msg : value;
       const raw = contentToText(item?.data ?? item?.content ?? item?.text ?? item?.message ?? item?.mes ?? '');
       const explicit=memorySuiteCanonicalSource(raw,'libra');if(explicit!==null)return explicit;
@@ -41155,9 +41600,14 @@ function createLibraReadonlySourceContext(owner) {
         .replace(/<img\b[^>]*>[\s\S]*?<\/img>/gi, '')
         .replace(/<img\b[^>]*\/?\s*>/gi, '')
         .replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc>/gi, '')
-        .replace(/\[LIBRA (?:장기기억|LONG-TERM MEMORY)[\s\S]*$/gi, '')
-        .trim();
-      return body;
+        .replace(/\[LIBRA (?:장기기억|LONG-TERM MEMORY)[\s\S]*$/gi, '');
+      const epScripts = Array.isArray(options?.editProcessScripts)
+        ? options.editProcessScripts
+        : (activeEditProcessState?.scripts?.length && options?.skipEditProcess !== true ? activeEditProcessState.scripts : []);
+      if (epScripts.length) {
+        body = runEditProcessRegexScripts(body, epScripts, s => evalLightCbs(s, options?.cbsCtx || {}));
+      }
+      return body.trim();
     };
 
     const NON_UNIQUE_HOST_MEMO_RE = /^(?:newchat|firstmessage|first_message|greeting|main|mainprompt|jailbreak|globalnote|authornote|description|persona|lorebook|memory|inlay|posteverything|prompt|system|user|assistant|char|bot|chat|example|example_dialogue)$/i;
@@ -48851,9 +49301,43 @@ function createLibraReadonlySourceContext(owner) {
   const axisFor = domain => ({ character: 'characters', characters: 'characters', relationship: 'relationships', relationships: 'relationships',
     world: 'world', narrative: 'narrative', event: 'narrative', chronology: 'narrative' })[domain] || 'narrative';
 
-  const stateRows = head => {
+  const TRANSIENT_HOOK_RE = /(?:잠시|잠깐|대기|기다림|기다리|신호|따라가|따라오|선택지|직후|곧바로|방금|wait(?:ing)?\s+for|signal|follow\s+(?:him|her|them)|immediate\s+choice)/i;
+  const DURABLE_HOOK_RE = /(?:약속|계약|맹세|비밀|단서|마감|시험|임무|퀘스트|복수|수사|의뢰|목표|위협|저주|promise|contract|vow|secret|clue|deadline|exam|quest|mission|oath)/i;
+
+  const isStaleTransientHook = (entity, head) => {
+    const label = [entity?.title, entity?.summary, entity?.description, entity?.text].filter(Boolean).join(' ');
+    if (!label || !TRANSIENT_HOOK_RE.test(label) || DURABLE_HOOK_RE.test(label)) return false;
+    const throughTurn = Number(head?.throughTurn || 0);
+    const refTurn = Number(entity?.lastTurn || entity?.firstTurn || entity?.evidence?.turn || 0);
+    return throughTurn > 0 && refTurn > 0 && (throughTurn - refTurn) >= 3;
+  };
+
+  const computeStoryClockDecay = (rowTurn, storyClock) => {
+    if (!storyClock || typeof storyClock !== 'object') return 0;
+    const curTurn = Number(storyClock.currentTurn);
+    if (!Number.isFinite(curTurn)) return 0;
+    const t = Number(rowTurn || 0);
+    const turnGap = Math.max(0, curTurn - (Number.isFinite(t) ? t : 0));
+    const orderScore = 1 / Math.sqrt(1 + turnGap / 120);
+    const curDay = Number(storyClock.currentStoryDay);
+    const mapObj = storyClock.daysByTurn;
+    const rowDayRaw = mapObj instanceof Map ? mapObj.get(t) : (mapObj && typeof mapObj === 'object' ? mapObj[t] : undefined);
+    const rowDay = Number(rowDayRaw);
+    if (Number.isFinite(curDay) && Number.isFinite(rowDay)) {
+      const dayGap = Math.max(0, curDay - rowDay);
+      const storyScore = 1 / Math.sqrt(1 + dayGap / 15);
+      return 0.8 * storyScore + 0.2 * orderScore;
+    }
+    return orderScore;
+  };
+
+  const stateRows = (head, options = {}) => {
     const rows = [];
     if (!head) return rows;
+    const includeClosed = options?.includeClosed === true;
+    const closedLifecycleIds = includeClosed
+      ? new Set()
+      : new Set(array(head.narrative?.closedThreads).map(t => t?.lifecycleId || t?.id).filter(Boolean));
     const names = new Map(axes.slice(0, 3).flatMap(axis => array(head[axis])).filter(row => row.id && row.name).map(row => [row.id, row.name]));
     const display = value => Array.isArray(value) ? value.map(display) : value && typeof value === 'object'
       ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, display(item)])) : names.get(value) || value;
@@ -48876,6 +49360,18 @@ function createLibraReadonlySourceContext(owner) {
       : Array.isArray(value) ? value.some(unresolved) : value && typeof value === 'object' ? Object.values(value).some(unresolved) : false;
     const add = (axis, entity, index, parentGroup = '') => {
       if (!entity || typeof entity !== 'object') return;
+      if (!includeClosed && axis === 'narrative') {
+        const entityStatus = String(entity.status || '').toLowerCase();
+        if (parentGroup === 'locks' && (entityStatus === 'released' || entityStatus === 'resolved' || entityStatus === 'closed')) return;
+        if (parentGroup === 'threads') {
+          if (entity.lifecycleId && closedLifecycleIds.has(entity.lifecycleId)) return;
+          if ((entityStatus === 'resolved' || entityStatus === 'closed')
+            && (options?.pruneResolvedHooks === true || (Number(head.throughTurn || 0) > 0 && Number(entity.resolvedTurn || 0) > 0 && (Number(head.throughTurn) - Number(entity.resolvedTurn)) >= 3))) {
+            return;
+          }
+          if (isStaleTransientHook(entity, head)) return;
+        }
+      }
       const name = String(entity.name || entity.label || entity.title || names.get(entity.subjectId) || labels[axis])
         + (axis === 'relationships' && entity.targetId ? ' → ' + (names.get(entity.targetId) || '대상') : '');
       const values = entity.state && typeof entity.state === 'object' ? entity.state : entity;
@@ -48908,6 +49404,7 @@ function createLibraReadonlySourceContext(owner) {
     if (head.narrative) {
       for (const [field, value] of Object.entries(head.narrative)) {
         if (metadata.has(field)) continue;
+        if (!includeClosed && (field === 'closedThreads' || field === 'resolvedArcs')) continue;
         if (Array.isArray(value)) value.forEach((entity, index) => add('narrative', typeof entity === 'object' ? entity : { [field]: entity }, field + index, field));
         else if (typeof value === 'string' && !/^(schema|status|updatedAt|worldlineId)$/.test(field)) add('narrative', { [field]: value }, field, field);
       }
@@ -48918,10 +49415,11 @@ function createLibraReadonlySourceContext(owner) {
   // `scene` is an optional second, weighted query ({ query, weight, semanticScores }). The two
   // queries' matching refs are fused by weighted reciprocal rank; refs that match neither keep
   // the current query's order after them. Without a scene the ranking is the single-query one.
-  const rankCatalog = (refs, query, state = [], limit = 16, { entities = [], semanticScores = new Map(), scene = null } = {}) => {
+  const rankCatalog = (refs, query, state = [], limit = 16, { entities = [], semanticScores = new Map(), scene = null, storyClock = null } = {}) => {
     const evidenceIds = new Set(state.map(row => row.evidence?.memoryId).filter(Boolean));
     const refList = array(refs);
     if (!refList.length) return [];
+    const decayWeight = storyClock ? Math.min(0.25, Math.max(0, Number(storyClock.weight ?? 0.08))) : 0;
     const rankRows = (queryValue, semanticMap) => {
       const q = normalize(queryValue).trim();
       const qWords = q ? tokens(q) : [];
@@ -48945,11 +49443,12 @@ function createLibraReadonlySourceContext(owner) {
         const anchorVal = isAnchor ? (!q || hasQueryMatch ? 1.0 : 0.25) : 0;
         const anchorBonus = isAnchor ? (!q || hasQueryMatch ? 1.2 : 0.35) : 0;
         const base = anchorBonus + (q ? scorePrecomputed(doc, refGrams, q, qWords, qGrams) : 0) + identityVal + 4 * semanticVal;
+        const decaySignal = (storyClock && base > 0) ? computeStoryClockDecay(ref.turnRange?.end || ref.turnRange?.start, storyClock) : 0;
         return {
           ref,
           ordinal,
-          score: base,
-          signals: { anchor: anchorVal, exact: exactVal, charNgram: ngramVal, bm25: bm25Val, identity: identityVal, semantic: semanticVal }
+          score: base + decayWeight * decaySignal,
+          signals: { anchor: anchorVal, exact: exactVal, charNgram: ngramVal, bm25: bm25Val, identity: identityVal, semantic: semanticVal, ...(storyClock ? { storyClockDecay: decaySignal } : {}) }
         };
       });
       const fused = q ? sparseRrfFusion(scored, ['anchor', 'exact', 'charNgram', 'bm25', 'identity', 'semantic'], 60, 0.25) : scored;
@@ -49002,10 +49501,11 @@ function createLibraReadonlySourceContext(owner) {
       peerStateActive: peerActive,
       stateShareOfEvidence };
   };
-  const select = ({ rows = [], query = '', maxCharacters = 8000, maxItems = 24, minimumPerAxis = 2, plan = null, entities = [], scene = null } = {}) => {
+  const select = ({ rows = [], query = '', maxCharacters = 8000, maxItems = 24, minimumPerAxis = 2, plan = null, entities = [], scene = null, storyClock = null } = {}) => {
     if (!Number.isSafeInteger(maxCharacters) || maxCharacters < 32 || maxCharacters > 100000
       || !Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > 256
       || !Number.isSafeInteger(minimumPerAxis) || minimumPerAxis < 0 || minimumPerAxis > 16) throw Error('LIBRA_STATE_POLICY_INVALID');
+    const selectDecayWeight = storyClock ? Math.min(0.25, Math.max(0, Number(storyClock.weight ?? 0.08))) : 0;
 
     const validRows = array(rows).filter(row => row?.id && row.text && axes.includes(row.axis)
       && ['lens','canonical','micro','state'].includes(row.family));
@@ -49077,11 +49577,12 @@ function createLibraReadonlySourceContext(owner) {
       const relevant = !q || (!entityMismatch && (identityVal > 0 || linkedVal > 0 || semanticVal > 0 || strongLexical || sceneStrong));
       const anchorVal = relevant ? (row.family === 'state' ? (directQueryMatch ? 1.0 : 0.45) : ((array(row.evidenceKeys).length || row.evidence) ? 0.75 : 0.4)) : 0;
       const baseScore = (q ? scorePrecomputed(doc, dGrams, q, qWords, qScoreGrams) : 0) + (row.family === 'state' && relevant && directQueryMatch ? 0.35 : 0) + 0.5 * identityVal + 0.5 * linkedVal + 0.5 * linkedCausal + sceneBonus + 4 * semanticVal;
-      const rawScore = entityMismatch ? baseScore * 0.15 : baseScore;
+      const decaySignal = (storyClock && relevant && !entityMismatch && (baseScore > 0 || !q)) ? computeStoryClockDecay(row.turn, storyClock) : 0;
+      const rawScore = entityMismatch ? baseScore * 0.15 : (baseScore + selectDecayWeight * decaySignal);
       return {
         ...row,
         score: rawScore,
-        signals: { bm25: bm25Val, charNgram: ngramVal, exact: exactVal, anchor: anchorVal, identity: identityVal, linked: linkedVal, linkedCausal, scene: sceneBonus, semantic: semanticVal, directQueryMatch, relevant, entityMismatch }
+        signals: { bm25: bm25Val, charNgram: ngramVal, exact: exactVal, anchor: anchorVal, identity: identityVal, linked: linkedVal, linkedCausal, scene: sceneBonus, semantic: semanticVal, ...(storyClock ? { storyClockDecay: decaySignal } : {}), directQueryMatch, relevant, entityMismatch }
       };
     });
 
@@ -49270,7 +49771,7 @@ function createLibraReadonlySourceContext(owner) {
     axes, labels, allocationPlan, tokens, charNgrams, exactSignal, charNgramSignal, bm25Score, score,
     termFrequency, queryTerms, buildCorpus, bm25fScore, entityTable, mentionedEntities, identitySignal, classifyAxis, rankMicroTurns,
     sparseRrfFusion, extractCanonicalSearchMetadata, upgradeCanonicalManifestSearchMetadata,
-    axisFor, stateRows, rankCatalog, select, fuseRankedLists
+    axisFor, stateRows, rankCatalog, select, fuseRankedLists, computeStoryClockDecay, isStaleTransientHook
   });
 });
     const createLibraStateMemoryCapture = (function createLibraStateMemoryCapture(native, engine) {
@@ -49409,8 +49910,9 @@ function createLibraReadonlySourceContext(owner) {
     const relevantAnchors = queryText
       ? anchors.items.filter(row => row.signals?.relevant !== false && row.signals?.entityMismatch !== true)
       : anchors.items;
+    const storyClock = options.storyClock || frame.storyClock || null;
     const refs = engine.rankCatalog(eligibleRefs, queryText, relevantAnchors,
-      plan.canonicalCandidates, { entities, semanticScores: semantic.scores,
+      plan.canonicalCandidates, { entities, semanticScores: semantic.scores, storyClock,
         scene: scene ? { query: scene.text, weight: scene.weight, semanticScores: semantic.sceneScores || new Map() } : null });
     const evidenceTurns = relevantAnchors.map(row => Number(row.evidence?.turn || row.evidence?.turnRange?.end || 0)).filter(Boolean);
     const loaded = [], failures = []; let payloadBytes = 0, payloadLimited = false;
@@ -49450,7 +49952,7 @@ function createLibraReadonlySourceContext(owner) {
     }
     const rows = [...stateRows, ...loaded.flatMap(item => item.rows)];
     const selected = engine.select({ rows, query: queryText, scene, maxCharacters, maxItems, entities,
-      minimumPerAxis: frame.settings.stateMinimumPerAxis ?? 2, plan });
+      minimumPerAxis: frame.settings.stateMinimumPerAxis ?? 2, plan, storyClock });
     const latestTurn = frame.turns.at(-1) || 0;
     const turnLag = stateAsOfTurn != null ? Math.max(0, latestTurn - Number(stateAsOfTurn)) : null;
     const toPublic = item => ({ id: item.id, nodeId: item.id, axis: item.axis, family: item.family,
@@ -49644,7 +50146,7 @@ function createLibraReadonlySourceContext(owner) {
             .map(row => row.reason).filter(Boolean))] } : {}) }])) },
       guiSearch: { sourceKeys: loaded.filter(item => item.rows.some(row => engine.score(row.text, queryText) > 0 || row.semanticScore > 0)).map(item => item.key), complete,
         stopReason: complete ? '' : 'candidate_budget' } };
-    authorityStore.set(result, { validatePacket, release, displayRows: publicItems.map(item => {
+    authorityStore.set(result, { validatePacket, release, macroArcSource: { head: frame.head || null, refs: frame.refs || [] }, displayRows: publicItems.map(item => {
       const raw = rawById.get(item.id);
       return {
         ...item,
@@ -50920,9 +51422,11 @@ function createLibraReadonlySourceContext(owner) {
             forceNonStreaming: options.forceNonStreaming !== false
           });
           finishCanonicalProviderAttempt(budget, reservation.row, result, null);
+          recordLlmCircuitSuccess(options.scopeKey || state.lastRequestScope?.scope?.scopeKey || 'global', 'canonical');
           return { result, reservation };
         } catch (error) {
           finishCanonicalProviderAttempt(budget, reservation.row, result, error);
+          recordLlmCircuitFailure(options.scopeKey || state.lastRequestScope?.scope?.scopeKey || 'global', 'canonical', error);
           if (error && typeof error === 'object') error.canonicalReservation = reservation;
           throw error;
         }
@@ -55476,6 +55980,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
           }
         }
       } catch (error) {
+        recordLlmCircuitFailure(scope?.scopeKey || 'global', 'micro', error);
         let activeAfterError = null;
         try { activeAfterError = await readActiveCompletedTurnReceipt(scope, receipt.worldlineId,
           Number(receipt.sessionEpoch), Number(receipt.turn)); } catch (_) {}
@@ -55487,6 +55992,8 @@ function mountMemorySuiteReanalysisReview(container,config) {
           && activeAfterError.receipt.revisionId === receipt.revisionId
           && activeAfterError.receipt.sourceDigest === receipt.sourceDigest);
       }
+      if (result?.ok === true) recordLlmCircuitSuccess(scope?.scopeKey || 'global', 'micro');
+      else if (result?.skipped !== true) recordLlmCircuitFailure(scope?.scopeKey || 'global', 'micro', result?.reason || 'micro_provider_failed');
       const provider = { invocationPlan: clone(result?.invocationPlan || null),
         execution: clone(result?.execution || null), usage: clone(result?.usage || null),
         provider: string(result?.provider || ''), model: string(result?.model || ''),
@@ -66999,12 +67506,34 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
           return await executeStateMemoryQuery(queryOptions, queryGuard, authority);
         }
       };
+      let queryStoryClock = null;
+      try {
+        const timeline = await readStoryClockTimeline(context, { pairs, cutoff: activeView.cutoffTurn ?? Infinity });
+        const entries = asArray(timeline?.entries);
+        const daysByTurn = {};
+        for (const entry of entries) {
+          if (Number.isFinite(Number(entry?.turn)) && Number.isFinite(Number(entry?.storyDay))) {
+            daysByTurn[Number(entry.turn)] = Number(entry.storyDay);
+          }
+        }
+        const curDayRaw = Number(timeline?.current?.storyDay);
+        const rawWeight = Number(settings?.recallRecencyWeight ?? 0.30) * 0.25;
+        if (currentTurn > 0 || entries.length > 0) {
+          queryStoryClock = {
+            currentTurn,
+            ...(Number.isFinite(curDayRaw) ? { currentStoryDay: curDayRaw } : {}),
+            daysByTurn,
+            weight: Math.min(0.15, Math.max(0.04, Number.isFinite(rawWeight) ? rawWeight : 0.08))
+          };
+        }
+      } catch (_) { queryStoryClock = null; }
       const unifiedExec = await runRecallStep(guard, 'state_memory_query', () => executeStateMemoryQueryWithDependencyRetry({
         expectedScopeKey: scopeKeyStr,
         mode: 'state_first',
         // The request hook always runs the delivery proof before injecting, so the
         // query's own closing check of the same keys would only repeat it.
         deferFrameProof: suppliedBundle?.deferFrameProof === true,
+        ...(queryStoryClock ? { storyClock: queryStoryClock } : {}),
         ...(Array.isArray(suppliedBundle?.visibleTurns) && suppliedBundle.visibleTurns.length ? { visibleTurns: suppliedBundle.visibleTurns } : {}),
         queryInput: {
           queryText: string(queryBundle.currentText || ''),
@@ -68454,7 +68983,104 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       gemini: Object.freeze({ latinCharsPerToken: 4.0, cjkCharsPerToken: 1.15, overhead: 8 }),
       deepseek: Object.freeze({ latinCharsPerToken: 3.6, cjkCharsPerToken: 1.0, overhead: 8 })
     });
+    const CONTEXT_CUTTER_RESERVED_MEMOS = new Set([
+      'supamemory', 'hypamemory', 'main', 'lorebook', 'description', 'persona',
+      'globalnote', 'authornote', 'jailbreak', 'cot', 'memory',
+      'libra_memory', 'hayaku_memory', 'flashback_memory', 'gradia_memory'
+    ]);
     const isContextCutterChatUuid = memo => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(string(memo || '').trim());
+    const buildContextCutterLiveMemoSet = (chatObj, completedPairs = []) => {
+      const liveSet = new Set();
+      for (const row of rawChatMessages(chatObj)) {
+        const cid = string(row?.chatId || '').trim();
+        if (cid && !CONTEXT_CUTTER_RESERVED_MEMOS.has(cid.toLowerCase())) liveSet.add(cid);
+      }
+      for (const pair of asArray(completedPairs)) {
+        for (const id of [pair?.user?.chatId, ...asArray(pair?.user?.chatIds), pair?.assistant?.chatId, ...asArray(pair?.assistant?.chatIds)]) {
+          const cid = string(id || '').trim();
+          if (cid && !CONTEXT_CUTTER_RESERVED_MEMOS.has(cid.toLowerCase())) liveSet.add(cid);
+        }
+      }
+      return liveSet;
+    };
+    const isContextCutterEligibleMemo = (memo, liveMemoSet = null) => {
+      const trimmed = string(memo || '').trim();
+      if (!trimmed || CONTEXT_CUTTER_RESERVED_MEMOS.has(trimmed.toLowerCase())) return false;
+      if (isContextCutterChatUuid(trimmed)) return true;
+      return Boolean(liveMemoSet && liveMemoSet.has(trimmed));
+    };
+    const libraCbsSelfTest = async () => {
+      if (state.contextCutterCutMode) return state.contextCutterCutMode;
+      const hostApi = getLiveApi(['parseRisuChat']);
+      if (typeof hostApi?.parseRisuChat !== 'function') {
+        state.contextCutterCutMode = 'literal';
+        return 'literal';
+      }
+      try {
+        const probeVar = '__libra_cbs_probe_' + Date.now();
+        const probeVal = String(await hostApi.parseRisuChat(`{{getvar::${probeVar}}}`, { runVar: false })).trim();
+        const t1 = String(await hostApi.parseRisuChat('{{#if {{or::{{equal::5::5}}::{{greater_equal::2::5}}}}}}1{{/if}}', { runVar: false })).trim();
+        const t2 = String(await hostApi.parseRisuChat('{{#if {{or::{{equal::null::5}}::{{greater_equal::10::5}}}}}}1{{/if}}', { runVar: false })).trim();
+        const t3 = String(await hostApi.parseRisuChat('{{#if {{or::{{equal::0::5}}::{{greater_equal::2::5}}}}}}1{{/if}}', { runVar: false })).trim();
+        const ok = (probeVal === 'null' || probeVal === '') && t1 === '1' && t2 === '1' && t3 === '';
+        state.contextCutterCutMode = ok ? 'var' : 'literal';
+      } catch (_) {
+        state.contextCutterCutMode = 'literal';
+      }
+      return state.contextCutterCutMode;
+    };
+    const syncLibraCutVar = async (scopeKey, cutIndex) => {
+      const normalizedScope = string(scopeKey || '').trim();
+      const idx = Math.floor(Number(cutIndex));
+      const safeCut = Number.isFinite(idx) && idx > 0 ? idx : -1;
+      if (normalizedScope) {
+        state.contextCutterActiveCut.set(normalizedScope, safeCut);
+        state.contextCutterCurrentScopeKey = normalizedScope;
+      }
+      const mode = await libraCbsSelfTest();
+      if (mode !== 'var' || !normalizedScope) return mode;
+      const val = safeCut < 0 ? -99999 : safeCut;
+      if (state.contextCutterCutWritten.get(normalizedScope) === val) return mode;
+      const hostApi = getLiveApi(['parseRisuChat']);
+      if (typeof hostApi?.parseRisuChat === 'function') {
+        try {
+          await hostApi.parseRisuChat(`{{setvar::${LIBRA_CUT_VAR}::${val}}}`, { runVar: true });
+          state.contextCutterCutWritten.set(normalizedScope, val);
+        } catch (_) {}
+      }
+      return mode;
+    };
+    const computeLibraContiguousCutIndex = (chatObj, removedSet, blockedSet) => {
+      const rawMsgs = rawChatMessages(chatObj);
+      if (!rawMsgs.length || !removedSet?.size) return -1;
+      let cutIndex = 0;
+      for (let i = 0; i < rawMsgs.length; i += 1) {
+        const m = rawMsgs[i];
+        const cid = string(m?.chatId || '').trim();
+        if (!cid || blockedSet?.has(cid) || !removedSet.has(cid)) break;
+        cutIndex = i + 1;
+      }
+      return cutIndex > 0 ? cutIndex : -1;
+    };
+    const LIBRA_CUT_COND = `{{or::{{equal::{{getvar::${LIBRA_CUT_VAR}}}::null}}::{{greater_equal::{{chat_index}}::{{getvar::${LIBRA_CUT_VAR}}}}}}}`;
+    const handleLibraProcessCutter = data => {
+      if (state.disposed || typeof data !== 'string' || !data) return data;
+      const activeScope = state.contextCutterCurrentScopeKey || string(state.lastRequestScope?.scope?.scopeKey || '').trim();
+      if (!activeScope) return data;
+      const activeCut = Number(state.contextCutterActiveCut.get(activeScope) ?? -1);
+      if (!(activeCut > 0)) return data;
+      const effectiveCached = state.chatSettingsOverrides.get(activeScope);
+      const cutterEnabled = effectiveCached && Object.prototype.hasOwnProperty.call(effectiveCached, 'contextCutterEnabled')
+        ? effectiveCached.contextCutterEnabled !== false
+        : state.settings?.contextCutterEnabled !== false;
+      if (!cutterEnabled) return data;
+      if (data.includes(`{{getvar::${LIBRA_CUT_VAR}}}`) || data.includes('{{greater_equal::{{chat_index}}::')) return data;
+      const mode = state.contextCutterCutMode === 'var' ? 'var' : 'literal';
+      const cond = mode === 'var'
+        ? LIBRA_CUT_COND
+        : `{{greater_equal::{{chat_index}}::${activeCut}}}`;
+      return `{{#if ${cond}}}\n${data}\n{{/if}}`;
+    };
     const isContextCutterCjk = code => (
       (code >= 0x3040 && code <= 0x30FF)
       || (code >= 0x3400 && code <= 0x9FFF)
@@ -68537,7 +69163,7 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       const removedIds = [];
       for (const id of asArray(src.removedIds)) {
         const memo = string(id || '').trim();
-        if (isContextCutterChatUuid(memo) && !seen.has(memo)) {
+        if (memo && !CONTEXT_CUTTER_RESERVED_MEMOS.has(memo.toLowerCase()) && !seen.has(memo)) {
           seen.add(memo);
           removedIds.push(memo);
         }
@@ -68546,6 +69172,8 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
         schema: CONTEXT_CUTTER_SCHEMA,
         scopeKey: string(src.scopeKey || scopeKey || ''),
         removedIds,
+        cutIndex: Math.floor(Number(src.cutIndex ?? -1) || -1),
+        cutMode: string(src.cutMode || ''),
         omittedCount: Math.max(0, Number(src.omittedCount || 0) || 0),
         estimatedTokensBefore: Math.max(0, Number(src.estimatedTokensBefore || 0) || 0),
         estimatedTokensAfter: Math.max(0, Number(src.estimatedTokensAfter || 0) || 0),
@@ -68580,6 +69208,7 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       if (scopeKey) {
         state.contextCutterStates.set(scopeKey, empty);
         await storage.setJson(key.contextCutter(scope), empty).catch(() => null);
+        await syncLibraCutVar(scopeKey, -1).catch(() => null);
       }
       return clone(empty);
     };
@@ -68600,12 +69229,21 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       const preserveMessages = Math.floor(clamp(ctxPolicy?.preserveMessages ?? settings?.contextCutterPreserveMessages, 2, 50, 6));
       const onlyMemorized = ctxPolicy ? ctxPolicy.onlyMemorized !== false : settings?.contextCutterOnlyMemorized !== false;
 
+      const liveMemoSet = buildContextCutterLiveMemoSet(context?.chat, completedPairs);
+      const isChatMemo = memo => {
+        const trimmed = string(memo || '').trim();
+        if (!trimmed || CONTEXT_CUTTER_RESERVED_MEMOS.has(trimmed.toLowerCase())) return false;
+        if (isContextCutterChatUuid(trimmed)) return true;
+        return liveMemoSet.size ? liveMemoSet.has(trimmed) : true;
+      };
+
       const order = [];
       const seen = new Set();
       const costs = new Map();
       const blocked = new Set();
       for (const message of messages) {
-        const memo = isContextCutterChatUuid(message?.memo) ? string(message.memo).trim() : '';
+        const rawMemo = string(message?.memo || '').trim();
+        const memo = isChatMemo(rawMemo) ? rawMemo : '';
         if (!memo) continue;
         if (!seen.has(memo)) {
           seen.add(memo);
@@ -68646,7 +69284,7 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
           if (!memorizedTurns.has(Number(pair?.turn))) continue;
           for (const id of [pair?.user?.chatId, ...asArray(pair?.user?.chatIds), pair?.assistant?.chatId, ...asArray(pair?.assistant?.chatIds)]) {
             const trimmed = string(id || '').trim();
-            if (isContextCutterChatUuid(trimmed)) memorizedMemos.add(trimmed);
+            if (isContextCutterEligibleMemo(trimmed, liveMemoSet)) memorizedMemos.add(trimmed);
           }
         }
       }
@@ -68656,7 +69294,8 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       for (const message of messages) {
         const cost = estimateContextCutterMessageTokens(message, tokenizer);
         rawTotalAll += cost;
-        const memo = isContextCutterChatUuid(message?.memo) ? string(message.memo).trim() : '';
+        const rawMemo = string(message?.memo || '').trim();
+        const memo = isChatMemo(rawMemo) ? rawMemo : '';
         if (!memo || !removed.has(memo) || blocked.has(memo)) {
           rawTotalKept += cost;
         }
@@ -68675,7 +69314,7 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
         for (const memo of order) {
           if (simCurrentTokens <= targetTokens) break;
           if (removed.has(memo) || latest.has(memo) || blocked.has(memo)) continue;
-          if (onlyMemorized && memorizedMemos.size > 0 && !memorizedMemos.has(memo)) continue;
+          if (onlyMemorized && !memorizedMemos.has(memo)) continue;
           candidateMemos.push(memo);
           simRawTotalKept = Math.max(0, simRawTotalKept - (costs.get(memo) || 0));
           simCurrentTokens = Math.ceil(simRawTotalKept * CONTEXT_CUTTER_TOKEN_MULTIPLIER);
@@ -68705,7 +69344,8 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       const kept = [];
       let omittedCount = 0;
       for (const message of messages) {
-        const memo = isContextCutterChatUuid(message?.memo) ? string(message.memo).trim() : '';
+        const rawMemo = string(message?.memo || '').trim();
+        const memo = isChatMemo(rawMemo) ? rawMemo : '';
         if (memo && removed.has(memo) && !blocked.has(memo)) {
           omittedCount += 1;
         } else {
@@ -68713,10 +69353,15 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
         }
       }
 
+      const cutIndex = computeLibraContiguousCutIndex(context?.chat, removed, blocked);
+      const cutMode = await syncLibraCutVar(scopeKey, cutIndex).catch(() => state.contextCutterCutMode || 'literal');
+
       const nextState = {
         schema: CONTEXT_CUTTER_SCHEMA,
         scopeKey,
         removedIds,
+        cutIndex,
+        cutMode,
         omittedCount,
         estimatedTokensBefore,
         estimatedTokensAfter: currentTokens,
@@ -68734,10 +69379,70 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       const prevIdsKey = prior.removedIds.join(',');
       const nextIdsKey = removedIds.join(',');
       state.contextCutterStates.set(scopeKey, nextState);
-      if (prevIdsKey !== nextIdsKey || prior.omittedCount !== omittedCount) {
+      if (prevIdsKey !== nextIdsKey || prior.omittedCount !== omittedCount || Number(prior.cutIndex ?? -1) !== cutIndex) {
         void storage.setJson(key.contextCutter(scope), nextState).catch(() => null);
       }
       return kept;
+    };
+
+    const buildMacroArcDigest = (head, canonicalRefs = [], options = {}) => {
+      const maxChars = Math.max(120, Number(options?.maxChars) || 720);
+      const narrative = normalizeCurrentNarrativeState(head?.narrative);
+      const openArcs = asArray(narrative.arcs)
+        .filter(row => row && !['resolved', 'closed', 'superseded'].includes(string(row?.status || 'active').toLowerCase()))
+        .slice()
+        .sort((a, b) => {
+          const pa = a.id && a.id === narrative.primaryArcId ? 1 : 0;
+          const pb = b.id && b.id === narrative.primaryArcId ? 1 : 0;
+          if (pa !== pb) return pb - pa;
+          const aa = string(a.status || 'active').toLowerCase() === 'active' ? 1 : 0;
+          const ab = string(b.status || 'active').toLowerCase() === 'active' ? 1 : 0;
+          if (aa !== ab) return ab - aa;
+          const ta = Number(a.lastTurn || a.endTurn || 0);
+          const tb = Number(b.lastTurn || b.endTurn || 0);
+          if (ta !== tb) return tb - ta;
+          return asArray(b.evidenceSpans).length - asArray(a.evidenceSpans).length;
+        });
+      const lines = [];
+      const cleanLine = v => compact(string(v || '').replace(/\s+/g, ' ').trim(), 220);
+      for (const arc of openArcs) {
+        if (lines.length >= 3) break;
+        const title = cleanLine(arc.title || arc.summary);
+        if (!title) continue;
+        const detail = arc.title && arc.summary ? ` — ${cleanLine(arc.summary)}` : '';
+        const phase = arc.phase ? ` (${cleanLine(arc.phase)})` : '';
+        lines.push(`- ${title}${phase}${detail}`);
+      }
+      const momentumText = cleanLine(narrative.momentum);
+      if (momentumText && lines.length < 4) lines.push(`- [현재 압력] ${momentumText}`);
+      if (!lines.length && asArray(canonicalRefs).length >= 3) {
+        const sortedRefs = canonicalRefs
+          .filter(ref => ref && Number(ref.turnRange?.end || ref.turnRange?.start || 0) > 0)
+          .slice()
+          .sort((a, b) => Number(a.turnRange?.start || a.turnRange?.end || 0) - Number(b.turnRange?.start || b.turnRange?.end || 0));
+        const minTurn = Number(sortedRefs[0]?.turnRange?.start || sortedRefs[0]?.turnRange?.end || 0);
+        const maxTurn = Number(sortedRefs.at(-1)?.turnRange?.end || sortedRefs.at(-1)?.turnRange?.start || 0);
+        if (sortedRefs.length >= 3 && (maxTurn - minTurn + 1) >= 15) {
+          const bucketCount = Math.min(3, Math.ceil(sortedRefs.length / 2));
+          const step = Math.ceil(sortedRefs.length / bucketCount);
+          for (let i = 0; i < sortedRefs.length && lines.length < 3; i += step) {
+            const slice = sortedRefs.slice(i, i + step);
+            const sTurn = Number(slice[0]?.turnRange?.start || slice[0]?.turnRange?.end || 0);
+            const eTurn = Number(slice.at(-1)?.turnRange?.end || slice.at(-1)?.turnRange?.start || 0);
+            const joined = cleanLine(slice.map(r => r.title || r.summary || r.searchText).filter(Boolean).join(' · '));
+            if (joined) lines.push(`- [구간 흐름 T${sTurn}-T${eTurn}] ${joined}`);
+          }
+        }
+      }
+      if (!lines.length) return '';
+      const keptLines = ['[MACRO ARCS]'];
+      let len = keptLines[0].length;
+      for (const line of lines.slice(0, 4)) {
+        if (len + 1 + line.length > maxChars) break;
+        keptLines.push(line);
+        len += 1 + line.length;
+      }
+      return keptLines.length > 1 ? keptLines.join('\n') : '';
     };
 
     let latestRecallPublicationOwner = null;
@@ -68750,6 +69455,11 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       let pendingMemoryExecution = null, selectionTransferred = false;
       try {
         if (!isMainNarrativeRequest(type)) return messages;
+        const rawMessages = Array.isArray(messages) ? messages : [];
+        if (!rawMessages.some(hasLegacyResponseProvenance)) {
+          const combinedText = rawMessages.map(item => contentToText(item?.content ?? item?.data ?? '')).filter(Boolean).join('\n');
+          if (combinedText && CurrentInputRequestKind.isHardAuxiliaryPrompt(combinedText)) return messages;
+        }
         requestOwner = {};
         latestRecallPublicationOwner = requestOwner;
         if (state.captureBackend === LIBRA_CAPTURE_BACKENDS.CHAT_OUTPUT_V3 && state.captureBackendHealthPending) {
@@ -68762,10 +69472,18 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
             state.captureBackendHealthPending = null;
           }
         }
-        if ((Array.isArray(messages) ? messages : []).some(item => {
-          const body = contentToText(item?.content ?? item?.data ?? '');
-          return body.includes(MEMORY_INJECTION_MARKER) || body.includes(LEGACY_PLANNING_INJECTION_MARKER) || body.includes(CLASSIC_INJECTION_MARKER) || body.includes(LEGACY_RESPONSE_INJECTION_MARKER);
-        })) return messages;
+        const hasRecallMarker = body => body.includes(MEMORY_INJECTION_MARKER) || body.includes(LEGACY_PLANNING_INJECTION_MARKER) || body.includes(CLASSIC_INJECTION_MARKER) || body.includes(LEGACY_RESPONSE_INJECTION_MARKER);
+        const hasClassicTag = body => /<LIBRA_CLASSIC_RECALL>[\s\S]*?<\/LIBRA_CLASSIC_RECALL>/i.test(body);
+        if (rawMessages.some(item => currentTurnRole(item) === 'system' && hasRecallMarker(contentToText(item?.content ?? item?.data ?? '')))) return messages;
+        if (rawMessages.some(item => currentTurnRole(item) !== 'system' && (hasRecallMarker(contentToText(item?.content ?? item?.data ?? '')) || hasClassicTag(contentToText(item?.content ?? item?.data ?? ''))))) {
+          messages = rawMessages.map(item => {
+            if (!item || currentTurnRole(item) === 'system') return item;
+            const raw = item.content ?? item.data ?? '';
+            if (typeof raw !== 'string' || (!hasRecallMarker(raw) && !hasClassicTag(raw))) return item;
+            const cleaned = raw.replace(/<LIBRA_CLASSIC_RECALL>[\s\S]*?<\/LIBRA_CLASSIC_RECALL>/gi, '').replace(/\n{3,}/g, '\n\n').trim();
+            return cleaned === raw ? item : (typeof item.content === 'string' ? { ...item, content: cleaned } : { ...item, data: cleaned });
+          });
+        }
 
         // HAYAKU 2.4-style request-path safety, adapted for LIBRA:
         // recall may improve a request, but it must never hold the main model request
@@ -68774,7 +69492,7 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
         guard.publicationCurrent = () => requestOwner === latestRecallPublicationOwner;
         state.lastRecallRuntime = recallGuardSnapshot(guard);
 
-        const settings = await runRecallStep(
+        let settings = await runRecallStep(
           guard,
           'before_settings',
           () => loadMemorySettings(),
@@ -68829,6 +69547,14 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
           1800 + RECALL_TIMEOUT_EXTENSION_MS
         );
         requestScope = clone(asObject(context.scope));
+        settings = await runRecallStep(
+          guard,
+          'before_scope_settings',
+          () => loadEffectiveMemorySettings(context?.scope?.scopeKey, { baseSettings: settings }),
+          600 + RECALL_TIMEOUT_EXTENSION_MS,
+          { soft: true, fallback: settings }
+        );
+        if (settings.enabled === false) return messages;
         // Context resolution may finish after a newer request has published.
         // End this superseded recall before clearing or publishing shared state.
         if (requestOwner !== latestRecallPublicationOwner) return messages;
@@ -69056,8 +69782,31 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
         // 중복 제거: lines another memory plugin already put into this request verbatim are left out.
         const peerRecall = memorySuitePeerRecallIndex(messages, 'libra');
         const ownContent = cleanClassicEvidencePrompt(packet.renderedText || '');
-        const baseContent = peerRecall.chars ? dropPeerCoveredClassicLines(ownContent, peerRecall) : ownContent;
-        Runtime.lastPeerRecallDedup = peerRecall.chars ? { owners: peerRecall.owners, droppedLines: ownContent.split('\n').length - baseContent.split('\n').length } : null;
+        const dedupedContent = peerRecall.chars ? dropPeerCoveredClassicLines(ownContent, peerRecall) : ownContent;
+        let storyClockLine = '';
+        if (dedupedContent && !dedupedContent.includes(STORY_CLOCK_LINE_PREFIX)) {
+          storyClockLine = string(lensRecall?.storyClock?.line || '').trim();
+          if (!storyClockLine) {
+            try {
+              const timeline = await readStoryClockTimeline(context, { pairs: responseView.pairs, cutoff: responseView.cutoffTurn ?? Infinity });
+              storyClockLine = string(storyClockDelivery(timeline)?.line || '').trim();
+            } catch (_) { storyClockLine = ''; }
+          }
+        }
+        let macroArcBlock = '';
+        if (dedupedContent && !dedupedContent.includes('[MACRO ARCS]') && !dedupedContent.includes('[STORY ARC]')) {
+          try {
+            const macroSource = authority?.macroArcSource || null;
+            macroArcBlock = buildMacroArcDigest(macroSource?.head || null, macroSource?.refs || requestManifest?.canonicalRefs || [], { maxChars: 720 });
+          } catch (_) { macroArcBlock = ''; }
+        }
+        const withClockContent = (dedupedContent && storyClockLine) ? `${storyClockLine}\n${dedupedContent}` : dedupedContent;
+        const candidateWithClockBlock = withClockContent ? [UNIFIED_CLASSIC_HEADER, withClockContent, UNIFIED_CLASSIC_FOOTER].join('\n') : '';
+        const clockCheckedContent = (storyClockLine && candidateWithClockBlock.length <= CLASSIC_MAX_INJECTION_CHARS) ? withClockContent : dedupedContent;
+        const withMacroContent = (clockCheckedContent && macroArcBlock) ? `${macroArcBlock}\n${clockCheckedContent}` : clockCheckedContent;
+        const candidateWithMacroBlock = withMacroContent ? [UNIFIED_CLASSIC_HEADER, withMacroContent, UNIFIED_CLASSIC_FOOTER].join('\n') : '';
+        const baseContent = (macroArcBlock && candidateWithMacroBlock.length <= CLASSIC_MAX_INJECTION_CHARS) ? withMacroContent : clockCheckedContent;
+        Runtime.lastPeerRecallDedup = peerRecall.chars ? { owners: peerRecall.owners, droppedLines: ownContent.split('\n').length - dedupedContent.split('\n').length } : null;
         const lensRenderedBlock = ''; // Lens notes already occupy their reserved share inside the packet.
         const candidateWithLens = [baseContent, lensRenderedBlock].filter(Boolean).join('\n\n');
         const candidateBlockWithLens = candidateWithLens ? [UNIFIED_CLASSIC_HEADER, candidateWithLens, UNIFIED_CLASSIC_FOOTER].join('\n') : '';
@@ -74199,6 +74948,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const requestChannel = 'gradia_memory_read_request_v1', responseChannel = 'gradia_memory_read_response_v1';
   const readerId = 'serial_gradation_agents_for_rp';
   const ids = { libra: 'libra', hayaku: 'hayaku_locator_continuity', flashback: 'flashback_memory' };
+  const extraIds = options.extraIds && typeof options.extraIds === 'object'
+    ? Object.fromEntries(Object.entries(options.extraIds).filter(([k, v]) => typeof k === 'string' && k && typeof v === 'string' && v && !Object.hasOwn(ids, k)))
+    : {};
+  const allIds = { ...ids, ...extraIds };
   const { fingerprint, byteLength } = options.primitives;
   const fail = code => { throw Object.assign(new Error(code), { code }); };
   const api = () => typeof options.api === 'function' ? options.api() : options.api;
@@ -74207,6 +74960,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const native = scope => ({ characterId: scope?.characterId, chatId: scope?.chatId });
   const validScope = scope => ['scopeKey', 'characterId', 'chatId'].every(key => typeof scope?.[key] === 'string'
     && scope[key].length > 0 && scope[key].length <= 512 && !/[\0\r\n]/.test(scope[key]));
+  const validVisibleMessageIds = value => Array.isArray(value) && value.length <= 128
+    && value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 160 && !/[\0\r\n]/.test(item));
+  const isValidStructuredMemoryV2 = value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || value.schema !== 'memory-suite.structured-memory.v2'
+      || typeof value.owner !== 'string' || !value.owner) return false;
+    try { return byteLength(JSON.stringify(value)) <= 262144; } catch (_) { return false; }
+  };
   const budget = value => Number.isSafeInteger(value) && value >= 1 && value <= 33554432;
   let disposed = false, registered = false, sequence = 0;
   const instance = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -74249,11 +75010,11 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       else if (action === 'select') {
         // Server storage is read through the server, but only the owner decides what is relevant.
         if (typeof options.select !== 'function' || typeof message.queryText !== 'string' || byteLength(message.queryText) > 16384) fail('LIB_READ_REQUEST_INVALID');
-        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000))) fail('LIB_READ_REQUEST_INVALID');
+        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000)) || (message.protocolVersion !== undefined && message.protocolVersion !== 1 && message.protocolVersion !== 2) || (message.visibleMessageIds !== undefined && !validVisibleMessageIds(message.visibleMessageIds))) fail('LIB_READ_REQUEST_INVALID');
         const value = await options.boundary();
         if (!validScope(value?.scope) || value.transition || value.migrationRequired === true) fail('LIB_READ_BOUNDARY_CHANGED');
         if (!same(native(value.scope), message.native)) fail('LIB_READ_NATIVE_SCOPE_CHANGED');
-        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}) });
+        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}), ...(message.protocolVersion ? { protocolVersion: message.protocolVersion } : {}), ...(Array.isArray(message.visibleMessageIds) ? { visibleMessageIds: message.visibleMessageIds } : {}) });
         result = { ...(selection && typeof selection === 'object' ? selection : {}), owner: options.owner, source: 'plugin_ipc', readOnly: true, scope: value.scope, engine: { source: 'owner_selection' } };
       }
       else if (action === 'current') {
@@ -74307,12 +75068,12 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     issued.delete(receipt);
     // A release uses the capture ID and also cancels an owner operation that is
     // still running; it never releases an unrelated request's receipt.
-    return send(ids[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
+    return send(allIds[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
   };
   const readerHandler = (message, metadata = {}) => {
     if (disposed || message?.schema !== schema || message.kind !== 'response') return;
     const record = pending.get(message.id);
-    if (!record || metadata.sender !== ids[record.owner] || message.action !== record.action) return;
+    if (!record || metadata.sender !== allIds[record.owner] || message.action !== record.action) return;
     if (!message.error && record.action === 'capture' && message.result?.receipt !== message.id) {
       record.finish(Object.assign(new Error('LIB_READ_RESPONSE_INVALID'), { code: 'LIB_READ_RESPONSE_INVALID' })); return;
     }
@@ -74351,7 +75112,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         action === 'describe' ? (options.describeTimeoutMs || 3000) : (options.timeoutMs || 25000));
       pending.set(id, record); signal?.addEventListener('abort', record.abort, { once: true });
       if (signal?.aborted) { record.abort(); return; }
-      void send(ids[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
+      void send(allIds[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
         .catch(() => record.finish(Object.assign(new Error('LIB_READ_IPC_UNAVAILABLE'), { code: 'LIB_READ_IPC_UNAVAILABLE' })));
     });
   };
@@ -74367,7 +75128,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }));
     if (disposed) fail('LIB_READ_CANCELED');
     // Stable owner order is part of binding identity, independent of RPC order.
-    const ordered = Object.fromEntries(Object.keys(ids).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
+    const ordered = Object.fromEntries(Object.keys(allIds).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
     // Keep each owner's refusal (scope unavailable, boundary changed, IPC unavailable)
     // so diagnostics can tell why an owner is missing. Storage mode is not a reason.
     if (!Object.keys(ordered).length) throw Object.assign(new Error('LIB_READ_PLUGIN_OWNERS_UNAVAILABLE'), { code: 'LIB_READ_PLUGIN_OWNERS_UNAVAILABLE', unavailable });
@@ -74384,7 +75145,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       if (result?.owner !== owner || result.source !== 'plugin_ipc' || result.readOnly !== true || typeof result.content !== 'string'
         || !result.scope || typeof result.scope !== 'object'
         || result.scope.characterId !== scope?.characterId || result.scope.chatId !== scope?.chatId) fail('LIB_READ_RESPONSE_INVALID');
-      return { owner, content: result.content, scope: result.scope, engine: result.engine || null };
+      return {
+        owner,
+        content: result.content,
+        scope: result.scope,
+        engine: result.engine || null,
+        ...(result.storyClock && typeof result.storyClock === 'object' ? { storyClock: result.storyClock } : {}),
+        ...(isValidStructuredMemoryV2(result.structured) ? { structured: result.structured } : {})
+      };
     } catch (error) {
       if (signal?.aborted || /CANCELED/.test(error?.code || '')) throw error;
       if (/IPC_UNAVAILABLE|TIMEOUT|SCOPE_UNAVAILABLE|BOUNDARY_CHANGED|NATIVE_SCOPE_CHANGED|OWNER_UNAVAILABLE|UNIFIED_UNAVAILABLE/.test(error?.code || '')) return { absent: true, code: error.code || 'LIB_READ_OWNER_UNAVAILABLE' };
@@ -74760,7 +75528,93 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
               const innerContent = useLensBlock ? candidateWithLens : baseContent;
               const block = innerContent ? [UNIFIED_CLASSIC_HEADER, innerContent, UNIFIED_CLASSIC_FOOTER].join('\n') : '';
               state.latestRenderedClassicBlock = block;
-              return { content: block, ...(block && storyClock ? { storyClock } : {}) };
+              let structured = null;
+              if (block) {
+                const axisMap = { characters: 'E', relationships: 'N', world: 'W', narrative: 'P' };
+                const bundleItems = asArray(selection.bundle?.items);
+                const axisItems = [];
+                const rawEpisodes = [];
+                const lensNotes = [];
+                const lensInjected = asArray(selection.lensRecall?.injectedItems);
+                for (const item of bundleItems) {
+                  if (!item) continue;
+                  const itemText = cleanClassicEvidencePrompt(string(item.text || '')).trim();
+                  if (!itemText) continue;
+                  if (item.family === 'lens' || item.semanticRole === 'perspective_note') {
+                    const matchedLens = lensInjected.find(li => li && (li.id === item.id || string(li.text || '').trim() === itemText));
+                    lensNotes.push({
+                      id: string(item.id || ''),
+                      text: itemText.replace(/^\[PERSPECTIVE NOTES · NON-CANONICAL\]\s*/, ''),
+                      dayLabel: string(matchedLens?.storyClockLabel || matchedLens?.dayLabel || ''),
+                      lensName: string(matchedLens?.lensName || ''),
+                      noncanonical: true,
+                      owner: 'libra'
+                    });
+                  } else if (item.family === 'micro' || item.semanticRole === 'source_only') {
+                    rawEpisodes.push({
+                      id: string(item.id || ''),
+                      text: itemText,
+                      turn: Number(item.turn || 0) || 0,
+                      score: Number(item.score || 0) || 0,
+                      sourceKey: string(item.sourceKey || ''),
+                      owner: 'libra'
+                    });
+                  } else {
+                    const axis = axisMap[item.axis] || 'W';
+                    const keyRaw = itemText.split(' — ')[0] || item.nodeId || item.id || '';
+                    axisItems.push({
+                      id: string(item.id || item.nodeId || ''),
+                      axis,
+                      key: string(keyRaw).slice(0, 120),
+                      text: itemText,
+                      turn: Number(item.turn || 0) || 0,
+                      score: Number(item.score || 0) || 0,
+                      ...(item.stateStatus ? { stateStatus: string(item.stateStatus) } : {}),
+                      ...(item.family ? { family: string(item.family) } : {}),
+                      ...(item.semanticRole ? { semanticRole: string(item.semanticRole) } : {}),
+                      owner: 'libra'
+                    });
+                  }
+                }
+                let storyArcs = [];
+                try {
+                  if (!Number.isFinite(worldlineView?.cutoffTurn) || worldlineView.cutoffTurn >= asArray(pairs).length) {
+                    const head = await loadContinuityState(context.scope).catch(() => null);
+                    const narrative = normalizeCurrentNarrativeState(head?.narrative);
+                    const openArcs = asArray(narrative?.arcs).filter(row => !['resolved', 'superseded'].includes(string(row?.status || 'active').toLowerCase()));
+                    storyArcs = openArcs.slice(0, 8).map(row => ({
+                      id: string(row?.id || ''),
+                      title: string(row?.title || '').trim(),
+                      summary: string(row?.summary || row?.text || '').trim(),
+                      phase: string(row?.phase || '').trim(),
+                      status: string(row?.status || 'active').trim(),
+                      centralPressure: string(row?.centralPressure || '').trim(),
+                      pinned: row?.id === narrative?.primaryArcId
+                    })).filter(a => a.title || a.summary);
+                  }
+                } catch (_) { storyArcs = []; }
+                structured = {
+                  schema: 'memory-suite.structured-memory.v2',
+                  owner: 'libra',
+                  provenanceTag: 'LIBRA_EVIDENCE consumer=gradia',
+                  storyClock: storyClock?.current ? {
+                    display: string(storyClock.current.label || ''),
+                    line: string(storyClock.line || ''),
+                    day: storyClock.current.day ?? null,
+                    timeOfDay: string(storyClock.current.timeOfDay || ''),
+                    date: string(storyClock.current.date || ''),
+                    estimated: storyClock.current.estimated === true,
+                    basis: string(storyClock.current.basis || '')
+                  } : null,
+                  activeScene: null,
+                  storyArcs,
+                  axisItems,
+                  rawEpisodes,
+                  lensNotes,
+                  ...(lensNotes.length ? { lensPrecedenceNotice: 'Lens notes are non-canonical reference memos; they never override CURRENT STATE or recorded facts.' } : {})
+                };
+              }
+              return { content: block, ...(block && storyClock ? { storyClock } : {}), ...(structured ? { structured } : {}) };
             } finally {
               if (selection) releaseStateMemoryQuery(selection);
             }
@@ -74846,8 +75700,73 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       });
       return state.gradiaUnifiedReadOwner;
     };
-    const startGradiaUnifiedRead = async () => { void libraSourceRuleSync.start(); await getGradiaPluginReadOwner().start(); return await getGradiaUnifiedReadOwner().start(); };
-    const stopGradiaUnifiedRead = async () => { await libraSourceRuleSync.dispose(); await state.gradiaPluginReadOwner?.dispose(); state.gradiaPluginReadOwner = null; await state.gradiaUnifiedReadOwner?.dispose(); state.gradiaUnifiedReadOwner = null; };
+    const LIBRA_STORY_CLOCK_IPC_SCHEMA = 'libra.story_clock_ipc.v1';
+    const LIBRA_STORY_CLOCK_IPC_REQUEST_CHANNEL = 'libra_story_clock_request_v1';
+    const LIBRA_STORY_CLOCK_IPC_RESPONSE_CHANNEL = 'libra_story_clock_response_v1';
+    let libraStoryClockIpcHandler = null;
+    let libraStoryClockIpcReg = null;
+    const startLibraStoryClockIpc = async () => {
+      if (state.disposed || libraStoryClockIpcHandler) return true;
+      const ipcApi = getLiveApi(['addPluginChannelListener', 'postPluginChannelMessage']);
+      if (typeof ipcApi?.addPluginChannelListener !== 'function' || typeof ipcApi?.postPluginChannelMessage !== 'function') return false;
+      const handler = async (message, metadata = {}) => {
+        if (state.disposed) return;
+        const sender = string(metadata?.sender || '').trim();
+        if (!['hayaku_locator_continuity', 'flashback_memory', 'serial_gradation_agents_for_rp', 'flashback_hayaku_bridge'].includes(sender)) return;
+        const req = isPlainObject(message) ? message : {};
+        if (req.schema !== LIBRA_STORY_CLOCK_IPC_SCHEMA || req.kind !== 'request' || req.action !== 'read_story_clock') return;
+        const requestId = string(req.requestId || '').trim();
+        if (!requestId) return;
+        let payload;
+        try {
+          const context = await resolveContext();
+          const pairs = buildPairs(context.chat, context.scope.scopeKey);
+          const worldlineView = await readUnifiedWorldlineView(context.scope, await loadManifest(context.scope, pairs.length), pairs);
+          const delivery = storyClockDelivery(await readStoryClockTimeline(context, { pairs, cutoff: worldlineView.cutoffTurn ?? Infinity }));
+          const cur = delivery?.current || null;
+          payload = {
+            schema: LIBRA_STORY_CLOCK_IPC_SCHEMA,
+            kind: 'response',
+            requestId,
+            ok: true,
+            storyClock: cur ? {
+              display: string(cur.label || ''),
+              line: string(delivery.line || ''),
+              day: cur.day ?? null,
+              timeOfDay: string(cur.timeOfDay || ''),
+              date: string(cur.date || ''),
+              anchorDate: string(cur.anchorDate || ''),
+              estimated: cur.estimated === true,
+              basis: string(cur.basis || ''),
+              source: 'libra_ipc'
+            } : null
+          };
+        } catch (err) {
+          payload = { schema: LIBRA_STORY_CLOCK_IPC_SCHEMA, kind: 'response', requestId, ok: false, error: compact(err?.code || err?.message || err, 200) };
+        }
+        try { await Promise.resolve(ipcApi.postPluginChannelMessage(sender, LIBRA_STORY_CLOCK_IPC_RESPONSE_CHANNEL, payload)).catch(() => {}); } catch (_) {}
+      };
+      const reg = await ipcApi.addPluginChannelListener(LIBRA_STORY_CLOCK_IPC_REQUEST_CHANNEL, handler);
+      if (reg === false) return false;
+      libraStoryClockIpcHandler = handler;
+      libraStoryClockIpcReg = reg;
+      return true;
+    };
+    const stopLibraStoryClockIpc = async () => {
+      const handler = libraStoryClockIpcHandler;
+      const reg = libraStoryClockIpcReg;
+      libraStoryClockIpcHandler = null;
+      libraStoryClockIpcReg = null;
+      if (!handler && !reg) return;
+      try {
+        if (typeof reg === 'function') await reg();
+        else if (typeof reg?.dispose === 'function') await reg.dispose();
+        else if (typeof reg?.remove === 'function') await reg.remove();
+        else await getLiveApi(['removePluginChannelListener'])?.removePluginChannelListener?.(LIBRA_STORY_CLOCK_IPC_REQUEST_CHANNEL, handler);
+      } catch (_) {}
+    };
+    const startGradiaUnifiedRead = async () => { void libraSourceRuleSync.start(); void startLibraStoryClockIpc().catch(() => false); await getGradiaPluginReadOwner().start(); return await getGradiaUnifiedReadOwner().start(); };
+    const stopGradiaUnifiedRead = async () => { await libraSourceRuleSync.dispose(); await stopLibraStoryClockIpc(); await state.gradiaPluginReadOwner?.dispose(); state.gradiaPluginReadOwner = null; await state.gradiaUnifiedReadOwner?.dispose(); state.gradiaUnifiedReadOwner = null; };
     const canonicalReaderPatchFields = patchValue => {
       const patch=asObject(patchValue); const fields=new Set([...Object.keys(asObject(patch.set)),...asArray(patch.clear).map(string).filter(Boolean)]);
       if (string(patch.operation||'')==='close') fields.add('status');
@@ -79144,28 +80063,40 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       return normalizeProviderPresetBindingName(settings?.stagePresetNames?.[LENS_PRESET_STAGE_ID] || settings?.defaultPresetName || '');
     };
 
-    const callLensProvider = async ({ systemPrompt, userPrompt, presetName, maxTokens, temperature, signal = null, label = 'LIBRA lens' }) => {
+    const callLensProvider = async ({ systemPrompt, userPrompt, presetName, maxTokens, temperature, signal = null, label = 'LIBRA lens', scopeKey = '' }) => {
       const requestedMaxTokens = Math.max(Number(maxTokens) || 0, MemorySuiteExecutionContract.TASK_DEFAULTS.lens_analysis?.[0] || 4096);
-      let result = await LibraProviderBridge.callTask('lens_analysis', systemPrompt, userPrompt, {
-        taskKind: 'lens_analysis', presetName, signal, label,
-        maxTokens: requestedMaxTokens, temp: temperature, timeoutMs: 120000,
-        jsonMode: true, structuredTask: true, forceNonStreaming: true
-      });
-      const truncatedReason = result?.reason === 'output_limit_before_final'
-        || result?.reason === 'reasoning_only'
-        || result?.finishReason === 'length'
-        || String(result?.reason || '').startsWith('provider_output_truncated');
-      if (!result?.ok && truncatedReason) {
-        const retryMaxTokens = Math.min(Math.max(requestedMaxTokens * 2, MemorySuiteExecutionContract.TASK_DEFAULTS.lens_analysis?.[1] || 8192), 16384);
-        warn('lens_provider_retry', `렌즈 분석 출력 한도 도달 (${result?.reason || result?.finishReason}). forceNoThinking 및 출력 토큰 ${retryMaxTokens}로 재시도합니다.`);
+      const circuitScope = scopeKey || state.lastRequestScope?.scope?.scopeKey || 'global';
+      let result;
+      try {
         result = await LibraProviderBridge.callTask('lens_analysis', systemPrompt, userPrompt, {
-          taskKind: 'lens_analysis', presetName, signal, label: `${label} (재시도)`,
-          maxTokens: retryMaxTokens, temp: temperature, timeoutMs: 180000,
-          jsonMode: true, structuredTask: true, forceNonStreaming: true,
-          forceNoThinking: true
+          taskKind: 'lens_analysis', presetName, signal, label,
+          maxTokens: requestedMaxTokens, temp: temperature, timeoutMs: 120000,
+          jsonMode: true, structuredTask: true, forceNonStreaming: true
         });
+        const truncatedReason = result?.reason === 'output_limit_before_final'
+          || result?.reason === 'reasoning_only'
+          || result?.finishReason === 'length'
+          || String(result?.reason || '').startsWith('provider_output_truncated');
+        if (!result?.ok && truncatedReason) {
+          const retryMaxTokens = Math.min(Math.max(requestedMaxTokens * 2, MemorySuiteExecutionContract.TASK_DEFAULTS.lens_analysis?.[1] || 8192), 16384);
+          warn('lens_provider_retry', `렌즈 분석 출력 한도 도달 (${result?.reason || result?.finishReason}). forceNoThinking 및 출력 토큰 ${retryMaxTokens}로 재시도합니다.`);
+          result = await LibraProviderBridge.callTask('lens_analysis', systemPrompt, userPrompt, {
+            taskKind: 'lens_analysis', presetName, signal, label: `${label} (재시도)`,
+            maxTokens: retryMaxTokens, temp: temperature, timeoutMs: 180000,
+            jsonMode: true, structuredTask: true, forceNonStreaming: true,
+            forceNoThinking: true
+          });
+        }
+      } catch (error) {
+        recordLlmCircuitFailure(circuitScope, 'lens', error);
+        throw error;
       }
-      if (!result?.ok) throw lensError('LENS_PROVIDER_FAILED', compact(result?.reason || result?.error || '모델 응답이 비어 있습니다.', 400));
+      if (!result?.ok) {
+        const failErr = lensError('LENS_PROVIDER_FAILED', compact(result?.reason || result?.error || '모델 응답이 비어 있습니다.', 400));
+        recordLlmCircuitFailure(circuitScope, 'lens', failErr);
+        throw failErr;
+      }
+      recordLlmCircuitSuccess(circuitScope, 'lens');
       return { content: string(result.rawStructuredResponse || result.content || ''), model: string(result.model || ''), provider: string(result.provider || ''), presetName: string(result.presetName || presetName || '') };
     };
 
@@ -79292,7 +80223,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       try {
         if (typeof opts.onStage === 'function') opts.onStage('analysis');
         provider = await callLensProvider({
-          systemPrompt, userPrompt, presetName, signal: opts.signal || null,
+          systemPrompt, userPrompt, presetName, signal: opts.signal || null, scopeKey: token.scopeKey,
           maxTokens: Math.max(Number(lens.generation?.maxOutputTokens || 0), MemorySuiteExecutionContract.TASK_DEFAULTS.lens_analysis?.[0] || 4096), temperature: lens.generation.temperature,
           label: `LIBRA 렌즈 · ${lens.name}`
         });
@@ -79436,25 +80367,41 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     let lensQueueRunning = null;
     const lensQueueIdleWaiters = [];
     const drainLensQueue = async () => {
+      const deferred = [];
       while (lensQueue.length && state.lensHandoffFreezeDepth===0) {
         const job = lensQueue.shift();
+        if (isLlmCircuitOpen(job?.scopeKey, 'lens')) {
+          deferred.push(job);
+          continue;
+        }
         try {
           const current = await resolveContext();
           if (string(current?.scope?.scopeKey || '') !== job.scopeKey) continue;
-          await runLensForRange({
+          const runOutcome = await runLensForRange({
             lensId: job.lensId, startTurn: job.startTurn, endTurn: job.endTurn, trigger: job.trigger,
             context: current, canonicalMemory: job.canonicalMemory, requireActive: true, skipIfCurrent: job.skipIfCurrent !== false
           });
+          if (runOutcome?.ok === false && isLlmCircuitOpen(job.scopeKey, 'lens')) {
+            warn(`LIBRA lens ${job.lensId} circuit breaker opened for scope ${job.scopeKey}; halting remaining queue pass.`);
+          }
         } catch (error) {
+          recordLlmCircuitFailure(job?.scopeKey || 'global', 'lens', error);
           warn(`LIBRA lens ${job.lensId} run failed open`, error);
         }
+      }
+      if (deferred.length) {
+        lensQueue.unshift(...deferred);
       }
     };
     const kickLensQueue = () => {
       if (lensQueueRunning || state.lensHandoffFreezeDepth>0) return lensQueueRunning;
+      if (!lensQueue.some(job => !isLlmCircuitOpen(job?.scopeKey, 'lens'))) return null;
       lensQueueRunning = drainLensQueue().finally(() => {
         lensQueueRunning = null;
-        if (lensQueue.length) { if(state.lensHandoffFreezeDepth===0)kickLensQueue(); return; }
+        if (lensQueue.some(job => !isLlmCircuitOpen(job?.scopeKey, 'lens'))) {
+          if(state.lensHandoffFreezeDepth===0)kickLensQueue();
+          return;
+        }
         for (const resolve of lensQueueIdleWaiters.splice(0)) resolve();
       });
       return lensQueueRunning;
@@ -80431,10 +81378,18 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           const historyPart = recentSteps.length ? ` (이전 흐름: ${recentSteps.join(' → ')})` : '';
           return `- ${tag} (${`${personPart}${timePart}${dayPart} · ${lensSafeText(item.label, 24)}${topicMeta}`.replace(/^ · /, '')}) ${lensSafeText(item.text, 400)}${quote}${basisPart}${extraPart}${historyPart}`;
         };
+        const currentTurnForClock = Math.max(0, Number(pairs.at(-1)?.turn || 0));
+        const currentStoryDayRaw = Number(storyClock?.current?.storyDay);
         for (const record of [...records,...inheritedRecords]) {
           if (!record.inherited && record.worldlineId !== worldlineId) continue;
           if (!lensRecordStands(record)) { for (const item of asArray(record.items)) skip(lens, item, record, 'stale_source_revision'); continue; }
-          const recency = record.inherited ? 0 : Math.min(0.25, (Number(record.turnRange?.end || 0) / Math.max(1, pairs.length)) * 0.25);
+          const turnEnd = Number(record.turnRange?.end || 0);
+          const turnOrderRecency = record.inherited ? 0 : Math.min(0.25, (turnEnd / Math.max(1, pairs.length)) * 0.25);
+          const dayEntry = dayByTurn.get(turnEnd);
+          const dayVal = Number(dayEntry?.storyDay);
+          const recency = (!record.inherited && Number.isFinite(currentStoryDayRaw) && Number.isFinite(dayVal))
+            ? (0.20 * (1 / Math.sqrt(1 + Math.max(0, currentStoryDayRaw - dayVal) / 15)) + 0.05 * (1 / Math.sqrt(1 + Math.max(0, currentTurnForClock - turnEnd) / 120)))
+            : turnOrderRecency;
           for (const item of asArray(record.items)) {
             const entryKey = lensVectorEntryKey(record, item);
             if (supersedeState.supersededBy.has(entryKey)) { skip(lens, item, record, 'superseded_by_newer_note'); continue; }
@@ -80531,7 +81486,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         }
         list.length = 0;
         for (const candidate of rolledList) { delete candidate._rollupCtx; list.push(candidate); }
-        for (const candidate of list) if (candidate.ended) candidate.score -= 0.25;
+        const lensThroughTurn = Number(pairs.at(-1)?.turn || 0);
+        for (const candidate of list) {
+          if (candidate.ended) {
+            const endedAge = lensThroughTurn > 0 && Number(candidate.turnRange?.end || 0) > 0
+              ? Math.max(0, lensThroughTurn - Number(candidate.turnRange.end)) : 0;
+            candidate.score -= (endedAge >= 3 ? 0.55 : 0.25);
+          }
+        }
         list.sort((a, b) => b.score - a.score || Number(a.inherited)-Number(b.inherited) || Number(b.turnRange.end) - Number(a.turnRange.end));
         const newestByPerson = new Map();
         for (const candidate of list) if (candidate.inScene && lens.recall.role === 'current') {
@@ -80708,7 +81670,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
        queueReceiptRecovery, runReceiptRecoveryJob, recheckReceiptRecovery, getReceiptRecoveryStatus,
       resumeNeverStartedMicro, retryMicroAnalysis, repairMicroPublication, noteMicroRestoreBoundary,
       computeContiguousCanonicalFrontier, canonicalContiguousCurrentRefs, canonicalContiguousMemoryRefs, refreshCanonicalFrontiers,
-      buildQueryText, buildQueryBundle, extractQueryAnchors, splitMemorySections, buildMemoryRetrievalProjection, recall,
+      buildQueryText, buildQueryBundle, extractQueryAnchors, splitMemorySections, buildMemoryRetrievalProjection, recall, buildMacroArcDigest,
 
       debugBuildKnownPersonSpanInventory: (receiptValue, registryValue) => clone(buildKnownPersonSpanInventory(receiptValue, registryValue)),
       debugResolvePersonSpanInventory: (receiptValue, registryValue, candidatesValue) => clone(resolvePersonSpanInventory(receiptValue, registryValue, candidatesValue)),
@@ -81039,7 +82001,34 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       getLastResponseAuthorNote: () => clone(state.lastResponseAuthorNote || Runtime.lastResponseAuthorNote || null),
       getLastRecallViewer: () => clone(Runtime.lastMemoryRecallViewer || state.lastRecall?.delivery || null),
       debugRecallTokenStream: value => tokenStream(value).slice(),
-      getLocalVectorStorageStats: () => clone({ mode: PLUGIN_VECTOR_STORAGE_MODE, localCacheMode: LOCAL_VECTOR_STORAGE_MODE, cacheEntries: state.localVectorCache.size, lastMigration: state.lastEmbeddingMigration, ...state.localVectorStats }),
+      getLocalVectorStorageStats: () => clone({
+        mode: resolveCanonicalVectorQuantization() === 'int8' ? PLUGIN_VECTOR_STORAGE_MODE_INT8 : PLUGIN_VECTOR_STORAGE_MODE,
+        quantization: resolveCanonicalVectorQuantization(),
+        localCacheMode: LOCAL_VECTOR_STORAGE_MODE,
+        cacheEntries: state.localVectorCache.size,
+        lastMigration: state.lastEmbeddingMigration,
+        ...state.localVectorStats
+      }),
+      loadChatMemorySettingsOverride,
+      loadEffectiveMemorySettings,
+      saveChatMemorySettingsOverride,
+      clearChatMemorySettingsOverride,
+      getLlmCircuitState,
+      isLlmCircuitOpen,
+      recordLlmCircuitSuccess,
+      recordLlmCircuitFailure,
+      resetLlmCircuitBreaker: (scopeOrKey, lane) => {
+        const res = resetLlmCircuitBreaker(scopeOrKey, lane);
+        if (!state.disposed && state.lensHandoffFreezeDepth === 0 && lensQueue.length) void kickLensQueue();
+        return res;
+      },
+      kickLensQueue,
+      waitForLensQueueIdle,
+      enqueueLensJobForDebug: job => { lensQueue.push(job); return lensQueue.length; },
+      handleLibraProcessCutter,
+      libraCbsSelfTest,
+      syncLibraCutVar,
+      applyLibraContextCutter,
 
 
       debugProjectionHasVectorPayload: projectionHasVectorPayload,
@@ -98625,6 +99614,15 @@ advanced
       const result = await LibraMemoryCore.buildItoLoreReferenceContext(stage, batch, draft);
       return safeClone({ stage, meta: result.meta, block: result.block });
     },
+    debugEvalLightCbs: (input, ctx = {}) => evalLightCbs(input, ctx),
+    debugRunEditProcessRegexScripts: (inputText, scripts = [], cbsCtx = null) =>
+      runEditProcessRegexScripts(inputText, scripts, cbsCtx ? (s => evalLightCbs(s, cbsCtx)) : null),
+    debugCollectEditProcessScripts: (charObj = null, dbObj = null, chatObj = null, options = {}) =>
+      safeClone(collectEditProcessScripts(charObj, dbObj, chatObj, options)),
+    debugPreprocessTextWithEditProcess: (inputText, scripts = [], cbsContext = null) =>
+      preprocessTextWithEditProcess(inputText, scripts, cbsContext),
+    debugBuildMacroArcDigest: (head = null, canonicalRefs = [], options = {}) =>
+      LibraMemoryCore.buildMacroArcDigest(head, canonicalRefs, options),
     getLibrarianConfigurationPreview, acceptLibrarianConfiguration,
     getLibrarianPolicy: () => ({stageId:LIBRARIAN_STAGE_ID,engineVersion:LIBRARIAN_ENGINE_VERSION,normalDispatches:1,automaticExtraDispatches:0,retiredStages:RETIRED_MEMORY_STAGE_IDS.slice()}),
     async getLibraMemorySettings() { return await LibraMemoryCore.loadSettings(); },
@@ -98640,6 +99638,45 @@ advanced
       await LibraMemoryCore.refreshSnapshot();
       return result;
     },
+    async getChatMemorySettingsOverride(scopeKey = '') {
+      const targetScope = scopeKey || (await LibraMemoryCore.resolveContext().catch(() => null))?.scope?.scopeKey || '';
+      return safeClone(await LibraMemoryCore.loadChatMemorySettingsOverride(targetScope));
+    },
+    async saveChatMemorySettingsOverride(scopeKey = '', patch = {}) {
+      const resolvedScope = typeof scopeKey === 'string' && scopeKey
+        ? scopeKey
+        : (await LibraMemoryCore.resolveContext().catch(() => null))?.scope?.scopeKey || '';
+      const actualPatch = typeof scopeKey === 'object' && scopeKey !== null ? scopeKey : patch;
+      return safeClone(await LibraMemoryCore.saveChatMemorySettingsOverride(resolvedScope, actualPatch));
+    },
+    async clearChatMemorySettingsOverride(scopeKey = '') {
+      const targetScope = scopeKey || (await LibraMemoryCore.resolveContext().catch(() => null))?.scope?.scopeKey || '';
+      return await LibraMemoryCore.clearChatMemorySettingsOverride(targetScope);
+    },
+    async getEffectiveLibraMemorySettings(scopeKey = '') {
+      const targetScope = scopeKey || (await LibraMemoryCore.resolveContext().catch(() => null))?.scope?.scopeKey || '';
+      return safeClone(await LibraMemoryCore.loadEffectiveMemorySettings(targetScope));
+    },
+    debugLlmCircuitBreaker: Object.freeze({
+      get: (scopeKey, lane) => safeClone(LibraMemoryCore.getLlmCircuitState(scopeKey, lane)),
+      isOpen: (scopeKey, lane) => LibraMemoryCore.isLlmCircuitOpen(scopeKey, lane),
+      recordSuccess: (scopeKey, lane) => LibraMemoryCore.recordLlmCircuitSuccess(scopeKey, lane),
+      recordFailure: (scopeKey, lane, err, opts) => safeClone(LibraMemoryCore.recordLlmCircuitFailure(scopeKey, lane, err, opts)),
+      reset: (scopeKey, lane) => LibraMemoryCore.resetLlmCircuitBreaker(scopeKey, lane),
+      enqueueAndDrainLens: async job => {
+        LibraMemoryCore.enqueueLensJobForDebug(job);
+        await LibraMemoryCore.kickLensQueue();
+        await LibraMemoryCore.waitForLensQueueIdle();
+      }
+    }),
+    debugPhase4ContextCutter: Object.freeze({
+      cbsSelfTest: () => LibraMemoryCore.libraCbsSelfTest(),
+      syncCutVar: (scopeKey, cutIdx) => LibraMemoryCore.syncLibraCutVar(scopeKey, cutIdx),
+      processHook: data => LibraMemoryCore.handleLibraProcessCutter(data),
+      apply: (messages, opts) => LibraMemoryCore.applyLibraContextCutter(messages, opts),
+      getState: scopeKey => LibraMemoryCore.getContextCutterState(scopeKey),
+      resetState: scopeKey => LibraMemoryCore.resetContextCutterState(scopeKey)
+    }),
     async getEmbeddingSettings() { return await LibraMemoryCore.loadEmbeddingSettings(); },
     async saveEmbeddingSettings(value = {}) { return await LibraMemoryCore.saveEmbeddingSettings(value); },
     async getEmbeddingRebuildState() { return await LibraMemoryCore.loadEmbeddingRebuildState(); },
@@ -99353,6 +100390,14 @@ advanced
         registered.classicDisplay = { api: displayApi, handler };
       }
     } catch (error) { warn('LIBRA recall delimiter display cleanup unavailable.', error); }
+    try {
+      const processApi = getLiveApi(['addRisuScriptHandler']);
+      if (typeof processApi?.addRisuScriptHandler === 'function') {
+        const handler = data => LibraMemoryCore.handleLibraProcessCutter(data);
+        const result = await processApi.addRisuScriptHandler('process', handler);
+        if (result !== false) registered.processCutter = { api: processApi, handler };
+      }
+    } catch (error) { warn('LIBRA process context cutter registration unavailable.', error); }
     await registerOutputListener();
 
     let libraStorageStartupPromise = null;
@@ -99430,6 +100475,9 @@ advanced
       const displayRegistration = registered.classicDisplay;
       registered.classicDisplay = null;
       try { await displayRegistration?.api?.removeRisuScriptHandler?.('display', displayRegistration.handler); } catch (_) {}
+      const processRegistration = registered.processCutter;
+      registered.processCutter = null;
+      try { await processRegistration?.api?.removeRisuScriptHandler?.('process', processRegistration.handler); } catch (_) {}
       const outputRegistration = registered.output;
       registered.output = null;
       try {

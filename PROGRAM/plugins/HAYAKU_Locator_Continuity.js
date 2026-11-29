@@ -5,7 +5,6 @@
 //@allowed-ipc serial_gradation_agents_for_rp
 //@author rusinus12@gmail.com
 //@allowed-ipc flashback_hayaku_bridge
-//@allowed-ipc flashback_hayaku_bridge
 //@allowed-ipc libra
 //@allowed-ipc flashback_memory
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/Librarian-System/refs/heads/main/PROGRAM/plugins/HAYAKU_Locator_Continuity.js
@@ -842,6 +841,15 @@ const MemorySuiteExecutionContract = (() => {
   const STORAGE_LEDGER_VERSION = 'hayaku_storage_ledger_v2';
   const STORAGE_LEDGER_COMPAT_VERSIONS = new Set(['hayaku_storage_ledger_v1', STORAGE_LEDGER_VERSION]);
   const STORAGE_LEDGER_KEY_PREFIX = 'hayaku.v2.ledger.';
+  const STORAGE_LEDGER_CHUNK_PREFIX = 'hayaku.v2.ledger_chunk.';
+  const HAYAKU_LEDGER_CHUNK_LAYOUT = 'hayaku.dirty_chunks.v1';
+  const HAYAKU_DIRTY_CHUNK_SIZE = 16;
+  const HAYAKU_DIRTY_CHUNK_MIN_RECORDS = 16;
+  const HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX = 'hayaku.v2.settings_override.';
+  const HAYAKU_WORLDLINE_MAX_INACTIVE_NODES = 512;
+  const HAYAKU_LIBRA_STORY_CLOCK_IPC_SCHEMA = 'libra.story_clock_ipc.v1';
+  const HAYAKU_LIBRA_STORY_CLOCK_REQUEST_CHANNEL = 'libra_story_clock_request_v1';
+  const HAYAKU_LIBRA_STORY_CLOCK_RESPONSE_CHANNEL = 'libra_story_clock_response_v1';
   const SOURCE_EDIT_CONSENT_KEY_PREFIX = 'hayaku.v2.source-edit.';
   const SOURCE_EVIDENCE_KEY_PREFIX = 'hayaku.v2.source-evidence.';
   const HAYAKU_RECALL_INDEX_KEY_PREFIX = 'hayaku.v2.recall_index.';
@@ -1338,6 +1346,7 @@ const MemorySuiteExecutionContract = (() => {
     enabled: true,
     mode: 'auto',
     promptMode: 'auto',
+    packetProfile: 'auto',
     packetOutputSlot: 'auto',
     packetClosingTag: '',
     promptCache: 'structural',
@@ -2337,6 +2346,8 @@ const MODE_PROFILES = Object.freeze({
   const Memory = {
     settings: { ...DEFAULT_SETTINGS },
     settingsLoadedAt: 0,
+    chatSettingsOverrides: new Map(),
+    writtenLedgerChunkHashes: new Map(),
     hostDatabaseCache: null,
     store: null,
     lastBeforeRequest: null,
@@ -2391,6 +2402,10 @@ const MODE_PROFILES = Object.freeze({
     captureRawBodyCache: new Map(),
     parsedLedgerMemo: null,
     pendingCaptures: [],
+    autoCatchupState: new Map(),
+    modelReqActiveUntil: 0,
+    editProcessCache: new Map(),
+    activeEditProcessScripts: [],
     recoveryDebtInBandReservations: new Map(),
     messageRevisionCaches: new Map(),
     messageRevisionCacheStats: {
@@ -2549,6 +2564,14 @@ const MODE_PROFILES = Object.freeze({
       handler: null
     },
     displayHandler: {
+      registered: false,
+      registerError: '',
+      lastRunAt: 0,
+      runCount: 0,
+      lastError: '',
+      handler: null
+    },
+    processHandler: {
       registered: false,
       registerError: '',
       lastRunAt: 0,
@@ -14896,6 +14919,8 @@ const memorySuiteHayakuResolveKeyScope = async ({ key, currentScope, registry })
   }
   const scopePrefixes = [
     STORAGE_LEDGER_KEY_PREFIX,
+    STORAGE_LEDGER_CHUNK_PREFIX,
+    HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX,
     SOURCE_EDIT_CONSENT_KEY_PREFIX,
     HAYAKU_ANALYSIS_FAILURE_LOG_KEY_PREFIX,
     HAYAKU_PARTIAL_MEMORY_KEY_PREFIX,
@@ -14912,6 +14937,7 @@ const memorySuiteHayakuResolveKeyScope = async ({ key, currentScope, registry })
   if (prefix) {
     const rawScopeId = key.slice(prefix.length).trim();
     const scopeId = [
+      STORAGE_LEDGER_CHUNK_PREFIX,
       RECOVERY_VAULT_KEY_PREFIX,
       HAYAKU_NATIVE_REPAIR_CANDIDATE_KEY_PREFIX,
       HAYAKU_FAILED_ANALYSIS_MANIFEST_KEY_PREFIX,
@@ -15089,6 +15115,8 @@ async function memorySuiteHayakuValidateRestore(context = {}) {
       if (String(parsed.schema || '') !== HAYAKU_ARCHIVE_SCHEMA && String(parsed.schema || '') !== HAYAKU_ARCHIVE_GZIP_SCHEMA) errors.push('hayaku_restore_archive_schema_invalid');
     } else if (String(row.logicalKey || '').startsWith(HAYAKU_ARCHIVE_META_KEY_PREFIX)) {
       if (String(parsed.schema || '') !== HAYAKU_ARCHIVE_META_SCHEMA) errors.push('hayaku_restore_archive_meta_schema_invalid');
+    } else if (String(row.logicalKey || '').startsWith(STORAGE_LEDGER_CHUNK_PREFIX)) {
+      if (String(parsed.schema || '') !== 'hayaku.ledger_chunk.v1' || !Array.isArray(parsed.records)) errors.push('hayaku_restore_ledger_chunk_invalid');
     }
   }
   // Read restored physical rows, not routed reads or warm recovery caches. A
@@ -15518,7 +15546,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return {label:`패킷 ${(value.records||[]).length}개 · 슬롯 ${(value.slotHeads||[]).length}개`,primary:(value.records||[]).length,secondary:(value.slotHeads||[]).length,updatedAt:value.updatedAt};
   },
   namespace:'hayaku', displayName:'HAYAKU', pluginId:HAYAKU_PLUGIN_ID, pluginVersion:PLUGIN_VERSION, managementButton:false,
-  pluginPrefixes:[RECOVERY_EVIDENCE_MANIFEST_KEY_PREFIX,RECOVERY_EVIDENCE_CHUNK_KEY_PREFIX,HAYAKU_RECALL_INDEX_KEY_PREFIX,SOURCE_EVIDENCE_KEY_PREFIX,SOURCE_EDIT_CONSENT_KEY_PREFIX,STORAGE_LEDGER_KEY_PREFIX,STORAGE_RECONCILIATION_JOURNAL_KEY,HAYAKU_PARTIAL_MEMORY_KEY_PREFIX,RECOVERY_VAULT_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_RUN_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_CANDIDATE_KEY_PREFIX,HAYAKU_NATIVE_COLD_START_RUN_KEY_PREFIX,HAYAKU_NATIVE_REGEN_RUN_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_INDEX_KEY_PREFIX,HAYAKU_ANALYSIS_FAILURE_LOG_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_MANIFEST_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_CHUNK_KEY_PREFIX,HAYAKU_ARCHIVE_KEY_PREFIX,HAYAKU_ARCHIVE_META_KEY_PREFIX],
+  pluginPrefixes:[RECOVERY_EVIDENCE_MANIFEST_KEY_PREFIX,RECOVERY_EVIDENCE_CHUNK_KEY_PREFIX,HAYAKU_RECALL_INDEX_KEY_PREFIX,SOURCE_EVIDENCE_KEY_PREFIX,SOURCE_EDIT_CONSENT_KEY_PREFIX,STORAGE_LEDGER_KEY_PREFIX,STORAGE_LEDGER_CHUNK_PREFIX,HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX,STORAGE_RECONCILIATION_JOURNAL_KEY,HAYAKU_PARTIAL_MEMORY_KEY_PREFIX,RECOVERY_VAULT_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_RUN_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_CANDIDATE_KEY_PREFIX,HAYAKU_NATIVE_COLD_START_RUN_KEY_PREFIX,HAYAKU_NATIVE_REGEN_RUN_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_INDEX_KEY_PREFIX,HAYAKU_ANALYSIS_FAILURE_LOG_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_MANIFEST_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_CHUNK_KEY_PREFIX,HAYAKU_ARCHIVE_KEY_PREFIX,HAYAKU_ARCHIVE_META_KEY_PREFIX],
   currentScopeProvider:memorySuiteHayakuCurrentScope, resolveKeyScope:memorySuiteHayakuResolveKeyScope,
   strictPluginScopePrefixes:[RECOVERY_EVIDENCE_MANIFEST_KEY_PREFIX,RECOVERY_EVIDENCE_CHUNK_KEY_PREFIX],
   preResolveKeyScope:true,
@@ -15590,6 +15618,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       Memory.copiedChatSourceLedgerGeneration = copiedChatSourceLedgerRuntime.revision;
       if (Memory.copiedChatSourceCache.size > 0) {
         Memory.copiedChatSourceCache.clear();
+        Memory.chatSettingsOverrides.clear();
+        Memory.writtenLedgerChunkHashes.clear();
         Memory.copiedChatSourceCacheStats.invalidations += 1;
       }
       return true;
@@ -16712,6 +16742,52 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       Memory.displayHandler.registered = false;
       Memory.displayHandler.handler = null;
     };
+    const addProcessHandler = async handler => {
+      await refreshInfo();
+      const current = host('addRisuScriptHandler');
+      if (typeof current?.addRisuScriptHandler !== 'function') {
+        Memory.processHandler.registered = false;
+        Memory.processHandler.registerError = 'addRisuScriptHandler_unavailable';
+        return false;
+      }
+      const wrapped = async content => {
+        if (Memory.unloaded || !ownsRuntime()) return content;
+        Memory.processHandler.runCount += 1;
+        Memory.processHandler.lastRunAt = now();
+        try {
+          return await handler(content);
+        } catch (error) {
+          Memory.processHandler.lastError = text(error?.message || error || 'process_handler_failed');
+          return content;
+        }
+      };
+      try {
+        try {
+          if (Memory.processHandler.handler && typeof current.removeRisuScriptHandler === 'function') {
+            await current.removeRisuScriptHandler('process', Memory.processHandler.handler);
+          }
+        } catch (_) {}
+        await current.addRisuScriptHandler('process', wrapped);
+        Memory.processHandler.handler = wrapped;
+        Memory.processHandler.registered = true;
+        Memory.processHandler.registerError = '';
+        return true;
+      } catch (error) {
+        Memory.processHandler.registered = false;
+        Memory.processHandler.registerError = text(error?.message || error || 'process_handler_register_failed').slice(0, 240);
+        return false;
+      }
+    };
+    const removeProcessHandler = async () => {
+      try {
+        const current = host('removeRisuScriptHandler');
+        if (Memory.processHandler.handler && typeof current?.removeRisuScriptHandler === 'function') {
+          await current.removeRisuScriptHandler('process', Memory.processHandler.handler);
+        }
+      } catch (_) {}
+      Memory.processHandler.registered = false;
+      Memory.processHandler.handler = null;
+    };
     const addOutputHandler = async handler => {
       await refreshInfo();
       const current = host('addRisuScriptHandler');
@@ -16954,7 +17030,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       purgeLegacyHayakuStorage, copiedChatSourceId, memorySessionBridgeMarker, inferCopiedChatSource, currentChatScope, literalHostAuthority, literalDeviceStorageAuthority,
       addBeforeRequest, removeBeforeRequest, addAfterRequest, removeAfterRequest,
       addBodyInterceptor, removeBodyInterceptor,
-      addDisplayHandler, removeDisplayHandler, addOutputHandler, removeOutputHandler,
+      addDisplayHandler, removeDisplayHandler, addProcessHandler, removeProcessHandler, addOutputHandler, removeOutputHandler,
       addChatOutputListener, removeChatOutputListener, onUnload
     });
   })();
@@ -21060,6 +21136,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       enabledRaw,
       modeRaw,
       promptModeRaw,
+      packetProfileRaw,
       packetOutputSlotRaw,
       packetClosingTagRaw,
       promptCacheRaw,
@@ -21102,6 +21179,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       readArg('hayaku_enabled', String(DEFAULT_SETTINGS.enabled)),
       readArg('hayaku_mode', DEFAULT_SETTINGS.mode),
       readArg('hayaku_prompt_mode', DEFAULT_SETTINGS.promptMode),
+      readArg('hayaku_packet_profile', DEFAULT_SETTINGS.packetProfile),
       readArg('hayaku_packet_output_slot', DEFAULT_SETTINGS.packetOutputSlot),
       readArg('hayaku_packet_closing_tag', DEFAULT_SETTINGS.packetClosingTag),
       readArg('hayaku_prompt_cache', DEFAULT_SETTINGS.promptCache),
@@ -21164,6 +21242,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       enabled: falsySetting(enabledRaw) ? false : true,
       mode: ['auto', 'fast', 'balanced', 'deep'].includes(text(modeRaw).trim()) ? text(modeRaw).trim() : DEFAULT_SETTINGS.mode,
       promptMode: ['auto', 'balanced', 'full'].includes(text(promptModeRaw).trim()) ? text(promptModeRaw).trim() : DEFAULT_SETTINGS.promptMode,
+      packetProfile: ['auto', 'full', 'compact', 'critical'].includes(text(packetProfileRaw).trim().toLowerCase()) ? text(packetProfileRaw).trim().toLowerCase() : DEFAULT_SETTINGS.packetProfile,
       packetOutputSlot: ['auto', 'tail', 'wrapper', 'footer'].includes(text(packetOutputSlotRaw).trim()) ? text(packetOutputSlotRaw).trim() : 'auto',
       packetClosingTag: /^<\/[A-Za-z][A-Za-z0-9_.:-]{0,63}>$/.test(text(packetClosingTagRaw).trim()) ? text(packetClosingTagRaw).trim() : '',
       promptCache: ['off', 'structural', 'native'].includes(text(promptCacheRaw).trim()) ? text(promptCacheRaw).trim() : DEFAULT_SETTINGS.promptCache,
@@ -21224,6 +21303,68 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     Memory.settingsArgumentInputs=JSON.stringify([...argumentInputs].sort());
     Memory.settingsLoadedAt = now();
     return Memory.settings;
+  };
+
+  const hayakuNormalizeScopeKeyString = value => text(typeof value === 'string' ? value : value?.key || value?.scopeKey || '').trim();
+  const hayakuChatSettingsOverrideKey = scopeKey => `${HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX}${hayakuNormalizeScopeKeyString(scopeKey)}`;
+  const computeHayakuSparseSettingsDiff = (patch, baseSettings) => {
+    const base = objectish(baseSettings) ? baseSettings : DEFAULT_SETTINGS;
+    const src = objectish(patch) ? patch : {};
+    const out = {};
+    for (const [k, v] of Object.entries(src)) {
+      if (v === undefined || !Object.prototype.hasOwnProperty.call(base, k)) continue;
+      if (JSON.stringify(v) !== JSON.stringify(base[k])) out[k] = clone(v);
+    }
+    return out;
+  };
+  const loadChatSettingsOverride = async (scopeOrKey, options = {}) => {
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) return {};
+    if (options.force !== true && Memory.chatSettingsOverrides.has(scopeKey)) {
+      return clone(Memory.chatSettingsOverrides.get(scopeKey), {});
+    }
+    const outcome = await RisuCompat.getStorageItemOutcome(hayakuChatSettingsOverrideKey(scopeKey));
+    const parsed = outcome.state === 'fulfilled' && outcome.value
+      ? (typeof outcome.value === 'string' ? safeJsonParse(outcome.value, {}) : outcome.value)
+      : {};
+    const sparse = objectish(parsed?.overrides) ? clone(parsed.overrides, {}) : {};
+    Memory.chatSettingsOverrides.set(scopeKey, sparse);
+    return clone(sparse, {});
+  };
+  const loadEffectiveSettings = async (scopeOrKey, options = {}) => {
+    const base = objectish(options.baseSettings) ? options.baseSettings : await loadSettings(options.force === true);
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) return base;
+    const override = await loadChatSettingsOverride(scopeKey, options);
+    if (!objectish(override) || !Object.keys(override).length) return base;
+    return { ...base, ...override };
+  };
+  const saveChatSettingsOverride = async (scopeOrKey, patch = {}) => {
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) throw new Error('HAYAKU_CHAT_OVERRIDE_SCOPE_REQUIRED');
+    const base = await loadSettings(true);
+    const existing = await loadChatSettingsOverride(scopeKey);
+    const sparse = computeHayakuSparseSettingsDiff({ ...existing, ...(objectish(patch) ? patch : {}) }, base);
+    Memory.chatSettingsOverrides.set(scopeKey, sparse);
+    const key = hayakuChatSettingsOverrideKey(scopeKey);
+    if (!Object.keys(sparse).length) {
+      await RisuCompat.removeStorageItem(key).catch(() => false);
+    } else {
+      await RisuCompat.setStorageItem(key, JSON.stringify({
+        schema: 'hayaku.chat_settings_override.v1',
+        scopeKey,
+        overrides: sparse,
+        updatedAt: now()
+      }));
+    }
+    return await loadEffectiveSettings(scopeKey, { baseSettings: base });
+  };
+  const clearChatSettingsOverride = async scopeOrKey => {
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) return false;
+    Memory.chatSettingsOverrides.delete(scopeKey);
+    await RisuCompat.removeStorageItem(hayakuChatSettingsOverrideKey(scopeKey)).catch(() => false);
+    return true;
   };
 
   const emptyStore = () => ({
@@ -21462,7 +21603,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   } catch (_) {}
 
   const RequestKindCore = (() => {
-    const MAIN_TYPES = new Set(['model']);
+    const MAIN_TYPES = new Set(['model', 'main']);
     const PROTECTED_AUXILIARY_TYPES = new Set(['submodel', 'sub-model', 'sub_model', 'memory', 'emotion', 'otherax', 'other-ax', 'other_ax', 'translate', 'translation']);
     const moduleMarkerPattern = /(?:<\s*\/?\s*(?:lb-[a-z0-9-]+|lightboard-[a-z0-9-]+)\b|\blb-(?:rerolling|pending|lazy|reroll|interaction-identifier|xnai)\b|재생성\s*중)/i;
     const hardAuxiliaryMarkerPattern = /(?:<\/?\s*lb-process\b|\blb-xnai-editing\b|\blb-xnai-gen\/|\[LightBoard\]|\bLightBoard\s+Backend\b|<\s*\/?\s*lightboard-[a-z0-9-]+\b|\[LBDATA START\][\s\S]*?(?:lb-rerolling|lb-pending|lb-interaction-identifier|lb-xnai))/i;
@@ -21578,12 +21719,17 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const missingMainEvidence = mainEvidenceAbsent && !mainEvidenceFailOpen;
       if (missingMainEvidence) reasons.push('missing_main_chat_evidence');
       if (mainEvidenceFailOpen) reasons.push('main_type_without_evidence_fail_open');
-      const hardAuxiliary = structuredOutputOnly || (!mainType && (hardAuxiliaryMarkerPattern.test(body)
+      const hasAnyMsgProvenance = ensureArray(messages).some(m => m && typeof m === 'object' && (
+        Boolean(text(m.memo || m.chatId || m.chat_id || m.messageId || m.message_id || m.m_id || m.msgId || m.saying || '').trim())
+        || (objectish(m.generationInfo) && Object.keys(m.generationInfo).length > 0)
+      ));
+      const noProvenanceMain = mainType && !hasAnyMsgProvenance;
+      const hardAuxiliary = structuredOutputOnly || ((!mainType || noProvenanceMain) && (hardAuxiliaryMarkerPattern.test(body)
         || isLightBoardStructuredPrompt(body)
         || structuredImagePromptPattern.test(body)
         || structuredTranslationPromptPattern.test(body)));
       if (hardAuxiliary) reasons.push('hard_auxiliary_prompt');
-      const auxiliary = !mainType || structuredOutputOnly || missingMainEvidence;
+      const auxiliary = !mainType || structuredOutputOnly || missingMainEvidence || hardAuxiliary;
       const moduleOnly = auxiliary && isModuleOnlyPrompt(body);
       if (moduleOnly) reasons.push('module_only_prompt');
       const effectiveText = stripModuleArtifacts(body);
@@ -21789,6 +21935,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const isBackstageUserPayload = value => BACKSTAGE_PAYLOAD_RE.test(text(value));
   const isOwnedBackstageUserPayload = value => OWNED_BACKSTAGE_PAYLOAD_RE.test(text(value));
   const isExternalMemoryInjectionPayload = value => EXTERNAL_MEMORY_INJECTION_RE.test(text(value));
+  const isSyntheticUserMeta = value => /^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(text(value).trim());
   const OPAQUE_PROVIDER_PAYLOAD_KEYS = new Set([
     'thoughts', 'thought', 'thinking',
     'reasoning', 'reasoning_content', 'reasoningContent', 'reasoning_text', 'reasoningText', 'reasoning_details', 'reasoningDetails',
@@ -21941,7 +22088,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       if (role && !/user|human/i.test(role)) continue;
       const body = messageContent(list[i]);
       const stripped = stripHayakuBlocks(body).trim();
-      if (!stripped || isBackstageUserPayload(body) || isExternalMemoryInjectionPayload(body)) continue;
+      if (!stripped || isBackstageUserPayload(body) || isExternalMemoryInjectionPayload(body) || isSyntheticUserMeta(body)) continue;
       if (RequestKindCore.isModuleOnlyPrompt(stripped) || RequestKindCore.isHardAuxiliaryPrompt(stripped)) continue;
       legacyCandidates.push({ index: i, text: stripped });
       if (legacyCandidates.length >= 2) break;
@@ -21974,6 +22121,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const LIBRARIAN_OOC_MODE_MARKER = '[LIBRARIAN_OOC_MODE:ACTIVE]';
   const LIBRARIAN_OOC_TAG_RE = /^\s*(?:<(?:thinking|thoughts?|think)\b[^>]*>[\s\S]*?<\/(?:thinking|thoughts?|think)>\s*)*<ooc\b[^>]*>[\s\S]*<\/ooc>\s*$/i;
   const isOocResponseContent = (value = '') => LIBRARIAN_OOC_TAG_RE.test(String(value ?? ''));
+  const isNaturalOocInput = (value = '') => {
+    const t = String(value ?? '').trim();
+    if (!t) return false;
+    if (/^(?:\(ooc\b|\[ooc\b|ooc\s*:)/i.test(t)) return true;
+    const stripped = t.replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc\s*>/gi, '').trim();
+    return stripped.length === 0 && /<ooc\b/i.test(t);
+  };
   const extractLibrarianOocMessageText = (msg) => {
     if (!msg) return '';
     const raw = msg?.content ?? msg?.data ?? msg?.text ?? msg?.message ?? msg?.mes ?? '';
@@ -21996,11 +22150,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     const rawUserText = String(resolvedUserText || fallbackUserText || '');
     const emptyTargets = { libra: false, hayaku: false, flashback: false };
-    if (!active) {
-      return { active: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
+    const naturalOoc = !active && isNaturalOocInput(rawUserText);
+    if (!active && !naturalOoc) {
+      return { active: false, naturalOoc: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
     }
     const targets = { libra: false, hayaku: false, flashback: false };
     let rest = rawUserText.trim();
+    if (naturalOoc) rest = rest.replace(/^(?:\(ooc\b\s*[:：]?|\[ooc\b\s*[:：]?|ooc\s*[:：])\s*/i, '').replace(/[)\]]\s*$/, '').trim();
     const tokenRe = /^@(기억|memory|전체|all|lib|리브라|libra|하야쿠|hayaku|플래시백|flashback|fb)(?=$|[\s,:：])[\s,:：]*/i;
     let matchedAny = false;
     while (rest) {
@@ -22021,7 +22177,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       }
       rest = rest.slice(m[0].length).trim();
     }
-    return { active: true, triggered: matchedAny, targets, queryText: rest, rawUserText };
+    return { active: true, naturalOoc, triggered: matchedAny, targets, queryText: matchedAny || !naturalOoc ? rest : '', rawUserText };
   };
   const buildHayakuOocTimelineMatches = (packets = [], queryText = '', limit = 5, maxChars = 1500) => {
     const list = Array.isArray(packets) ? packets : [];
@@ -23041,6 +23197,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   };
   const stripHayakuFromMessagePayloads = (msg = {}, options = {}) => {
     if (!msg || typeof msg !== 'object') return { message: msg, changed: false, removed: 0 };
+    if (options.preserveSystem === true && roleOf(msg) === 'system' && String(msg?.memo || '').trim() !== RUNTIME_CONTEXT_MEMO) {
+      return { message: msg, changed: false, removed: 0 };
+    }
     const result = stripHayakuPayloadValue(msg, options);
     return { message: result.value, changed: result.changed, removed: result.removed };
   };
@@ -25453,6 +25612,61 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       nodes
     };
   };
+
+  const HAYAKU_TERMINAL_INACTIVE_NODE_STATUSES = new Set(['superseded', 'inactive_variant', 'detached_branch', 'retired', 'orphaned']);
+  const pruneInactiveWorldlineNodes = (worldlineValue, records = [], maxInactive = HAYAKU_WORLDLINE_MAX_INACTIVE_NODES) => {
+    const worldline = normalizeTurnWorldline(worldlineValue);
+    const cap = Math.max(0, Math.floor(Number(maxInactive ?? HAYAKU_WORLDLINE_MAX_INACTIVE_NODES)));
+    const nodes = ensureArray(worldline.nodes);
+    if (!nodes.length) return { worldline, prunedCount: 0, protectedCount: 0, inactiveBefore: 0, inactiveAfter: 0 };
+    const byId = new Map(nodes.map(n => [n.turnNodeId, n]));
+    const protectedIds = new Set();
+    for (const node of nodes) {
+      if (node.status === 'active' || node.status === 'quarantined') protectedIds.add(node.turnNodeId);
+    }
+    let headCursor = text(worldline.headTurnNodeId || '').trim();
+    const walkGuard = new Set();
+    while (headCursor && !walkGuard.has(headCursor)) {
+      walkGuard.add(headCursor);
+      protectedIds.add(headCursor);
+      const node = byId.get(headCursor);
+      headCursor = node ? text(node.parentTurnNodeId || '').trim() : '';
+    }
+    for (const record of ensureArray(records)) {
+      for (const candidate of [record?.ownerTurnNodeId, record?.worldlineNodeId, record?.locator?.ownerTurnNodeId]) {
+        const id = text(candidate || '').trim();
+        if (id && byId.has(id)) protectedIds.add(id);
+      }
+    }
+    const unprotectedInactive = nodes.filter(node => !protectedIds.has(node.turnNodeId) && HAYAKU_TERMINAL_INACTIVE_NODE_STATUSES.has(node.status));
+    if (unprotectedInactive.length <= cap) {
+      return {
+        worldline,
+        prunedCount: 0,
+        protectedCount: protectedIds.size,
+        inactiveBefore: unprotectedInactive.length,
+        inactiveAfter: unprotectedInactive.length
+      };
+    }
+    const sortedVictimPool = unprotectedInactive.slice().sort((a, b) => (
+      (Number(a.updatedAt || a.createdAt || 0) - Number(b.updatedAt || b.createdAt || 0))
+      || (Number(a.originalOrdinal || 0) - Number(b.originalOrdinal || 0))
+      || String(a.turnNodeId).localeCompare(String(b.turnNodeId))
+    ));
+    const dropCount = unprotectedInactive.length - cap;
+    const dropIds = new Set(sortedVictimPool.slice(0, dropCount).map(n => n.turnNodeId));
+    const keptNodes = nodes.filter(n => !dropIds.has(n.turnNodeId));
+    return {
+      worldline: {
+        ...worldline,
+        nodes: keptNodes
+      },
+      prunedCount: dropIds.size,
+      protectedCount: protectedIds.size,
+      inactiveBefore: unprotectedInactive.length,
+      inactiveAfter: cap
+    };
+  };
   const finalizedBindingUsablePairPackets = pair => {
     const byHash = new Map();
     [...ensureArray(pair?.validPackets), ...ensureArray(pair?.repairablePackets)]
@@ -26315,6 +26529,233 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     stableMessageSourceId(message)
       || (Number(index) >= 0 ? `index:${Number(index)}` : '')
   );
+  const HAYAKU_EDIT_PROCESS_TTL_MS = 60000;
+  const HAYAKU_EDIT_PROCESS_MAX_PATTERN_CHARS = 2000;
+  const HAYAKU_EDIT_PROCESS_MAX_INPUT_CHARS = 200000;
+  const hayakuEditProcessCompiledCache = new Map();
+
+  const evalLightCbs = (input, ctx = {}, depth = 0) => {
+    const str = String(input ?? '');
+    if (!str || depth > 16 || !str.includes('{{')) return str;
+    const chatVars = ctx.chatVars && typeof ctx.chatVars === 'object' ? ctx.chatVars : (ctx.chatVars = {});
+    const globalVars = ctx.globalVars && typeof ctx.globalVars === 'object' ? ctx.globalVars : {};
+    const evalSimple = expr => {
+      const inner = String(expr || '').trim();
+      if (!inner || /^(?:specialcomment|inlay)::/i.test(inner)) return `{{${inner}}}`;
+      const parts = inner.split('::');
+      const cmd = (parts[0] || '').trim().toLowerCase();
+      if (cmd === 'user') return String(ctx.personaName ?? ctx.userName ?? 'User');
+      if (cmd === 'char' || cmd === 'bot') return String(ctx.charName ?? ctx.characterName ?? 'Character');
+      if (cmd === 'chat_index') return String(ctx.chatIndex ?? 0);
+      if (cmd === 'getvar' || cmd === 'var') return String(chatVars[parts[1]] ?? 'null');
+      if (cmd === 'getglobalvar') return String(globalVars[parts[1]] ?? 'null');
+      if (cmd === 'setvar') { chatVars[parts[1]] = String(parts[2] ?? ''); return ''; }
+      if (cmd === 'equal') return String(evalLightCbs(parts[1] || '', ctx, depth + 1) === evalLightCbs(parts[2] || '', ctx, depth + 1));
+      if (cmd === 'greater_equal') return String(Number(evalLightCbs(parts[1] || '0', ctx, depth + 1)) >= Number(evalLightCbs(parts[2] || '0', ctx, depth + 1)));
+      if (cmd === 'or') return String(parts.slice(1).some(p => { const v = evalLightCbs(p, ctx, depth + 1); return v === 'true' || v === '1'; }));
+      return `{{${inner}}}`;
+    };
+    let out = '';
+    for (let i = 0; i < str.length;) {
+      const m = str.slice(i).match(/^\{\{#(if|when)(?:::|\s+)/i);
+      if (m) {
+        let bd = 1, p = i + 2;
+        while (p < str.length && bd > 0) {
+          if (str[p] === '{' && str[p + 1] === '{') { bd += 1; p += 2; }
+          else if (str[p] === '}' && str[p + 1] === '}') { bd -= 1; if (bd === 0) break; p += 2; }
+          else p += 1;
+        }
+        const closeTag = `{{/${m[1].toLowerCase()}}}`;
+        const endIdx = bd === 0 ? str.toLowerCase().indexOf(closeTag, p + 2) : -1;
+        if (bd === 0 && endIdx >= 0) {
+          const cond = str.slice(i + m[0].length, p);
+          const body = str.slice(p + 2, endIdx);
+          const val = evalLightCbs(cond, ctx, depth + 1).trim().toLowerCase();
+          if (val && val !== 'false' && val !== '0' && val !== 'null') {
+            out += evalLightCbs(body, ctx, depth + 1).replace(/^\r?\n|\r?\n$/g, '');
+          }
+          i = endIdx + closeTag.length;
+          continue;
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    for (let pass = 0; pass < 4 && out.includes('{{'); pass += 1) {
+      const next = out.replace(/\{\{([^{}]+)\}\}/g, (_, inner) => evalSimple(inner));
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  };
+
+  const normalizeEditProcessRegexEntry = entry => {
+    if (!entry || typeof entry !== 'object') return null;
+    const normalized = {
+      comment: String(entry.comment ?? ''),
+      in: String(entry.in ?? ''),
+      out: String(entry.out ?? ''),
+      type: String(entry.type ?? ''),
+      ableFlag: Boolean(entry.ableFlag),
+      flag: typeof entry.flag === 'string' ? entry.flag : ''
+    };
+    if (normalized.type !== 'editprocess' || !normalized.in || normalized.out.startsWith('@@')) return null;
+    return normalized;
+  };
+
+  const sortEditProcessScripts = list => {
+    if (!Array.isArray(list) || !list.length) return [];
+    const bucketOf = f => f.includes('<move_top>') ? 0 : (f.includes('<move_bottom>') ? 2 : 1);
+    const orderOf = f => { const m = /<order\s+(-?\d+)>/i.exec(f); return m ? Number(m[1]) : 0; };
+    const entries = [];
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const s = normalizeEditProcessRegexEntry(list[idx]);
+      if (!s) continue;
+      const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+      entries.push({ s, flagText, bucket: bucketOf(flagText), order: orderOf(flagText), idx });
+    }
+    entries.sort((a, b) => (a.bucket - b.bucket) || (b.order - a.order) || (a.idx - b.idx));
+    return entries.map(item => item.s);
+  };
+
+  const compileEditProcessFlags = entry => {
+    const flagText = entry?.ableFlag ? String(entry.flag || 'g') : 'g';
+    const meta = (flagText.includes('<ignore_case>') ? 'i' : '')
+      + (flagText.includes('<multiline>') ? 'm' : '')
+      + (flagText.includes('<dotall>') ? 's' : '')
+      + (flagText.includes('<global>') ? 'g' : '');
+    const cleanedFlags = flagText.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
+    let flags = Array.from(new Set((cleanedFlags + meta).split(''))).join('');
+    if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
+    return flags;
+  };
+
+  const runEditProcessRegexScripts = (inputText, scripts, cbsFn = null) => {
+    let cur = String(inputText ?? '').replace(/\r\n/g, '\n');
+    if (!cur || !Array.isArray(scripts) || !scripts.length || cur.length > HAYAKU_EDIT_PROCESS_MAX_INPUT_CHARS) return cur;
+    const sorted = sortEditProcessScripts(scripts);
+    for (const s of sorted) {
+      try {
+        const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+        const inPattern = (s.ableFlag && flagText.includes('<cbs>') && s.in.includes('{{') && typeof cbsFn === 'function')
+          ? String(cbsFn(s.in))
+          : s.in;
+        if (!inPattern || inPattern.length > HAYAKU_EDIT_PROCESS_MAX_PATTERN_CHARS) continue;
+        const flags = compileEditProcessFlags(s);
+        const cacheKey = `${flags}\u0000${inPattern}`;
+        let re = hayakuEditProcessCompiledCache.get(cacheKey);
+        if (!re) {
+          re = new RegExp(inPattern, flags);
+          if (hayakuEditProcessCompiledCache.size >= 256) hayakuEditProcessCompiledCache.delete(hayakuEditProcessCompiledCache.keys().next().value);
+          hayakuEditProcessCompiledCache.set(cacheKey, re);
+        }
+        re.lastIndex = 0;
+        if (!re.test(cur)) continue;
+        re.lastIndex = 0;
+        let rawOut = String(s.out ?? '').replace(/\\n/g, '\n');
+        if (flagText.includes('<no_end_nl>') && rawOut.endsWith('\n')) rawOut = rawOut.slice(0, -1);
+        cur = cur.replace(re, (...args) => {
+          const whole = args[0];
+          const hasGroups = args.length >= 4 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null && typeof args[args.length - 2] === 'string';
+          const groups = hasGroups ? args[args.length - 1] : null;
+          const inputStr = hasGroups ? args[args.length - 2] : args[args.length - 1];
+          const offset = hasGroups ? args[args.length - 3] : args[args.length - 2];
+          const caps = hasGroups ? args.slice(1, -3) : args.slice(1, -2);
+          const substituted = rawOut.replace(/\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g, (tok, gName, numStr) => {
+            if (tok === '$$') return '$';
+            if (tok === '$&') return whole;
+            if (tok === '$`') return typeof inputStr === 'string' ? inputStr.slice(0, offset) : '';
+            if (tok === "$'") return typeof inputStr === 'string' ? inputStr.slice(offset + whole.length) : '';
+            if (gName !== undefined) return groups && groups[gName] !== undefined ? String(groups[gName]) : '';
+            const n = parseInt(numStr, 10);
+            if (n === 0) return whole;
+            return (n >= 1 && n <= caps.length && caps[n - 1] !== undefined) ? String(caps[n - 1]) : '';
+          });
+          return (substituted.includes('{{') && typeof cbsFn === 'function') ? String(cbsFn(substituted)) : substituted;
+        });
+      } catch (_) {}
+    }
+    return cur;
+  };
+
+  const collectEditProcessScripts = (charObj = null, dbObj = null, chatObj = null, options = {}) => {
+    const collected = [];
+    if (options.useCharRegex !== false && charObj && typeof charObj === 'object') {
+      const charScripts = Array.isArray(charObj.customscript)
+        ? charObj.customscript
+        : (Array.isArray(charObj.customScripts) ? charObj.customScripts : []);
+      for (const entry of charScripts) {
+        const normalized = normalizeEditProcessRegexEntry(entry);
+        if (normalized) collected.push(normalized);
+      }
+    }
+    if (options.useModuleRegex !== false && dbObj && typeof dbObj === 'object') {
+      const modulePools = [dbObj.modules, dbObj.installedModules, dbObj.customModules].filter(Array.isArray);
+      if (modulePools.length) {
+        const enabledIds = new Set([
+          ...(Array.isArray(dbObj.enabledModules) ? dbObj.enabledModules : []),
+          ...(Array.isArray(chatObj?.modules) ? chatObj.modules : []),
+          ...(Array.isArray(charObj?.modules) ? charObj.modules : [])
+        ].map(v => String(v || '').trim()).filter(Boolean));
+        const seenMod = new Set();
+        for (const pool of modulePools) {
+          for (const mod of pool) {
+            if (!mod || typeof mod !== 'object') continue;
+            const modId = String(mod.id || mod.name || mod.namespace || '').trim();
+            if (!modId || !enabledIds.has(modId) || seenMod.has(modId)) continue;
+            seenMod.add(modId);
+            const modScripts = Array.isArray(mod.regex) ? mod.regex : (Array.isArray(mod.customScripts) ? mod.customScripts : []);
+            for (const entry of modScripts) {
+              const normalized = normalizeEditProcessRegexEntry(entry);
+              if (normalized) collected.push(normalized);
+            }
+          }
+        }
+      }
+    }
+    return sortEditProcessScripts(collected);
+  };
+
+  const loadHayakuEditProcessScripts = async (scopeKey = '', chatObj = null, options = {}) => {
+    const cacheMap = Memory.editProcessCache || (Memory.editProcessCache = new Map());
+    const key = String(scopeKey || '__default__');
+    const cached = !options.force ? cacheMap.get(key) : null;
+    if (cached && now() - cached.at < HAYAKU_EDIT_PROCESS_TTL_MS) {
+      Memory.activeEditProcessScripts = cached.scripts;
+      return cached.scripts;
+    }
+    let charObj = null;
+    let dbObj = null;
+    try {
+      const charApi = apiCandidates().find(c => typeof c?.getCharacter === 'function' || typeof c?.getChar === 'function') || RisuCompat.api();
+      if (typeof charApi?.getCharacter === 'function') charObj = await Promise.resolve(charApi.getCharacter()).catch(() => null);
+      else if (typeof charApi?.getChar === 'function') charObj = await Promise.resolve(charApi.getChar()).catch(() => null);
+    } catch (_) {}
+    try {
+      const dbApi = apiCandidates().find(c => typeof c?.getDatabase === 'function') || RisuCompat.api();
+      if (typeof dbApi?.getDatabase === 'function') {
+        dbObj = await Promise.resolve(dbApi.getDatabase(['modules', 'enabledModules'])).catch(() => null);
+      }
+    } catch (_) {}
+    const scripts = collectEditProcessScripts(charObj, dbObj, chatObj, options);
+    if (cacheMap.size >= 32) cacheMap.delete(cacheMap.keys().next().value);
+    cacheMap.set(key, { scripts, at: now() });
+    Memory.activeEditProcessScripts = scripts;
+    return scripts;
+  };
+
+  const preprocessHayakuProjectionText = (value, options = null) => {
+    const raw = text(value || '');
+    if (!raw) return raw;
+    const scripts = Array.isArray(options?.editProcessScripts)
+      ? options.editProcessScripts
+      : (Array.isArray(Memory.activeEditProcessScripts) && options?.skipEditProcess !== true ? Memory.activeEditProcessScripts : []);
+    const cbsFn = options?.cbsCtx || options?.expandCbs ? (s => evalLightCbs(s, options?.cbsCtx || {})) : null;
+    const afterCbs = cbsFn && raw.includes('{{') ? String(cbsFn(raw)) : raw;
+    if (!scripts.length) return afterCbs;
+    return runEditProcessRegexScripts(afterCbs, scripts, s => evalLightCbs(s, options?.cbsCtx || {}));
+  };
+
   // Illustration payloads are presentation, never a narrative revision. Keep
   // non-image text inside the tag and all unrelated markup byte-for-byte.
   const stripIllustrationOnlyCarriers = value => memorySuiteProjectSourceTags(value, 'hayaku');
@@ -26341,7 +26782,12 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if (/^(?:assistant|model)$/i.test(role)) body = body.replace(/^(?:assistant|model)\s*:\s*/i, '').trim();
     return body;
   };
-  const canonicalHistoryText = (value, role = '') => memorySuiteCanonicalSource(value,'hayaku') ?? canonicalHistoryTextLegacy(stripIllustrationOnlyCarriers(value), role);
+  const canonicalHistoryText = (value, role = '', options = null) => {
+    const explicit = memorySuiteCanonicalSource(value, 'hayaku');
+    if (explicit !== null) return explicit;
+    const base = canonicalHistoryTextLegacy(stripIllustrationOnlyCarriers(value), role);
+    return preprocessHayakuProjectionText(base, options);
+  };
   const messageRevisionCacheScope = scopeKeyInput => {
     const scopeKey = compact(scopeKeyInput || '__unknown_scope__', 196) || '__unknown_scope__';
     let cache = Memory.messageRevisionCaches.get(scopeKey);
@@ -36455,6 +36901,291 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       ordinal: Number(packet?.worldlineOrdinal || packet?.targetPairIndex || packet?.historicalOrdinal || packet?.messageIndex || 0) || 0
     };
   };
+  const HAYAKU_DAY_MIN = 1440;
+  const HAYAKU_CLOCK_PART_TABLE = Object.freeze([
+    { re: /(?:이른\s*새벽|동틀\s*무렵|early\s*dawn)/i, tod: 300, label: '이른 새벽' },
+    { re: /(?:새벽|여명|dawn)/i, tod: 360, label: '새벽' },
+    { re: /(?:이른\s*아침|early\s*morning)/i, tod: 450, label: '이른 아침' },
+    { re: /(?:아침|오전|morning)/i, tod: 540, label: '아침' },
+    { re: /(?:정오|한낮|점심|noon|midday)/i, tod: 720, label: '낮' },
+    { re: /(?:낮|대낮)/i, tod: 780, label: '낮' },
+    { re: /(?:늦은\s*오후|해질\s*녘|황혼|노을|late\s*afternoon|dusk|sunset)/i, tod: 1020, label: '늦은 오후' },
+    { re: /(?:오후|afternoon)/i, tod: 870, label: '오후' },
+    { re: /(?:저녁|밤무렵|evening)/i, tod: 1140, label: '저녁' },
+    { re: /(?:한밤중|심야|late\s*night)/i, tod: 1380, label: '심야' },
+    { re: /(?:자정|midnight)/i, tod: 0, label: '자정' },
+    { re: /(?:밤|야간|night)/i, tod: 1290, label: '밤' }
+  ]);
+  const hayakuClockAbsMin = (y, m, d, hh = 0, mm = 0) => Math.floor(Date.UTC(y, m - 1, d, hh, mm) / 60000);
+  const hayakuClockTodMin = m => ((Math.floor(m) % HAYAKU_DAY_MIN) + HAYAKU_DAY_MIN) % HAYAKU_DAY_MIN;
+  const hayakuClockRelOffset = s => {
+    let off = 0;
+    let has = false;
+    if (/다음날|이튿날|익일|next day|following day|tomorrow/i.test(s)) { off += HAYAKU_DAY_MIN; has = true; }
+    else if (/이틀\s*(?:후|뒤|지나|경과)|2일\s*(?:후|뒤)/i.test(s)) { off += 2 * HAYAKU_DAY_MIN; has = true; }
+    else if (/사흘\s*(?:후|뒤)|3일\s*(?:후|뒤)/i.test(s)) { off += 3 * HAYAKU_DAY_MIN; has = true; }
+    else {
+      const dm = s.match(/(\d+)\s*(?:일|days?)\s*(?:후|뒤|지나|경과|later)/i);
+      if (dm) { off += Math.min(365, Math.max(1, Number(dm[1]) || 1)) * HAYAKU_DAY_MIN; has = true; }
+    }
+    const hm = s.match(/(\d+)\s*(?:시간|hours?)\s*(?:후|뒤|later)/i);
+    if (hm) { off += Math.min(72, Math.max(1, Number(hm[1]) || 1)) * 60; has = true; }
+    const mm = s.match(/(\d+)\s*(?:분|min(?:utes?)?)\s*(?:후|뒤|later)/i);
+    if (mm) { off += Math.min(360, Math.max(1, Number(mm[1]) || 1)); has = true; }
+    if (!has && /^(?:직후|잠시\s*후|곧|shortly\s*after)$/i.test(s.trim())) { off = 15; has = true; }
+    return has ? off : null;
+  };
+  const hayakuFormatStoryClock = st => {
+    if (!st) return '';
+    const m = st.s;
+    if (st.ax === 'abs') {
+      const dt = new Date(m * 60000);
+      const y = dt.getUTCFullYear();
+      const mo = dt.getUTCMonth() + 1;
+      const d = dt.getUTCDate();
+      const dateStr = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      if (st.p === 'day') return dateStr;
+      if (st.p === 'part') {
+        const tod = hayakuClockTodMin(m);
+        const found = HAYAKU_CLOCK_PART_TABLE.find(row => Math.abs(row.tod - tod) <= 45);
+        return `${dateStr} ${found ? found.label : `${String(dt.getUTCHours()).padStart(2, '0')}:00`}`;
+      }
+      return `${dateStr} ${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}`;
+    }
+    const day = Math.floor(m / HAYAKU_DAY_MIN) + 1;
+    const tod = hayakuClockTodMin(m);
+    if (st.p === 'day') return `${day}일차`;
+    if (st.p === 'part') {
+      const found = HAYAKU_CLOCK_PART_TABLE.find(row => Math.abs(row.tod - tod) <= 45);
+      return `${day}일차 ${found ? found.label : ''}`.trim();
+    }
+    return `${day}일차 ${String(Math.floor(tod / 60)).padStart(2, '0')}:${String(tod % 60).padStart(2, '0')}`;
+  };
+  const parseHayakuClockExpression = (raw, base) => {
+    const s = text(raw).trim();
+    if (!s || /^시간\s*불명$|^unknown$/i.test(s)) return null;
+    if (/^(?:유지|same|계속)$/i.test(s) && base) return { st: { ...base }, isRelative: true, isSame: true };
+    let hh = null;
+    let mm = 0;
+    let hasClock = false;
+    const hm = s.match(/(\d{1,2})\s*:\s*(\d{2})/);
+    if (hm && Number(hm[1]) <= 23 && Number(hm[2]) <= 59) {
+      hh = Number(hm[1]);
+      mm = Number(hm[2]);
+      hasClock = true;
+    } else {
+      const kh = s.match(/(?:(오전|오후|새벽|밤|낮|저녁)\s*)?(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분)?/);
+      if (kh) {
+        hh = Number(kh[2]);
+        mm = kh[3] ? Number(kh[3]) : 0;
+        const ap = text(kh[1]);
+        if ((ap === '오후' || ap === '밤' || ap === '저녁') && hh < 12) hh += 12;
+        if ((ap === '오전' || ap === '새벽') && hh === 12) hh = 0;
+        if (hh <= 23 && mm <= 59) hasClock = true;
+      }
+    }
+    let part = null;
+    if (!hasClock) {
+      for (const row of HAYAKU_CLOCK_PART_TABLE) {
+        if (row.re.test(s)) { part = row.tod; break; }
+      }
+    }
+    const tod = hasClock ? (hh * 60 + mm) : part;
+    const precision = hasClock ? 'minute' : (part != null ? 'part' : 'day');
+    const ymd = s.match(/(\d{4})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})/);
+    const md = !ymd && s.match(/(\d{1,2})\s*[월/.-]\s*(\d{1,2})\s*일?/);
+    if (ymd || md) {
+      let y = ymd ? Number(ymd[1]) : (base && base.ax === 'abs' ? new Date(base.s * 60000).getUTCFullYear() : 2026);
+      const mo = ymd ? Number(ymd[2]) : Number(md[1]);
+      const d = ymd ? Number(ymd[3]) : Number(md[2]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        let dayStart = hayakuClockAbsMin(y, mo, d, 0, 0);
+        if (md && base && base.ax === 'abs' && dayStart < base.s - 180 * HAYAKU_DAY_MIN) {
+          y += 1;
+          dayStart = hayakuClockAbsMin(y, mo, d, 0, 0);
+        }
+        const tVal = tod != null ? dayStart + tod : dayStart;
+        return {
+          st: { ax: 'abs', s: tVal, e: tVal, p: precision, ...(md ? { ny: true } : {}) },
+          isRelative: false
+        };
+      }
+    }
+    const dayExplicit = s.match(/^(\d+)\s*일\s*차|(\d+)일차/);
+    const relOff = hayakuClockRelOffset(s);
+    if (dayExplicit) {
+      const dn = Math.max(1, Number(dayExplicit[1] || dayExplicit[2]) || 1) - 1;
+      const baseDay0 = base && base.ax === 'abs' ? (base.s - hayakuClockTodMin(base.s) - ((Number(base.anchorDayOffset) || 0) * HAYAKU_DAY_MIN)) : 0;
+      const tVal = baseDay0 + dn * HAYAKU_DAY_MIN + (tod ?? 0);
+      return {
+        st: { ax: base && base.ax === 'abs' ? 'abs' : 'rel', s: tVal, e: tVal, p: precision },
+        isRelative: true
+      };
+    }
+    if (relOff != null && base) {
+      const baseDay = base.s - hayakuClockTodMin(base.s);
+      const shiftedDay = relOff >= HAYAKU_DAY_MIN
+        ? baseDay + Math.floor(relOff / HAYAKU_DAY_MIN) * HAYAKU_DAY_MIN + (tod ?? hayakuClockTodMin(base.s))
+        : base.s + relOff;
+      const finalT = (tod != null && relOff < HAYAKU_DAY_MIN) ? (baseDay + tod < base.s - 60 ? baseDay + HAYAKU_DAY_MIN + tod : baseDay + tod) : shiftedDay;
+      return {
+        st: { ax: base.ax, s: finalT, e: finalT, p: precision },
+        isRelative: true
+      };
+    }
+    if (tod != null) {
+      const cur = base || { ax: 'rel', s: 0, e: 0, p: 'day' };
+      const curDay = cur.s - hayakuClockTodMin(cur.s);
+      // Night rollover: 60-minute tolerance window before advancing to +1 day.
+      const dayStart = base && (curDay + tod < cur.s - 60) ? curDay + HAYAKU_DAY_MIN : curDay;
+      return {
+        st: { ax: cur.ax, s: dayStart + tod, e: dayStart + tod, p: precision },
+        isRelative: true
+      };
+    }
+    return null;
+  };
+  const computeHayakuStoryClock = (packets = [], options = {}) => {
+    const states = ensureArray(packets)
+      .map(packet => (packet && typeof packet === 'object' && Object.prototype.hasOwnProperty.call(packet, 'ordinal') ? packet : sceneBatonPacketState(packet)))
+      .filter(Boolean)
+      .sort((a, b) => a.ordinal - b.ordinal
+        || Number(a.packet?.messageIndex || 0) - Number(b.packet?.messageIndex || 0)
+        || Number(a.packet?.capturedAt || 0) - Number(b.packet?.capturedAt || 0));
+    const anchorDate = text(options?.anchorDate || '').trim();
+    const anchorMatch = anchorDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    let curSt = anchorMatch
+      ? { ax: 'abs', s: hayakuClockAbsMin(Number(anchorMatch[1]), Number(anchorMatch[2]), Number(anchorMatch[3]), 0, 0), e: hayakuClockAbsMin(Number(anchorMatch[1]), Number(anchorMatch[2]), Number(anchorMatch[3]), 0, 0), p: 'day' }
+      : null;
+    const entries = [];
+    let dateConflictCount = 0;
+    let firstAbsRef = null;
+    for (const row of states) {
+      const rawTime = text(row.time || '').trim();
+      const parsed = rawTime ? parseHayakuClockExpression(rawTime, curSt) : null;
+      let dateConflict = false;
+      let inherited = false;
+      if (parsed && curSt && curSt.ax === 'abs' && parsed.st.ax === 'abs' && !parsed.st.ny && parsed.st.s < curSt.s - 60) {
+        dateConflict = true;
+        dateConflictCount += 1;
+        inherited = true;
+      } else if (parsed) {
+        curSt = parsed.st;
+        if (!firstAbsRef && parsed.st.ax === 'abs' && !parsed.st.ny) firstAbsRef = { idx: entries.length, st: { ...parsed.st } };
+      } else if (curSt) {
+        inherited = true;
+      }
+      entries.push({ ordinal: row.ordinal, rawTime, st: curSt ? { ...curSt } : null, inherited, dateConflict });
+    }
+    const tailTime = text(options?.sceneBaton?.time || '').trim();
+    if (!states.length && tailTime) {
+      const parsedTail = parseHayakuClockExpression(tailTime, curSt);
+      if (parsedTail) {
+        curSt = parsedTail.st;
+        entries.push({ ordinal: 1, rawTime: tailTime, st: { ...curSt }, inherited: false, dateConflict: false });
+      }
+    }
+    // Retroactive backfill: if early turns used relative days before an absolute anchor appeared later.
+    if (firstAbsRef && firstAbsRef.idx > 0 && entries.slice(0, firstAbsRef.idx).some(e => e.st?.ax === 'rel')) {
+      const prevE = entries[firstAbsRef.idx - 1];
+      if (prevE?.st?.ax === 'rel') {
+        const rollover = hayakuClockTodMin(firstAbsRef.st.s) < hayakuClockTodMin(prevE.st.s) - 60 ? 1 : 0;
+        const absDayStart = firstAbsRef.st.s - hayakuClockTodMin(firstAbsRef.st.s);
+        const relDayIdx = Math.floor(prevE.st.s / HAYAKU_DAY_MIN) + rollover;
+        const day1AbsStart = absDayStart - relDayIdx * HAYAKU_DAY_MIN;
+        for (let k = 0; k < firstAbsRef.idx; k += 1) {
+          if (entries[k].st?.ax === 'rel') {
+            entries[k].st = {
+              ax: 'abs',
+              s: day1AbsStart + entries[k].st.s,
+              e: day1AbsStart + entries[k].st.e,
+              p: entries[k].st.p
+            };
+          }
+        }
+      }
+    }
+    if (!curSt) return null;
+    const finalSt = entries.at(-1)?.st || curSt;
+    const baseDayStart = finalSt.ax === 'rel'
+      ? 0
+      : (entries.find(e => e.st?.ax === 'abs')?.st?.s ?? finalSt.s);
+    const day = finalSt.ax === 'rel'
+      ? Math.floor(finalSt.s / HAYAKU_DAY_MIN) + 1
+      : Math.max(1, Math.floor((finalSt.s - (baseDayStart - hayakuClockTodMin(baseDayStart))) / HAYAKU_DAY_MIN) + 1);
+    const tod = hayakuClockTodMin(finalSt.s);
+    const timeOfDay = finalSt.p === 'minute'
+      ? `${String(Math.floor(tod / 60)).padStart(2, '0')}:${String(tod % 60).padStart(2, '0')}`
+      : (finalSt.p === 'part' ? (HAYAKU_CLOCK_PART_TABLE.find(r => Math.abs(r.tod - tod) <= 45)?.label || '') : '');
+    const display = hayakuFormatStoryClock(finalSt);
+    const isoDate = finalSt.ax === 'abs' ? new Date(finalSt.s * 60000).toISOString().slice(0, 10) : '';
+    return {
+      schema: 'hayaku.story_clock.v1',
+      display,
+      line: display ? `[STORY CLOCK] 현재: ${display}` : '',
+      day,
+      timeOfDay,
+      date: isoDate,
+      anchorDate,
+      dateConflictCount,
+      estimated: false,
+      source: 'hayaku_local',
+      timelineEntries: entries.length
+    };
+  };
+  let libraStoryClockIpcNegativeUntil = 0;
+  const readLibraStoryClockViaIpc = async (scope, options = {}) => {
+    if (Memory.unloaded || !ownsRuntime()) return null;
+    if (options.force !== true && Date.now() < libraStoryClockIpcNegativeUntil) return null;
+    const ipcApi = apiCandidates().find(c => typeof c?.addPluginChannelListener === 'function' && typeof c?.postPluginChannelMessage === 'function') || null;
+    if (!ipcApi) return null;
+    const requestId = `hsc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const timeoutMs = Math.max(40, Math.min(2000, Number(options.timeoutMs) || 80));
+    let settled = false;
+    let listener = null;
+    let reg = null;
+    let timer = null;
+    try {
+      return await new Promise(resolve => {
+        const done = value => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (!value) libraStoryClockIpcNegativeUntil = Date.now() + 10000;
+          try {
+            if (typeof reg === 'function') void reg();
+            else if (typeof reg?.dispose === 'function') void reg.dispose();
+            else if (typeof reg?.remove === 'function') void reg.remove();
+            else if (listener) void ipcApi.removePluginChannelListener?.(HAYAKU_LIBRA_STORY_CLOCK_RESPONSE_CHANNEL, listener);
+          } catch (_) {}
+          resolve(value);
+        };
+        listener = (msg, meta = {}) => {
+          if (meta?.sender !== 'libra') return;
+          if (!msg || msg.schema !== HAYAKU_LIBRA_STORY_CLOCK_IPC_SCHEMA || msg.kind !== 'response' || msg.requestId !== requestId) return;
+          done(msg.ok && objectish(msg.storyClock) ? msg.storyClock : null);
+        };
+        timer = setTimeout(() => done(null), timeoutMs);
+        timer?.unref?.();
+        Promise.resolve(ipcApi.addPluginChannelListener(HAYAKU_LIBRA_STORY_CLOCK_RESPONSE_CHANNEL, listener))
+          .then(registration => {
+            if (registration === false || settled) { done(null); return; }
+            reg = registration;
+            return Promise.resolve(ipcApi.postPluginChannelMessage('libra', HAYAKU_LIBRA_STORY_CLOCK_REQUEST_CHANNEL, {
+              schema: HAYAKU_LIBRA_STORY_CLOCK_IPC_SCHEMA,
+              kind: 'request',
+              requestId,
+              action: 'read_story_clock',
+              scopeKey: hayakuNormalizeScopeKeyString(scope)
+            }));
+          })
+          .catch(() => done(null));
+      });
+    } catch (_) {
+      return null;
+    }
+  };
+
   const buildSceneBaton = (packets = [], options = {}) => {
     const states = ensureArray(packets)
       .map(sceneBatonPacketState)
@@ -37065,31 +37796,44 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       'Do not mention this repair instruction in visible output.'
     ].join('\n');
   };
-  const buildPacketRuntimeSkeletonInstruction = (settings = Memory.settings || DEFAULT_SETTINGS) => {
+  const buildPacketRuntimeSkeletonInstruction = (settings = Memory.settings || DEFAULT_SETTINGS, options = {}) => {
     if (packetCoreWriteSuppressed(settings)) return '';
+    const lean = options?.compact === true || options?.critical === true;
     const lines = [
       RUNTIME_PACKET_SHAPE_START,
-      'Emit exactly one current_snapshot packet; never omit it in favor of prose alone. Keep these instructions out of visible output.',
+      lean
+        ? 'Emit one current_snapshot packet; keep these instructions out of visible output.'
+        : 'Emit exactly one current_snapshot packet; never omit it in favor of prose alone. Keep these instructions out of visible output.',
       ...packetPlacementRuleLines(settings, false, { terse: true }),
-      'Copy RUNTIME META CONSTANTS into meta. Copy every lineage key and value exactly, including empty strings: an empty parent_turn_node_id is a root and stays empty. Author semantic fields using the packet contract; these constants are not a completed packet.'
+      lean
+        ? 'Copy RUNTIME META CONSTANTS into meta (keep empty parent_turn_node_id empty).'
+        : 'Copy RUNTIME META CONSTANTS into meta. Copy every lineage key and value exactly, including empty strings: an empty parent_turn_node_id is a root and stays empty. Author semantic fields using the packet contract; these constants are not a completed packet.'
     ];
     if (text(settings?.requestLineage?.mode || '').trim().toLowerCase() === 'reroll') {
       const target = Math.max(1, Number(settings?.requestLineage?.targetPairIndex || 0) || 1);
-      lines.push(`REROLL T${target}: author from THIS completed visible response, not the superseded variant. Retain prior facts only when independently supported by accepted memory, objective canon, or this response.`);
+      lines.push(lean
+        ? `REROLL T${target}: author from THIS completed response; retain only independently supported facts.`
+        : `REROLL T${target}: author from THIS completed visible response, not the superseded variant. Retain prior facts only when independently supported by accepted memory, objective canon, or this response.`);
     }
     if (settings?.outputContract?.structuredData?.embeddedRequired === true) {
-      lines.push('Finish the preset-required machine-readable block first; place the HAYAKU packet outside that block in the resolved slot.');
+      lines.push(lean
+        ? 'Finish the required structured block first; place packet outside in the resolved slot.'
+        : 'Finish the preset-required machine-readable block first; place the HAYAKU packet outside that block in the resolved slot.');
     }
     const maxResponse = Number(settings?.hostOutputBudget?.maxResponse);
     if (Number.isFinite(maxResponse) && maxResponse > 0) {
-      lines.push(`Host-reported maxResponse: ${Math.floor(maxResponse)} tokens for this request, not a separate packet allowance. Complete the required prose and packet within the available output; remove repeated facts and optional aliases before sacrificing required fields or closing markers. Provider reasoning may share this limit; do not print reasoning.`);
+      lines.push(lean
+        ? `Host-reported maxResponse: ${Math.floor(maxResponse)} tokens (prose+packet); trim optional aliases before required fields/markers, no reasoning.`
+        : `Host-reported maxResponse: ${Math.floor(maxResponse)} tokens for this request, not a separate packet allowance. Complete the required prose and packet within the available output; remove repeated facts and optional aliases before sacrificing required fields or closing markers. Provider reasoning may share this limit; do not print reasoning.`);
     }
     const meta = {schema:HAYAKU_PACKET_SCHEMA_V2.schema, packet_type:'current_snapshot',
       packet_schema_rev:HAYAKU_PACKET_SCHEMA_V2.revision, scene_id:packetActiveSceneIdForSettings(settings)};
     const lineage = requestPacketLineageObject(settings);
     if (lineage) meta.lineage = lineage;
     lines.push('RUNTIME META CONSTANTS:', JSON.stringify(meta),
-      `MARKER ENVELOPE (raw lines, no code fence or HTML comments): ${PACKET_START} on its own line, the single JSON object, then ${PACKET_END} on the final line.`,
+      lean
+        ? `MARKER ENVELOPE (raw JSON lines, no code fence/HTML comments): ${PACKET_START} / JSON / ${PACKET_END}`
+        : `MARKER ENVELOPE (raw lines, no code fence or HTML comments): ${PACKET_START} on its own line, the single JSON object, then ${PACKET_END} on the final line.`,
       RUNTIME_PACKET_SHAPE_END);
     return lines.join('\n').trim();
   };
@@ -37661,7 +38405,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   // Whole literal admission/publication readset. This is deliberately separate
   // from the accepted-packet inventory: an unselected host row is authority too.
   const HAYAKU_READSET_ARGUMENTS = Object.freeze([
-    'enabled','mode','prompt_mode','packet_output_slot','packet_closing_tag','prompt_cache','recall_preset','max_items_per_axis',
+    'enabled','mode','prompt_mode','packet_profile','packet_output_slot','packet_closing_tag','prompt_cache','recall_preset','max_items_per_axis',
     'bm25_channel','bm25_weight','memory_language','debug','packet_recovery','after_request_auto_repair',
     'background_auto_repair','native_auto_repair','cold_start_batch_turns','packet_coverage_audit',
     'packet_coverage_fallback_recall','display_scrubber','recall_relatedness_weight','recall_recency_weight',
@@ -38487,8 +39231,18 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return `${packetOpen}\n${packetEnd}\n${packetShape}`;
   };
 
-  const buildPacketTerminalCompletionSeal = (settings = Memory.settings || DEFAULT_SETTINGS, _options = {}) => {
+  const buildPacketTerminalCompletionSeal = (settings = Memory.settings || DEFAULT_SETTINGS, options = {}) => {
     if (packetCoreWriteSuppressed(settings)) return '';
+    if (options?.critical === true) {
+      return [SIDE_WRITE_TAIL_MARKER,
+        'Finish visible output + one current_snapshot as raw JSON between markers (no fences/checklists/reasoning).',
+        packetTerminalFinalSealLine(settings, false)].join('\n').trim();
+    }
+    if (options?.compact === true) {
+      return [SIDE_WRITE_TAIL_MARKER,
+        'Finish visible output and one current_snapshot as raw JSON between markers; check JSON, lineage, supported content, and both markers without printing checklists or fences.',
+        packetTerminalFinalSealLine(settings, false)].join('\n').trim();
+    }
     return [SIDE_WRITE_TAIL_MARKER,
       'Finish the required visible output and exactly one current_snapshot. Before finishing, silently check JSON, exact runtime lineage, supported content and both packet markers. Do not output a checklist or reasoning.',
       // A fenced packet is not extracted, so the fence has to be forbidden here: the shared rules
@@ -38692,7 +39446,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const compactStaticWrite = compactStaticContract.text;
     const criticalStaticWrite = criticalStaticContract.text;
     const healthRepairHint = buildPacketHealthRepairHint(settings);
-    const runtimeSkeletonInstruction = buildPacketRuntimeSkeletonInstruction(settings);
+    const fullRuntimeSkeleton = buildPacketRuntimeSkeletonInstruction(settings);
+    const compactRuntimeSkeleton = buildPacketRuntimeSkeletonInstruction(settings, { compact: true });
+    const criticalRuntimeSkeleton = buildPacketRuntimeSkeletonInstruction(settings, { critical: true });
+    const runtimeSkeletonInstruction = fullRuntimeSkeleton;
+    const skeletonForProfile = profile => profile === CACHE_STATIC_PROFILE_CRITICAL
+      ? criticalRuntimeSkeleton
+      : (profile === CACHE_STATIC_PROFILE_COMPACT ? compactRuntimeSkeleton : fullRuntimeSkeleton);
     // Keep the legacy diagnostic field as an alias for one release; the exact
     // lineage now lives once inside the runtime skeleton rather than in a
     // separate repeated instruction.
@@ -38704,7 +39464,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const selectedRowKeys = uniq(packetCoreRows.map(({ axis, row }) => packetCoreRecallDeliveryRowKey(axis, row)).filter(Boolean), 128);
     const atomicMinimumChars = (outputContractSuppressed || otherAxPromptWithheld)
       ? 0
-      : packetCoreJoinLength([criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, criticalTerminalSeal]);
+      : packetCoreJoinLength([criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, criticalTerminalSeal]);
     const inactive = reason => ({
       active: false,
       reason,
@@ -38740,15 +39500,24 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if (outputContractSuppressed) return inactive('structured_output_only');
     if (!otherAxPromptWithheld) {
       if (cap <= 0) return inactive('insufficient_context_budget');
-      if (!criticalStaticWrite || !runtimeSkeletonInstruction || !criticalTerminalSeal || atomicMinimumChars <= 0 || atomicMinimumChars > cap) {
+      if (!criticalStaticWrite || !criticalRuntimeSkeleton || !criticalTerminalSeal || atomicMinimumChars <= 0 || atomicMinimumChars > cap) {
         return inactive('insufficient_context_budget');
       }
     }
 
+    const requestedProfile = ['auto', 'full', 'compact', 'critical'].includes(text(settings?.packetProfile).trim().toLowerCase())
+      ? text(settings?.packetProfile).trim().toLowerCase()
+      : 'auto';
+    const preferredStaticCandidates = requestedProfile === 'critical'
+      ? [criticalStaticContract]
+      : (requestedProfile === 'compact' ? [compactStaticContract, criticalStaticContract] : staticCandidates);
+    const preferredTerminalSeals = requestedProfile === 'critical'
+      ? [criticalTerminalSeal]
+      : (requestedProfile === 'compact' ? [compactTerminalSeal, criticalTerminalSeal] : [fullTerminalSeal, compactTerminalSeal, criticalTerminalSeal]);
     const terminalSeal = otherAxPromptWithheld
       ? ''
-      : ([fullTerminalSeal, compactTerminalSeal, criticalTerminalSeal]
-          .find(candidate => candidate && packetCoreJoinLength([criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, candidate]) <= cap)
+      : (preferredTerminalSeals
+          .find(candidate => candidate && packetCoreJoinLength([criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, candidate]) <= cap)
           || criticalTerminalSeal);
     let sceneBatonText = '';
     let selectedStaticContract = otherAxPromptWithheld ? { profile: '', hash: '', text: '' } : criticalStaticContract;
@@ -38757,41 +39526,41 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     } else if (structuralCache) {
       // Cache profile changes invalidate the provider prefix. Exhaust the
       // variable scene/recall allowance before lowering full -> compact -> critical.
-      selectedStaticContract = staticCandidates.find(candidate => candidate.text
-        && packetCoreJoinLength([candidate.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal]) <= cap)
+      selectedStaticContract = preferredStaticCandidates.find(candidate => candidate.text
+        && packetCoreJoinLength([candidate.text, healthRepairHint, skeletonForProfile(candidate.profile), terminalSeal]) <= cap)
         || criticalStaticContract;
       const sceneBudget = packetCoreAvailablePartChars(
         [],
-        [selectedStaticContract.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal],
+        [selectedStaticContract.text, healthRepairHint, skeletonForProfile(selectedStaticContract.profile), terminalSeal],
         cap
       );
       sceneBatonText = fitPacketCoreWholeLinesToBudget(sceneBaton?.text || '', sceneBudget, 2);
     } else {
       // Preserve the v2.3.26 off-mode budget and byte layout exactly.
-      const sceneBudget = packetCoreAvailablePartChars([], [criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, terminalSeal], cap);
+      const sceneBudget = packetCoreAvailablePartChars([], [criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, terminalSeal], cap);
       sceneBatonText = fitPacketCoreWholeLinesToBudget(sceneBaton?.text || '', sceneBudget, 2);
       const memoryBudgetWithCritical = packetCoreAvailablePartChars(
         [sceneBatonText],
-        [criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, terminalSeal],
+        [criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, terminalSeal],
         cap
       );
       const desiredMemoryFloor = packetCoreRows.length
         ? Math.min(PACKET_CORE_MIN_MEMORY_CHARS, memoryBudgetWithCritical)
         : 0;
-      selectedStaticContract = staticCandidates
+      selectedStaticContract = preferredStaticCandidates
         .find(candidate => candidate.text
-          && packetCoreJoinLength([sceneBatonText, candidate.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal]) <= cap
+          && packetCoreJoinLength([sceneBatonText, candidate.text, healthRepairHint, skeletonForProfile(candidate.profile), terminalSeal]) <= cap
           && packetCoreAvailablePartChars(
             [sceneBatonText],
-            [candidate.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal],
+            [candidate.text, healthRepairHint, skeletonForProfile(candidate.profile), terminalSeal],
             cap
           ) >= desiredMemoryFloor)
         || criticalStaticContract;
     }
     const staticWrite = otherAxPromptWithheld ? '' : selectedStaticContract.text;
     const effectiveHealthHint = otherAxPromptWithheld ? '' : healthRepairHint;
-    const effectiveRuntimeSkeleton = otherAxPromptWithheld ? '' : runtimeSkeletonInstruction;
-    const effectiveLineageInstruction = otherAxPromptWithheld ? '' : lineageInstruction;
+    const effectiveRuntimeSkeleton = otherAxPromptWithheld ? '' : skeletonForProfile(selectedStaticContract.profile);
+    const effectiveLineageInstruction = otherAxPromptWithheld ? '' : effectiveRuntimeSkeleton;
     const packetAuthoringChars = otherAxPromptWithheld
       ? 0
       : packetCoreJoinLength([
@@ -39058,7 +39827,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const sourceMessages = ensureArray(messages);
     const clean = sourceMessages
       .filter(msg => !shouldDropOutgoingMessage(msg))
-      .map(msg => stripHayakuFromMessagePayloads(msg, { looseMarkers: /^(assistant|model)$/i.test(roleOf(msg)) }).message)
+      .map(msg => stripHayakuFromMessagePayloads(msg, { preserveSystem: true, looseMarkers: /^(assistant|model)$/i.test(roleOf(msg)) }).message)
       .filter(msg => {
         const body = messageContent(msg);
         return body.trim() || hasOpaqueProviderPayload(msg);
@@ -39278,8 +40047,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   // recall prompt instead of an outgoing request. Another reader asks for this; nothing is sent.
   const handleBeforeRequest = async (messages = [], requestType = 'model', mode = null) => {
     const recallOnly = mode?.recallOnly === true;
+    if (Memory.nativeRecovery?.llmInFlight === true && !recallOnly) return messages;
     const recallRequestId = ++hayakuRecallRequests.sequence;
-    const modelRequest = text(requestType || 'model').trim().toLowerCase() === 'model';
+    const modelRequest = ['model', 'main'].includes(text(requestType || 'model').trim().toLowerCase());
     let sourceInputReady = true;
     if (modelRequest) {
       if (!recallOnly) { hayakuInputRequestActive=true;hayakuReanalysisLifetime+=1; }
@@ -39377,7 +40147,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const sanitizedMessages = stage('stripAuxiliaryPackets', () => ensureArray(messages)
         .filter(message => !shouldDropOutgoingMessage(message))
         .map(msg => {
-          const result = stripHayakuFromMessagePayloads(msg);
+          const result = stripHayakuFromMessagePayloads(msg, { preserveSystem: true });
           hayakuPacketCharsRemoved += result.removed;
           return result.message;
         }));
@@ -39417,7 +40187,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     };
     try {
       debugLog('beforeRequest:start', { requestType, messages: ensureArray(messages).length });
-      const configuredMainTypes = ['model'];
+      const configuredMainTypes = ['model', 'main'];
       const mainRequestEvidence = modelMainRequestEvidence(messages);
       requestClass = stage('classifyRequest', () => RequestKindCore.classify(requestType, messages, '', {
         ...(configuredMainTypes ? { mainTypes: configuredMainTypes } : {}),
@@ -39454,6 +40224,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       if (requestClass.auxiliary) {
         return sanitizeAuxiliaryMessages(requestClass);
       }
+      if (!recallOnly) Memory.modelReqActiveUntil = now() + 90000;
       if (!recallOnly) {
         const oocState = parseLibrarianOocRequest(messages, latestUserText(messages));
         if (oocState.active) {
@@ -39521,6 +40292,26 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       authoritativeChatAvailable = resolvedChatScope?.chatMessagesAvailable === true;
       const { chatMessages: _chatMessages, ...scopeWithoutMessages } = resolvedChatScope || {};
       chatScope = scopeWithoutMessages;
+      if (chatScope?.key) {
+        try {
+          settings = await loadEffectiveSettings(chatScope.key, { baseSettings: settings });
+          requestBudgetMs = budgetForSettings(settings);
+        } catch (_) {}
+        if (!settings.enabled) {
+          Memory.lastBeforeRequest = {
+            at: now(),
+            skipped: true,
+            reason: 'disabled',
+            requestType,
+            scopeKey: chatScope.key || '',
+            scopeConfident: chatScope.confident === true,
+            scopeReason: chatScope.reason || '',
+            stages,
+            elapsedMs: now() - startedAt
+          };
+          return messages;
+        }
+      }
       injectionReceiptContext = authoritativeChatAvailable && chatScope?.confident
         ? hayakuInjectionFingerprint([settings, chatScope, authoritativeChatMessages, hostContextBudget]) : '';
       if (hasExistingHayakuRequestInjection(messages, injectionReceiptContext)) {
@@ -39552,6 +40343,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         };
       }
       if (chatScope?.confident) requestScope = { ...chatScope, requestType };
+      if (!recallOnly) {
+        await stageAsync('loadEditProcessScripts', () => loadHayakuEditProcessScripts(chatScope?.key || '').catch(() => []));
+      }
       if (chatScope?.key && !recallOnly) {
         void recoverStorageReconciliationJournal({ scopeKey: chatScope.key }).catch(error => {
           Memory.storageReconciliationJournalStats.failed += 1;
@@ -40234,6 +41028,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const criticalStaticWrite = stage('buildPacketCoreCriticalStaticWrite', () => promptCacheModeOf(promptSettings) === 'off'
         ? buildPacketCoreCompactWriteInstruction(promptSettings, { critical: true })
         : packetCacheStaticContract(promptSettings, CACHE_STATIC_PROFILE_CRITICAL).text);
+      const criticalRuntimeSkeletonInstruction = stage('buildPacketCriticalRuntimeSkeleton', () => buildPacketRuntimeSkeletonInstruction(promptSettings, { critical: true }));
       const criticalTerminalSeal = stage('buildPacketCriticalTerminalSeal', () => buildPacketTerminalCompletionSeal(promptSettings, { critical: true }));
       const otherAxPromptWithheld = settings?.otherAxCanonicalPacket === true && !packetCoreWriteSuppressed(promptSettings);
       const mandatoryFullCoreChars = otherAxPromptWithheld
@@ -40249,7 +41044,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         : packetCoreJoinLength([
             criticalStaticWrite,
             fullHealthRepairHint,
-            fullRuntimeSkeletonInstruction,
+            criticalRuntimeSkeletonInstruction,
             criticalTerminalSeal
           ]);
       const hardContextExhaustion = !packetCoreWriteSuppressed(promptSettings)
@@ -40416,9 +41211,83 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         // Only recalled continuity. Packet-writing instructions belong to the response model alone.
         const recallPrompt = packetCoreJoinParts([sceneBatonText, memoryBlock]);
         const oocTimelineBlock = mode?.includeOocTimeline === true ? buildHayakuOocTimelineMatches(packets, query) : '';
+        let structured = null;
+        if (recallPrompt) {
+          const units = ensureArray(memoryContextResult?.plan?.units);
+          const axisItems = [];
+          const rawEpisodes = [];
+          for (const unit of units) {
+            const unitBody = text(unit?.body || '').trim();
+            if (!unitBody) continue;
+            if (unit?.partial || unit?.raw) {
+              const rec = unit.partial || unit.raw || {};
+              rawEpisodes.push({
+                id: text(unit?.id || rec.id || ''),
+                text: unitBody,
+                turn: Number(rec.worldlineOrdinal ?? rec.pairIndex ?? rec.sourcePairIndex ?? 0) || 0,
+                score: Number(unit?.weight ?? unit?.priority ?? rec.score ?? 0) || 0,
+                owner: 'hayaku'
+              });
+            } else {
+              const rawAxis = text(unit?.origins?.[0]?.axis || unit?.entry?.axis || unit?.origins?.[0]?.row?.axis || '').toLowerCase();
+              const lane = effectiveHayakuRenderLane(unit);
+              const axis = [
+                CONTINUITY_EVIDENCE_LANES.unresolvedConstraints,
+                CONTINUITY_EVIDENCE_LANES.knowledgeBoundaries,
+                CONTINUITY_EVIDENCE_LANES.prohibitedInferences
+              ].includes(lane) || rawAxis === 'planner'
+                ? 'P'
+                : rawAxis === 'entity' || rawAxis === 'character'
+                  ? 'E'
+                  : rawAxis === 'narrative' || rawAxis === 'relation' || rawAxis === 'relationship'
+                    ? 'N'
+                    : 'W';
+              const row = unit?.origins?.[0]?.row || unit?.entry?.row || {};
+              axisItems.push({
+                id: text(unit?.id || ''),
+                axis,
+                lane: text(lane || ''),
+                key: text(unit?.entry?.key || row.entity || row.key || row.subject || unit?.id || '').slice(0, 120),
+                text: unitBody,
+                turn: Number(row?.locator?.worldlineOrdinal ?? row?.worldlineOrdinal ?? row?.locator?.sourcePairIndex ?? row?.sourcePairIndex ?? 0) || 0,
+                score: Number(unit?.weight || unit?.priority || 0) || 0,
+                owner: 'hayaku'
+              });
+            }
+          }
+          const activeScene = (sceneBatonText || ensureArray(sceneBaton?.rows).length) ? {
+            loc: text(sceneBaton?.location || ''),
+            time: text(sceneBaton?.time || ''),
+            sceneId: text(sceneBaton?.sceneId || ''),
+            rows: ensureArray(sceneBaton?.rows).map(r => ({ kind: text(r?.kind || ''), text: text(r?.text || '') })).filter(r => r.text),
+            text: text(sceneBatonText || '')
+          } : null;
+          let resolvedStoryClock = computeHayakuStoryClock(packets, { sceneBaton });
+          if (chatScope?.key) {
+            try {
+              const ipcClock = await readLibraStoryClockViaIpc(chatScope);
+              if (ipcClock && ipcClock.display) {
+                resolvedStoryClock = resolvedStoryClock
+                  ? { ...resolvedStoryClock, ...ipcClock, hayakuLocal: resolvedStoryClock }
+                  : ipcClock;
+              }
+            } catch (_) {}
+          }
+          structured = {
+            schema: 'memory-suite.structured-memory.v2',
+            owner: 'hayaku',
+            provenanceTag: 'HAYAKU_CONTINUITY',
+            storyClock: resolvedStoryClock,
+            activeScene,
+            storyArcs: [],
+            axisItems,
+            rawEpisodes,
+            lensNotes: []
+          };
+        }
         Memory.lastInjectedPrompt = recallPrompt;
         Memory.store = emptyStore();
-        return { recallPrompt, oocTimelineBlock, scopeKey: chatScope?.key || '', selectedRows: ensureArray(memoryContextResult?.deliveredRowKeys).length };
+        return { recallPrompt, oocTimelineBlock, scopeKey: chatScope?.key || '', selectedRows: ensureArray(memoryContextResult?.deliveredRowKeys).length, ...(structured ? { structured } : {}) };
       }
       const injectionResult = stage('injectPrompt', () => otherAxCanonicalPacketMode
         ? injectPromptDetailed(messages, packetCoreJoinParts([sceneBatonText, memoryBlock]), '', contextSettings, '')
@@ -41503,6 +42372,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       chatTitle: ''
     },
     updatedAt: 0,
+    ledgerRevision: 0,
+    ledgerDigest: '',
     chatTopologyHash: '',
     migration: {
       complete: false,
@@ -42163,6 +43034,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         chatTitle: compact(parsed?.identity?.chatTitle || '', 240)
       },
       updatedAt: finiteNonNegativeInteger(parsed.updatedAt, 0),
+      ledgerRevision: finiteNonNegativeInteger(parsed.ledgerRevision, 0),
+      ledgerDigest: compact(parsed.ledgerDigest || '', 96),
       chatTopologyHash: compact(parsed.chatTopologyHash || '', 96),
       migration: {
         complete: parsed?.migration?.complete === true,
@@ -43838,6 +44711,93 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if(readback.state!=='fulfilled'||readback.value!==serialized)throw Error('CAPTURE_RAW_MIGRATION_READBACK_FAILED');
     return {schema:CAPTURE_RAW_DELTA_SCHEMA,scopeKey:scope.key,binding:context.binding,storageKey,digest,rawDigest:stableHash64(record.raw),packetIndex:0};
   };
+  const hydrateLedgerChunkRecords = async (storedValue, scope) => {
+    const parsed = typeof storedValue === 'string' ? safeJsonParse(storedValue, null) : storedValue;
+    if (!objectish(parsed) || parsed.ledgerChunkLayout !== HAYAKU_LEDGER_CHUNK_LAYOUT || !Array.isArray(parsed.chunkRefs) || !parsed.chunkRefs.length) {
+      return storedValue;
+    }
+    const scopeKey = hayakuNormalizeScopeKeyString(scope || parsed.scopeKey);
+    let known = Memory.writtenLedgerChunkHashes.get(scopeKey);
+    if (!known) {
+      known = new Set();
+      Memory.writtenLedgerChunkHashes.set(scopeKey, known);
+    }
+    const hydratedRecords = [];
+    for (const ref of parsed.chunkRefs) {
+      const chunkKey = text(ref?.key || '').trim();
+      if (!chunkKey) throw new Error('HAYAKU_LEDGER_CHUNK_KEY_INVALID');
+      const chunkOutcome = typeof RisuCompat.getStorageItemOutcome === 'function'
+        ? await RisuCompat.getStorageItemOutcome(chunkKey, HAYAKU_STORAGE_IO_TIMEOUT_MS)
+        : { state: 'fulfilled', value: await RisuCompat.getStorageItem(chunkKey, null) };
+      if (chunkOutcome.state !== 'fulfilled' || !chunkOutcome.value) {
+        throw new Error(`HAYAKU_LEDGER_CHUNK_MISSING:${chunkKey}`);
+      }
+      const chunkObj = typeof chunkOutcome.value === 'string' ? safeJsonParse(chunkOutcome.value, null) : chunkOutcome.value;
+      if (!objectish(chunkObj) || chunkObj.schema !== 'hayaku.ledger_chunk.v1' || !Array.isArray(chunkObj.records)) {
+        throw new Error(`HAYAKU_LEDGER_CHUNK_INVALID:${chunkKey}`);
+      }
+      if (ref.hash) known.add(text(ref.hash));
+      hydratedRecords.push(...chunkObj.records);
+    }
+    return { ...parsed, ledgerChunkLayout: '', chunkRefs: parsed.chunkRefs, records: hydratedRecords };
+  };
+  const prepareDirtyChunkLedgerWrite = async (scope, physical, options = {}) => {
+    if (options?.inlineLedger === true || !Array.isArray(physical?.records) || physical.records.length < HAYAKU_DIRTY_CHUNK_MIN_RECORDS) {
+      return { physical, chunked: false, dirtyChunksWritten: 0, reusedChunks: 0 };
+    }
+    let scopeMode = 'plugin_only';
+    try {
+      const modeObj = await MemorySuiteStorageBridge.getScopeMode(scope);
+      scopeMode = text(modeObj?.mode || 'plugin_only') || 'plugin_only';
+    } catch (_) { scopeMode = 'plugin_only'; }
+    if (scopeMode !== 'plugin_only') {
+      return { physical, chunked: false, dirtyChunksWritten: 0, reusedChunks: 0 };
+    }
+    const scopeKey = hayakuNormalizeScopeKeyString(scope);
+    let known = Memory.writtenLedgerChunkHashes.get(scopeKey);
+    if (!known) {
+      known = new Set();
+      Memory.writtenLedgerChunkHashes.set(scopeKey, known);
+    }
+    const chunkRefs = [];
+    let dirtyChunksWritten = 0;
+    let reusedChunks = 0;
+    for (let i = 0; i < physical.records.length; i += HAYAKU_DIRTY_CHUNK_SIZE) {
+      const slice = physical.records.slice(i, i + HAYAKU_DIRTY_CHUNK_SIZE);
+      const bodyStr = JSON.stringify(slice);
+      const chunkHash = stableHash64(bodyStr);
+      const chunkKey = `${STORAGE_LEDGER_CHUNK_PREFIX}${scopeKey}::${chunkHash}`;
+      if (!known.has(chunkHash)) {
+        const chunkPayload = JSON.stringify({
+          schema: 'hayaku.ledger_chunk.v1',
+          scopeKey,
+          chunkHash,
+          count: slice.length,
+          records: slice
+        });
+        const w = await RisuCompat.setStorageItemOutcome(chunkKey, chunkPayload);
+        if (w.state !== 'fulfilled') {
+          return { physical, chunked: false, dirtyChunksWritten, reusedChunks };
+        }
+        known.add(chunkHash);
+        dirtyChunksWritten += 1;
+      } else {
+        reusedChunks += 1;
+      }
+      chunkRefs.push({ key: chunkKey, hash: chunkHash, count: slice.length });
+    }
+    return {
+      physical: {
+        ...physical,
+        ledgerChunkLayout: HAYAKU_LEDGER_CHUNK_LAYOUT,
+        chunkRefs,
+        records: []
+      },
+      chunked: true,
+      dirtyChunksWritten,
+      reusedChunks
+    };
+  };
   const loadStorageLedger = async (scope, options = {}) => {
     const inactive = () => ({ ...emptyStorageLedger(scope), enabled: false,
       reason: Memory.unloaded ? 'runtime_unloaded' : 'runtime_not_owner' });
@@ -43861,9 +44821,11 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       };
     }
     const stored = storedOutcome.value ?? null;
-    const hydratedRaw = await hydrateCapturedLedgerRaw(stored,scope);
+    const dechunked = await hydrateLedgerChunkRecords(stored, scope);
     if (Memory.unloaded || !ownsRuntime()) return inactive();
-    const rawStringMemoEligible = typeof stored === 'string' && stored.length > 0 && hydratedRaw === stored;
+    const hydratedRaw = await hydrateCapturedLedgerRaw(dechunked, scope);
+    if (Memory.unloaded || !ownsRuntime()) return inactive();
+    const rawStringMemoEligible = typeof stored === 'string' && stored.length > 0 && dechunked === stored && hydratedRaw === stored;
     const scopeKeyStr = text(scope?.key || scope?.scopeKey || '');
     let ledger;
     if (rawStringMemoEligible && Memory.parsedLedgerMemo && Memory.parsedLedgerMemo.storageKey === key && Memory.parsedLedgerMemo.scopeKey === scopeKeyStr && Memory.parsedLedgerMemo.raw === stored) {
@@ -43948,8 +44910,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     const hydrated = await hydrateHayakuLedgerArchive(local);
     if (Memory.unloaded || !ownsRuntime()) return inactive();
+    const loadedTombstoneKeys = ensureArray(hydrated.tombstones)
+      .filter(tombstone => tombstone?.active === true && tombstone?.slotId)
+      .map(tombstone => tombstone.slotId);
+    const loadedLedgerRevision = Math.max(0, Number(hydrated.ledgerRevision || ledger.ledgerRevision || 0) || 0);
     return {
       ...hydrated,
+      ledgerRevision: loadedLedgerRevision,
+      _loadedLedgerRevision: loadedLedgerRevision,
+      _loadedTombstoneKeys: loadedTombstoneKeys,
       logicalRecordCount: storageRecordsEligibleForHandoff(hydrated, { includeSelectedUnbound: false }).length,
       recordsIncluded: true
     };
@@ -44688,10 +45657,102 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     protectedRecords: ensureArray(plan?.protectedRecords).length,
     protectedByReason: clone(plan?.protectedByReason || {}, {})
   });
+  const computeHayakuLedgerDigest = ledger => stableHash64(JSON.stringify({
+    records: ensureArray(ledger?.records).map(r => `${r?.recordId || ''}:${r?.hash || ''}:${r?.recordState || ''}`).sort(),
+    tombstones: ensureArray(ledger?.tombstones).map(t => `${t?.slotId || ''}:${t?.active === true ? 1 : 0}:${t?.restoredAt || 0}`).sort(),
+    slotHeads: ensureArray(ledger?.slotHeads).map(h => `${h?.slotId || ''}:${h?.selectedRecordId || ''}:${h?.state || ''}`).sort(),
+    worldlineRevision: Number(ledger?.worldline?.revision || 0) || 0
+  }));
+
+  const mergeConcurrentLedgerCas = (latestPersisted, incomingLedger) => {
+    if (!objectish(latestPersisted)) return incomingLedger;
+    const loadedTombstones = new Set(ensureArray(incomingLedger?._loadedTombstoneKeys).filter(Boolean));
+    const latestTombBySlot = new Map(ensureArray(latestPersisted.tombstones).map(normalizeStorageTombstone).filter(Boolean).map(t => [t.slotId, t]));
+    const incomingTombBySlot = new Map(ensureArray(incomingLedger?.tombstones).map(normalizeStorageTombstone).filter(Boolean).map(t => [t.slotId, t]));
+    const mergedTombs = new Map();
+    for (const [slotId, lt] of latestTombBySlot.entries()) {
+      const it = incomingTombBySlot.get(slotId);
+      if (!it) {
+        if (!loadedTombstones.has(slotId)) mergedTombs.set(slotId, lt);
+      } else if (it.active === false && Number(it.restoredAt || 0) >= Number(lt.createdAt || 0)) {
+        mergedTombs.set(slotId, it);
+      } else if (lt.active === true && it.active === false && Number(lt.createdAt || 0) > Number(it.restoredAt || 0)) {
+        mergedTombs.set(slotId, lt);
+      } else if (it.active === true && lt.active === false && Number(it.createdAt || 0) >= Number(lt.restoredAt || 0)) {
+        mergedTombs.set(slotId, it);
+      } else {
+        mergedTombs.set(slotId, Number(it.restoredAt || it.createdAt || 0) >= Number(lt.restoredAt || lt.createdAt || 0) ? it : lt);
+      }
+    }
+    for (const [slotId, it] of incomingTombBySlot.entries()) {
+      if (!mergedTombs.has(slotId)) mergedTombs.set(slotId, it);
+    }
+    const mergedById = new Map();
+    for (const rec of ensureArray(latestPersisted.records)) {
+      if (rec?.recordId) mergedById.set(rec.recordId, rec);
+    }
+    for (const rec of ensureArray(incomingLedger?.records)) {
+      if (!rec?.recordId) continue;
+      const prev = mergedById.get(rec.recordId);
+      if (!prev) { mergedById.set(rec.recordId, rec); continue; }
+      const tomb = mergedTombs.get(storageRecordSlotId(rec));
+      if (tomb?.active === true) {
+        mergedById.set(rec.recordId, { ...rec, recordState: 'tombstoned' });
+      } else if (prev.recordState === 'tombstoned' && tomb?.active !== false && rec.recordState !== 'tombstoned') {
+        mergedById.set(rec.recordId, prev);
+      } else {
+        mergedById.set(rec.recordId, rec);
+      }
+    }
+    const mergedRecords = Array.from(mergedById.values()).map(rec => {
+      const slotId = storageRecordSlotId(rec);
+      const tomb = mergedTombs.get(slotId);
+      if (tomb?.active === true && (!tomb.variantHash || !rec.hash || tomb.variantHash === rec.hash)) {
+        return rec.recordState === 'tombstoned' ? rec : { ...rec, recordState: 'tombstoned' };
+      }
+      return rec;
+    });
+    const mergedHeads = new Map();
+    for (const head of ensureArray(latestPersisted.slotHeads)) {
+      if (head?.slotId) mergedHeads.set(head.slotId, head);
+    }
+    for (const head of ensureArray(incomingLedger?.slotHeads)) {
+      if (!head?.slotId) continue;
+      const prev = mergedHeads.get(head.slotId);
+      if (!prev || Number(head.selectedAt || 0) >= Number(prev.selectedAt || 0)) mergedHeads.set(head.slotId, head);
+    }
+    const finalSlotHeads = Array.from(mergedHeads.values()).map(head => {
+      const tomb = mergedTombs.get(head.slotId);
+      if (tomb?.active === true && head.state !== 'tombstoned') return { ...head, state: 'tombstoned', selectedAt: Math.max(Number(head.selectedAt || 0), now()) };
+      return head;
+    });
+    const latestWorldline = normalizeTurnWorldline(latestPersisted.worldline);
+    const incomingWorldline = normalizeTurnWorldline(incomingLedger?.worldline);
+    const worldline = Number(latestWorldline.revision || 0) > Number(incomingWorldline.revision || 0)
+      || (Number(latestWorldline.revision || 0) === Number(incomingWorldline.revision || 0)
+        && ensureArray(latestWorldline.nodes).length > ensureArray(incomingWorldline.nodes).length)
+      ? latestWorldline
+      : incomingWorldline;
+    const latestRev = finiteNonNegativeInteger(latestPersisted.ledgerRevision, 0);
+    const incomingRev = finiteNonNegativeInteger(incomingLedger?.ledgerRevision, 0);
+    return {
+      ...incomingLedger,
+      records: mergedRecords,
+      slotHeads: finalSlotHeads,
+      tombstones: Array.from(mergedTombs.values()),
+      worldline,
+      ledgerRevision: Math.max(latestRev, incomingRev) + 1
+    };
+  };
+
   const storageLedgerReadbackSupersedesExpected = (raw, expected = {}) => {
     if (typeof raw !== 'string' || !raw.trim()) return false;
     const parsed = safeJsonParse(raw, null);
     if (!objectish(parsed) || compact(parsed.scopeKey || '', 196) !== compact(expected.scopeKey || '', 196)) return false;
+    const actualRev = finiteNonNegativeInteger(parsed.ledgerRevision, 0);
+    const expectedRev = finiteNonNegativeInteger(expected.ledgerRevision, 0);
+    if (actualRev > expectedRev) return true;
+    if (actualRev < expectedRev && expectedRev > 0) return false;
     const actualUpdatedAt = Math.max(0, Number(parsed.updatedAt || 0) || 0);
     const expectedUpdatedAt = Math.max(0, Number(expected.updatedAt || 0) || 0);
     if (actualUpdatedAt > expectedUpdatedAt) return true;
@@ -45006,6 +46067,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       if (fence?.serialized && stableHash64(fence.serialized) !== serializedHash) {
         return finish('superseded', 'storage_write_superseded_in_fence');
       }
+      if (!fence) {
+        const preReplay = await RisuCompat.getStorageItemOutcome(key, 1500);
+        if (preReplay.state === 'fulfilled' && typeof preReplay.value === 'string') {
+          if (stableHash64(preReplay.value) === serializedHash) return finish('confirmed', 'storage_write_eventually_confirmed');
+          if (storageLedgerReadbackSupersedesExpected(preReplay.value, expectedLedger)) {
+            return finish('superseded', 'storage_write_superseded_before_replay');
+          }
+        }
+      }
       // One exact replay is safe only when there is no newer in-memory write and
       // the physical readback did not prove a newer same-scope ledger. The
       // canonical chat packet remains authoritative; no LLM is involved.
@@ -45055,8 +46125,32 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     } : null;
     if (sourcePublication && (sourcePublication.prior.state !== 'fulfilled'
       || typeof sourcePublication.prior.value !== 'string')) return {durable:false,saved:false,reason:'SOURCE_EDIT_PRIOR_HEAD_UNAVAILABLE'};
-    const localRecords = ensureArray(ledger.records).filter(record => record?.archiveReferenceOnly !== true);
-    const ledgerForWrite = { ...ledger, records: localRecords };
+    let workingLedger = ledger;
+    let nextLedgerRevision = finiteNonNegativeInteger(ledger?._loadedLedgerRevision ?? ledger?.ledgerRevision, 0) + 1;
+    if (!sourcePublication && !readsetFrame && options?.skipCas !== true) {
+      const casOutcome = typeof RisuCompat.getStorageItemOutcome === 'function'
+        ? await RisuCompat.getStorageItemOutcome(key, HAYAKU_STORAGE_IO_TIMEOUT_MS)
+        : { state: 'fulfilled', value: await RisuCompat.getStorageItem(key, null) };
+      if (Memory.unloaded || !ownsRuntime()) return { durable: false, saved: false, reason: 'runtime_not_owner' };
+      if (casOutcome.state === 'fulfilled' && typeof casOutcome.value === 'string' && casOutcome.value.trim()) {
+        const parsedCas = safeJsonParse(casOutcome.value, null);
+        if (objectish(parsedCas) && parsedCas.scopeKey === scope.key) {
+          const expectedRev = finiteNonNegativeInteger(ledger?._loadedLedgerRevision ?? ledger?.ledgerRevision, 0);
+          const currentRev = finiteNonNegativeInteger(parsedCas.ledgerRevision, 0);
+          if (currentRev > expectedRev) {
+            const dechunkedCas = await hydrateLedgerChunkRecords(casOutcome.value, scope);
+            if (Memory.unloaded || !ownsRuntime()) return { durable: false, saved: false, reason: 'runtime_not_owner' };
+            const hydratedCas = await hydrateCapturedLedgerRaw(dechunkedCas, scope);
+            if (Memory.unloaded || !ownsRuntime()) return { durable: false, saved: false, reason: 'runtime_not_owner' };
+            const currentPersisted = normalizeStorageLedger(hydratedCas, scope);
+            workingLedger = mergeConcurrentLedgerCas(currentPersisted, ledger);
+          }
+          nextLedgerRevision = Math.max(currentRev, expectedRev) + 1;
+        }
+      }
+    }
+    const localRecords = ensureArray(workingLedger.records).filter(record => record?.archiveReferenceOnly !== true);
+    const ledgerForWrite = { ...workingLedger, records: localRecords };
     const activeRecords = localRecords.filter(record => (
       ['active', 'historical', 'unbound', 'quarantined'].includes(record?.recordState)
     ));
@@ -45073,69 +46167,77 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       || survivingRecordIds.has(head.selectedRecordId)
       || survivingHashes.has(head.selectedVariantHash)
     )).slice(-STORAGE_LEDGER_MAX_SLOT_HEADS);
+    const tombstones = ensureArray(reconciled.ledger.tombstones)
+      .map(normalizeStorageTombstone).filter(Boolean).slice(-STORAGE_LEDGER_MAX_TOMBSTONES);
+    const prunedWorldlineResult = options?.skipWorldlinePrune === true
+      ? { worldline: normalizeTurnWorldline(workingLedger.worldline), prunedCount: 0 }
+      : pruneInactiveWorldlineNodes(workingLedger.worldline, records);
+    const worldline = prunedWorldlineResult.worldline;
     const next = {
       version: STORAGE_LEDGER_VERSION,
       scopeKey: scope.key,
       identity: {
         schema: 'hayaku.scope_identity.v1',
         scopeKey: scope.key,
-        characterId: compact(scope?.characterId || ledger?.identity?.characterId || '', 160),
-        chatId: compact(scope?.chatId || ledger?.identity?.chatId || '', 160),
-        characterIdHash: compact(scope?.characterIdHash || ledger?.identity?.characterIdHash || '', 96),
-        chatIdHash: compact(scope?.chatIdHash || ledger?.identity?.chatIdHash || '', 96),
-        chatTitle: compact(scope?.chatTitle || ledger?.identity?.chatTitle || '', 240)
+        characterId: compact(scope?.characterId || workingLedger?.identity?.characterId || '', 160),
+        chatId: compact(scope?.chatId || workingLedger?.identity?.chatId || '', 160),
+        characterIdHash: compact(scope?.characterIdHash || workingLedger?.identity?.characterIdHash || '', 96),
+        chatIdHash: compact(scope?.chatIdHash || workingLedger?.identity?.chatIdHash || '', 96),
+        chatTitle: compact(scope?.chatTitle || workingLedger?.identity?.chatTitle || '', 240)
       },
       updatedAt: now(),
-      chatTopologyHash: compact(ledger.chatTopologyHash || '', 96),
-      analysisFailureProofs: ensureArray(ledger.analysisFailureProofs)
+      ledgerRevision: nextLedgerRevision,
+      ledgerDigest: '',
+      chatTopologyHash: compact(workingLedger.chatTopologyHash || '', 96),
+      analysisFailureProofs: ensureArray(workingLedger.analysisFailureProofs)
         .filter(proof => survivingRecordIds.has(proof.recordId)).slice(-200),
-      migration: ledger.migration || emptyStorageLedger(scope).migration,
-      coldStart: ledger.coldStart || emptyStorageLedger(scope).coldStart,
-      incrementalRecovery: ledger.incrementalRecovery || emptyStorageLedger(scope).incrementalRecovery,
-      worldline: normalizeTurnWorldline(ledger.worldline),
-      archiveRef: normalizeHayakuArchiveRef(ledger.archiveRef),
-      archiveOwner: ledger.archiveOwner === true,
-      archiveId: compact(ledger.archiveId || '', 128),
-      archiveGeneration: finiteNonNegativeInteger(ledger.archiveGeneration, 0),
-      archiveDigest: compact(ledger.archiveDigest || '', 96),
+      migration: workingLedger.migration || emptyStorageLedger(scope).migration,
+      coldStart: workingLedger.coldStart || emptyStorageLedger(scope).coldStart,
+      incrementalRecovery: workingLedger.incrementalRecovery || emptyStorageLedger(scope).incrementalRecovery,
+      worldline,
+      archiveRef: normalizeHayakuArchiveRef(workingLedger.archiveRef),
+      archiveOwner: workingLedger.archiveOwner === true,
+      archiveId: compact(workingLedger.archiveId || '', 128),
+      archiveGeneration: finiteNonNegativeInteger(workingLedger.archiveGeneration, 0),
+      archiveDigest: compact(workingLedger.archiveDigest || '', 96),
       sessionHandoff: {
         schema: HAYAKU_SESSION_HANDOFF_RECEIPT_SCHEMA,
-        transferId: compact(ledger?.sessionHandoff?.transferId || '', 160),
-        sourceScopeKey: compact(ledger?.sessionHandoff?.sourceScopeKey || '', 196),
-        sourceFingerprintBefore: compact(ledger?.sessionHandoff?.sourceFingerprintBefore || '', 96),
-        sourceFingerprintAfter: compact(ledger?.sessionHandoff?.sourceFingerprintAfter || '', 96),
-        sourcePreserved: ledger?.sessionHandoff?.sourcePreserved === true,
-        ...(objectish(ledger?.sessionHandoff?.recoveryVaultHandoff) ? { recoveryVaultHandoff: ledger.sessionHandoff.recoveryVaultHandoff } : {}),
-        ...(objectish(ledger?.sessionHandoff?.partialMemoryHandoff) ? { partialMemoryHandoff: ledger.sessionHandoff.partialMemoryHandoff } : {}),
-        verified: ledger?.sessionHandoff?.verified === true,
-        adoptedAt: finiteNonNegativeInteger(ledger?.sessionHandoff?.adoptedAt, 0)
+        transferId: compact(workingLedger?.sessionHandoff?.transferId || '', 160),
+        sourceScopeKey: compact(workingLedger?.sessionHandoff?.sourceScopeKey || '', 196),
+        sourceFingerprintBefore: compact(workingLedger?.sessionHandoff?.sourceFingerprintBefore || '', 96),
+        sourceFingerprintAfter: compact(workingLedger?.sessionHandoff?.sourceFingerprintAfter || '', 96),
+        sourcePreserved: workingLedger?.sessionHandoff?.sourcePreserved === true,
+        ...(objectish(workingLedger?.sessionHandoff?.recoveryVaultHandoff) ? { recoveryVaultHandoff: workingLedger.sessionHandoff.recoveryVaultHandoff } : {}),
+        ...(objectish(workingLedger?.sessionHandoff?.partialMemoryHandoff) ? { partialMemoryHandoff: workingLedger.sessionHandoff.partialMemoryHandoff } : {}),
+        verified: workingLedger?.sessionHandoff?.verified === true,
+        adoptedAt: finiteNonNegativeInteger(workingLedger?.sessionHandoff?.adoptedAt, 0)
       },
-      portableImport: objectish(ledger?.portableImport) ? {
-        schema: compact(ledger.portableImport.schema || 'hayaku.portable_import.receipt.v1', 96),
-        mode: compact(ledger.portableImport.mode || '', 48),
-        sourceScopeKey: compact(ledger.portableImport.sourceScopeKey || '', 196),
-        sourceChatId: compact(ledger.portableImport.sourceChatId || '', 160),
-        targetScopeKey: compact(ledger.portableImport.targetScopeKey || '', 196),
-        targetChatId: compact(ledger.portableImport.targetChatId || '', 160),
-        envelopeDigest: compact(ledger.portableImport.envelopeDigest || '', 96),
-        importedAt: finiteNonNegativeInteger(ledger.portableImport.importedAt, 0),
-        archivedRecords: finiteNonNegativeInteger(ledger.portableImport.archivedRecords, 0),
-        matchedPairs: finiteNonNegativeInteger(ledger.portableImport.matchedPairs, 0),
-        importedRecords: finiteNonNegativeInteger(ledger.portableImport.importedRecords, 0),
-        ambiguousPairs: uniq(ensureArray(ledger.portableImport.ambiguousPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
-        unmatchedPairs: uniq(ensureArray(ledger.portableImport.unmatchedPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
-        archiveId: compact(ledger.portableImport.archiveId || '', 128),
-        verified: ledger.portableImport.verified === true,
-        durable: ledger.portableImport.durable === true
+      portableImport: objectish(workingLedger?.portableImport) ? {
+        schema: compact(workingLedger.portableImport.schema || 'hayaku.portable_import.receipt.v1', 96),
+        mode: compact(workingLedger.portableImport.mode || '', 48),
+        sourceScopeKey: compact(workingLedger.portableImport.sourceScopeKey || '', 196),
+        sourceChatId: compact(workingLedger.portableImport.sourceChatId || '', 160),
+        targetScopeKey: compact(workingLedger.portableImport.targetScopeKey || '', 196),
+        targetChatId: compact(workingLedger.portableImport.targetChatId || '', 160),
+        envelopeDigest: compact(workingLedger.portableImport.envelopeDigest || '', 96),
+        importedAt: finiteNonNegativeInteger(workingLedger.portableImport.importedAt, 0),
+        archivedRecords: finiteNonNegativeInteger(workingLedger.portableImport.archivedRecords, 0),
+        matchedPairs: finiteNonNegativeInteger(workingLedger.portableImport.matchedPairs, 0),
+        importedRecords: finiteNonNegativeInteger(workingLedger.portableImport.importedRecords, 0),
+        ambiguousPairs: uniq(ensureArray(workingLedger.portableImport.ambiguousPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
+        unmatchedPairs: uniq(ensureArray(workingLedger.portableImport.unmatchedPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
+        archiveId: compact(workingLedger.portableImport.archiveId || '', 128),
+        verified: workingLedger.portableImport.verified === true,
+        durable: workingLedger.portableImport.durable === true
       } : null,
-      nativeBranchStorageBinding: objectish(ledger?.nativeBranchStorageBinding) && ledger.nativeBranchStorageBinding.schema === 'librarian.native_branch_storage_binding.v1'
-        ? { ...ledger.nativeBranchStorageBinding }
+      nativeBranchStorageBinding: objectish(workingLedger?.nativeBranchStorageBinding) && workingLedger.nativeBranchStorageBinding.schema === 'librarian.native_branch_storage_binding.v1'
+        ? { ...workingLedger.nativeBranchStorageBinding }
         : null,
       records,
       slotHeads,
-      tombstones: ensureArray(reconciled.ledger.tombstones)
-        .map(normalizeStorageTombstone).filter(Boolean).slice(-STORAGE_LEDGER_MAX_TOMBSTONES)
+      tombstones
     };
+    next.ledgerDigest = computeHayakuLedgerDigest(next);
     try { next.records=await attachHayakuSourceEvidence(scope,next.records,readsetFrame); }
     catch(error){return {durable:false,saved:false,storageState:'rejected',reason:String(error?.message||error),records:records.length,ledger};}
     let referenceContext=null,physical=next;
@@ -45160,6 +46262,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         rawMigrationWrites:referenceContext?.writes||0,rawMigrationWriteChars:referenceContext?.writeChars||0};}
     }
     options.validatePreparedLedger?.(next);
+    const chunkedWrite = await prepareDirtyChunkLedgerWrite(scope, physical, options);
+    physical = chunkedWrite.physical;
     const serialized = JSON.stringify(physical);
     const totalPacketChars = next.records.reduce((sum, record) => sum + record.raw.length, 0);
     const protectedRetentionTargetExceeded = next.records.length > STORAGE_LEDGER_MAX_RECORDS
@@ -47864,7 +48968,11 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     for (const value of direct) {
       if (typeof value === 'string' && value.trim()) return value;
       if (Array.isArray(value)) {
-        const joined = value.map(item => typeof item === 'string' ? item : text(item?.text || item?.content || '')).filter(Boolean).join('\n');
+        const joined = value
+          .filter(item => !(item && typeof item === 'object' && (item.thought === true || item.type === 'thinking' || item.type === 'redacted_thinking')))
+          .map(item => typeof item === 'string' ? item : text(item?.text || item?.content || ''))
+          .filter(Boolean)
+          .join('\n');
         if (joined.trim()) return joined;
       }
     }
@@ -52478,6 +53586,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const requestChannel = 'gradia_memory_read_request_v1', responseChannel = 'gradia_memory_read_response_v1';
   const readerId = 'serial_gradation_agents_for_rp';
   const ids = { libra: 'libra', hayaku: 'hayaku_locator_continuity', flashback: 'flashback_memory' };
+  const extraIds = options.extraIds && typeof options.extraIds === 'object'
+    ? Object.fromEntries(Object.entries(options.extraIds).filter(([k, v]) => typeof k === 'string' && k && typeof v === 'string' && v && !Object.hasOwn(ids, k)))
+    : {};
+  const allIds = { ...ids, ...extraIds };
   const { fingerprint, byteLength } = options.primitives;
   const fail = code => { throw Object.assign(new Error(code), { code }); };
   const api = () => typeof options.api === 'function' ? options.api() : options.api;
@@ -52486,6 +53598,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const native = scope => ({ characterId: scope?.characterId, chatId: scope?.chatId });
   const validScope = scope => ['scopeKey', 'characterId', 'chatId'].every(key => typeof scope?.[key] === 'string'
     && scope[key].length > 0 && scope[key].length <= 512 && !/[\0\r\n]/.test(scope[key]));
+  const validVisibleMessageIds = value => Array.isArray(value) && value.length <= 128
+    && value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 160 && !/[\0\r\n]/.test(item));
+  const isValidStructuredMemoryV2 = value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || value.schema !== 'memory-suite.structured-memory.v2'
+      || typeof value.owner !== 'string' || !value.owner) return false;
+    try { return byteLength(JSON.stringify(value)) <= 262144; } catch (_) { return false; }
+  };
   const budget = value => Number.isSafeInteger(value) && value >= 1 && value <= 33554432;
   let disposed = false, registered = false, sequence = 0;
   const instance = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -52528,11 +53648,11 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       else if (action === 'select') {
         // Server storage is read through the server, but only the owner decides what is relevant.
         if (typeof options.select !== 'function' || typeof message.queryText !== 'string' || byteLength(message.queryText) > 16384) fail('LIB_READ_REQUEST_INVALID');
-        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000))) fail('LIB_READ_REQUEST_INVALID');
+        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000)) || (message.protocolVersion !== undefined && message.protocolVersion !== 1 && message.protocolVersion !== 2) || (message.visibleMessageIds !== undefined && !validVisibleMessageIds(message.visibleMessageIds))) fail('LIB_READ_REQUEST_INVALID');
         const value = await options.boundary();
         if (!validScope(value?.scope) || value.transition || value.migrationRequired === true) fail('LIB_READ_BOUNDARY_CHANGED');
         if (!same(native(value.scope), message.native)) fail('LIB_READ_NATIVE_SCOPE_CHANGED');
-        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}) });
+        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}), ...(message.protocolVersion ? { protocolVersion: message.protocolVersion } : {}), ...(Array.isArray(message.visibleMessageIds) ? { visibleMessageIds: message.visibleMessageIds } : {}) });
         result = { ...(selection && typeof selection === 'object' ? selection : {}), owner: options.owner, source: 'plugin_ipc', readOnly: true, scope: value.scope, engine: { source: 'owner_selection' } };
       }
       else if (action === 'current') {
@@ -52586,12 +53706,12 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     issued.delete(receipt);
     // A release uses the capture ID and also cancels an owner operation that is
     // still running; it never releases an unrelated request's receipt.
-    return send(ids[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
+    return send(allIds[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
   };
   const readerHandler = (message, metadata = {}) => {
     if (disposed || message?.schema !== schema || message.kind !== 'response') return;
     const record = pending.get(message.id);
-    if (!record || metadata.sender !== ids[record.owner] || message.action !== record.action) return;
+    if (!record || metadata.sender !== allIds[record.owner] || message.action !== record.action) return;
     if (!message.error && record.action === 'capture' && message.result?.receipt !== message.id) {
       record.finish(Object.assign(new Error('LIB_READ_RESPONSE_INVALID'), { code: 'LIB_READ_RESPONSE_INVALID' })); return;
     }
@@ -52630,7 +53750,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         action === 'describe' ? (options.describeTimeoutMs || 3000) : (options.timeoutMs || 25000));
       pending.set(id, record); signal?.addEventListener('abort', record.abort, { once: true });
       if (signal?.aborted) { record.abort(); return; }
-      void send(ids[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
+      void send(allIds[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
         .catch(() => record.finish(Object.assign(new Error('LIB_READ_IPC_UNAVAILABLE'), { code: 'LIB_READ_IPC_UNAVAILABLE' })));
     });
   };
@@ -52646,7 +53766,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }));
     if (disposed) fail('LIB_READ_CANCELED');
     // Stable owner order is part of binding identity, independent of RPC order.
-    const ordered = Object.fromEntries(Object.keys(ids).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
+    const ordered = Object.fromEntries(Object.keys(allIds).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
     // Keep each owner's refusal (scope unavailable, boundary changed, IPC unavailable)
     // so diagnostics can tell why an owner is missing. Storage mode is not a reason.
     if (!Object.keys(ordered).length) throw Object.assign(new Error('LIB_READ_PLUGIN_OWNERS_UNAVAILABLE'), { code: 'LIB_READ_PLUGIN_OWNERS_UNAVAILABLE', unavailable });
@@ -52663,7 +53783,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       if (result?.owner !== owner || result.source !== 'plugin_ipc' || result.readOnly !== true || typeof result.content !== 'string'
         || !result.scope || typeof result.scope !== 'object'
         || result.scope.characterId !== scope?.characterId || result.scope.chatId !== scope?.chatId) fail('LIB_READ_RESPONSE_INVALID');
-      return { owner, content: result.content, scope: result.scope, engine: result.engine || null };
+      return {
+        owner,
+        content: result.content,
+        scope: result.scope,
+        engine: result.engine || null,
+        ...(result.storyClock && typeof result.storyClock === 'object' ? { storyClock: result.storyClock } : {}),
+        ...(isValidStructuredMemoryV2(result.structured) ? { structured: result.structured } : {})
+      };
     } catch (error) {
       if (signal?.aborted || /CANCELED/.test(error?.code || '')) throw error;
       if (/IPC_UNAVAILABLE|TIMEOUT|SCOPE_UNAVAILABLE|BOUNDARY_CHANGED|NATIVE_SCOPE_CHANGED|OWNER_UNAVAILABLE|UNIFIED_UNAVAILABLE/.test(error?.code || '')) return { absent: true, code: error.code || 'LIB_READ_OWNER_UNAVAILABLE' };
@@ -52796,7 +53923,8 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       select: async (queryText, check, hints = {}) => {
         const selected = await handleBeforeRequest(await hayakuRecallRequestFor(queryText, hints.recentChatTurns), 'model', { recallOnly: true, requestChars: hints.requestChars || 0, recallBudgetChars: hints.recallBudgetChars || 0 });
         check?.();
-        return { content: text(selected?.recallPrompt || '').trim() };
+        const content = text(selected?.recallPrompt || '').trim();
+        return { content, ...(content && selected?.structured ? { structured: selected.structured } : {}) };
       },
       capture: async (request, authority) => {
         // The snapshot only proves currentness; what GRADIA reads is HAYAKU's own selection.
@@ -54287,6 +55415,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     return [verified];
   };
   const processRisuChatOutputEvent = async (eventValue,observation={}) => {
+    Memory.modelReqActiveUntil = 0;
     if (typeof scheduleHayakuAttentionRefresh === 'function') scheduleHayakuAttentionRefresh('chat_output');
     if (Memory.unloaded || !ownsRuntime()) return { ok: false, skipped: true, reason: 'runtime_inactive' };
     if (hayakuSourceInputReadyError) return { ok: true, skipped: true, reason: 'source_input_preferences_unavailable' };
@@ -54694,6 +55823,59 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   // the turn would have spent anyway. A slow afterRequest gets a grace period first, and a turn
   // whose afterRequest ran (and failed) is left to the user as before.
   const MISSED_AFTER_REQUEST_REPAIR_DELAY_MS = 15000;
+  const AUTO_CATCHUP_BACKOFF_MS = 180000;
+  const runCoalescedAutoCatchup = async (scopeKey, runner, options = {}) => {
+    const key = text(scopeKey || '').trim();
+    if (!key || typeof runner !== 'function') return { ok: false, skipped: true, reason: 'invalid_catchup_args' };
+    if (Memory.unloaded || !ownsRuntime()) return { ok: false, skipped: true, reason: 'runtime_inactive' };
+    if (!options?.ignoreLease && Number(Memory.modelReqActiveUntil || 0) > now()) {
+      return { ok: false, skipped: true, reason: 'model_request_lease_active', activeUntil: Number(Memory.modelReqActiveUntil || 0) };
+    }
+    const map = Memory.autoCatchupState instanceof Map ? Memory.autoCatchupState : (Memory.autoCatchupState = new Map());
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { inFlight: false, pending: false, pendingRunner: null, pendingArgs: null, failStreak: 0, pausedUntil: 0, lastError: '' };
+      map.set(key, entry);
+    }
+    if (!options?.ignoreBackoff && Number(entry.pausedUntil || 0) > now()) {
+      return { ok: false, skipped: true, reason: 'catchup_backoff_active', pausedUntil: entry.pausedUntil, failStreak: entry.failStreak };
+    }
+    if (entry.inFlight) {
+      entry.pending = true;
+      entry.pendingRunner = runner;
+      entry.pendingArgs = options;
+      return { ok: true, coalesced: true };
+    }
+    entry.inFlight = true;
+    try {
+      const result = await runner();
+      if (result && result.ok === false && result.skipped !== true && result.reason !== 'native_recovery_busy') {
+        entry.failStreak += 1;
+        entry.lastError = text(result.error || result.reason || 'catchup_failed');
+        if (entry.failStreak >= 2) entry.pausedUntil = now() + Math.max(1000, Number(options?.backoffMs || AUTO_CATCHUP_BACKOFF_MS));
+      } else {
+        entry.failStreak = 0;
+        entry.pausedUntil = 0;
+        entry.lastError = '';
+      }
+      return result;
+    } catch (error) {
+      entry.failStreak += 1;
+      entry.lastError = compact(error?.message || error || 'catchup_exception', 200);
+      if (entry.failStreak >= 2) entry.pausedUntil = now() + Math.max(1000, Number(options?.backoffMs || AUTO_CATCHUP_BACKOFF_MS));
+      return { ok: false, error: entry.lastError, reason: 'catchup_exception' };
+    } finally {
+      entry.inFlight = false;
+      if (entry.pending && !Memory.unloaded && ownsRuntime()) {
+        const nextRunner = entry.pendingRunner || runner;
+        const nextArgs = entry.pendingArgs || options;
+        entry.pending = false;
+        entry.pendingRunner = null;
+        entry.pendingArgs = null;
+        void Promise.resolve().then(() => runCoalescedAutoCatchup(key, nextRunner, nextArgs)).catch(() => null);
+      }
+    }
+  };
   const afterRequestAttemptedOrSettled = pending => pending?.afterRequestRepair?.attempted === true
     || ['in_progress', 'suspended', 'packet_already_usable', 'candidate_returned_pending_commit', 'committed_chat_output_verified'].includes(pending?.afterRequestRepair?.outcome);
   const scheduleMissedAfterRequestCanonicalPacket = pending => {
@@ -54724,13 +55906,17 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         // The otherAX canonical switch (or Mode A afterRequest auto-repair when host skipped afterRequest) opts in cleanly once.
         if (pending?.otherAxCanonicalPacket === true && Memory.settings?.otherAxCanonicalPacket !== true) return skip('otherax_canonical_off');
         if (pending?.otherAxCanonicalPacket !== true && Memory.settings?.otherAxCanonicalPacket !== true && !afterRequestAutoRepairActive()) return skip('after_request_auto_repair_off');
+        if (Number(Memory.modelReqActiveUntil || 0) > now()) {
+          retryIfTransient();
+          return skip('model_request_lease_active');
+        }
         const scope = await RisuCompat.currentChatScope().catch(() => null);
         if (scope?.key !== scopeKey) {
           retryIfTransient();
           return skip('chat_changed');
         }
         pushOperationLog('native_recovery:missed_after_request_repair_started', { scopeKey, pairIndex: turn, requestNonce }, 'info');
-        const result = await runNativeMissingTurnBatch({ scopeKey, targetTurns: [turn], minimized: true });
+        const result = await runCoalescedAutoCatchup(scopeKey, () => runNativeMissingTurnBatch({ scopeKey, targetTurns: [turn], minimized: true }));
         if (result?.ok !== true && result?.reason === 'native_recovery_busy') retryIfTransient();
         pushOperationLog('native_recovery:missed_after_request_repair_finished', {
           scopeKey, pairIndex: turn, requestNonce, ok: result?.ok === true, reason: text(result?.reason || ''), physicalCalls: Number(result?.physicalCalls || 0)
@@ -61256,7 +62442,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
       <div class="st-nav" role="tablist" data-subtabs="st"><button role="tab" aria-selected="true" data-subtab="basic" data-hayaku-settings-section-button="basic"><b>기본 동작</b><small>켜기 · 성능 · 출력 (7)</small></button><button role="tab" aria-selected="false" data-subtab="pick" data-hayaku-settings-section-button="pick"><b>기억 선택</b><small>회상 기준 · 문맥 (6+5)</small></button><button role="tab" aria-selected="false" data-subtab="safe" data-hayaku-settings-section-button="safe"><b>복구 · 안전</b><small>누락 · Cold Start (7)</small></button><button role="tab" aria-selected="false" data-subtab="adv" data-hayaku-settings-section-button="adv"><b>고급 검색</b><small>BM25 · 그래프 (9+테스트)</small></button><button role="tab" aria-selected="false" data-subtab="server" data-hayaku-settings-section-button="server"><b>서버 연결</b><small>저장 위치 · 서버 주소</small></button><button role="tab" aria-selected="false" data-subtab="logs" data-hayaku-settings-section-button="logs"><b>디버그 및 로그</b><small>상태 · 작동 기록 · 진단</small></button></div>
       <div class="stack" id="hayakuSettingsForm" aria-live="polite">
         <div class="search"><i data-i="search" data-size="sm"></i><input id="hayakuSettingsFilter" class="input" placeholder="설정 이름, 설명, 인자 이름으로 찾기" aria-label="설정 검색" data-no-track></div>
-        <div class="card is-active" data-subpanel="basic" data-group="st" data-hayaku-settings-section="basic"><div class="split" style="margin-bottom:6px"><span class="hint">기본 동작 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">HAYAKU 사용</div><div class="setting__desc">끄면 패킷 작성 지시와 회상이 모두 중지됩니다.</div><span class="argtag">hayaku_enabled</span></div><label class="switch"><input type="checkbox" id="st-enabled" checked><span class="switch__track"></span><span class="sr-only">HAYAKU 사용</span></label></div><div class="setting"><div><div class="setting__name">성능 모드</div><div class="setting__desc">현재 실제 적용: Balanced (최근 요청 기준)</div><span class="argtag">hayaku_mode</span></div><div class="seg" data-dirty role="group" aria-label="성능 모드"><button aria-pressed="false">Auto</button><button aria-pressed="false">Fast</button><button aria-pressed="true">Balanced</button><button aria-pressed="false">Deep</button></div></div><div class="setting"><div><div class="setting__name">프롬프트 방식</div><div class="setting__desc">작성 지시의 상세 수준</div><span class="argtag">hayaku_prompt_mode</span></div><select class="select" style="width:210px" aria-label="프롬프트 방식"><option>auto</option><option>balanced</option><option>full</option></select></div><div class="setting"><div><div class="setting__name">패킷 출력 위치</div><div class="setting__desc">자동이면 응답 본문 뒤에 붙입니다.</div><span class="argtag">hayaku_packet_output_slot</span></div><select class="select" style="width:210px" aria-label="패킷 출력 위치"><option>auto</option><option>tail</option><option>wrapper</option><option>footer</option></select></div><div class="setting"><div><div class="setting__name">닫는 태그</div><div class="setting__desc">선택. 예: </Story> — 출력 위치가 ‘닫는 태그 앞’일 때 그 앞에 둡니다.</div><span class="argtag">hayaku_packet_closing_tag</span></div><input class="input" value="" placeholder="</Story>" style="width:210px" aria-label="닫는 태그"></div><div class="setting"><div><div class="setting__name">프롬프트 캐시</div><div class="setting__desc">캐시 사용 방식</div><span class="argtag">hayaku_prompt_cache</span></div><select class="select" style="width:210px" aria-label="프롬프트 캐시"><option>off</option><option>structural</option><option>native</option></select></div><div class="setting"><div><div class="setting__name">기억 언어</div><div class="setting__desc">대화 원문 언어를 고르면 완료된 대화의 언어를 따릅니다.</div><span class="argtag">hayaku_memory_language</span></div><select class="select" style="width:210px" aria-label="기억 언어"><option>source</option><option>ko</option><option>en</option><option>ja</option><option>zh</option></select></div></div>
+        <div class="card is-active" data-subpanel="basic" data-group="st" data-hayaku-settings-section="basic"><div class="split" style="margin-bottom:6px"><span class="hint">기본 동작 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">HAYAKU 사용</div><div class="setting__desc">끄면 패킷 작성 지시와 회상이 모두 중지됩니다.</div><span class="argtag">hayaku_enabled</span></div><label class="switch"><input type="checkbox" id="st-enabled" checked><span class="switch__track"></span><span class="sr-only">HAYAKU 사용</span></label></div><div class="setting"><div><div class="setting__name">성능 모드</div><div class="setting__desc">현재 실제 적용: Balanced (최근 요청 기준)</div><span class="argtag">hayaku_mode</span></div><div class="seg" data-dirty role="group" aria-label="성능 모드"><button aria-pressed="false">Auto</button><button aria-pressed="false">Fast</button><button aria-pressed="true">Balanced</button><button aria-pressed="false">Deep</button></div></div><div class="setting"><div><div class="setting__name">프롬프트 방식</div><div class="setting__desc">작성 지시의 상세 수준</div><span class="argtag">hayaku_prompt_mode</span></div><select class="select" style="width:210px" aria-label="프롬프트 방식"><option>auto</option><option>balanced</option><option>full</option></select></div><div class="setting"><div><div class="setting__name">패킷 출력 위치</div><div class="setting__desc">자동이면 응답 본문 뒤에 붙입니다.</div><span class="argtag">hayaku_packet_output_slot</span></div><select class="select" style="width:210px" aria-label="패킷 출력 위치"><option>auto</option><option>tail</option><option>wrapper</option><option>footer</option></select></div><div class="setting"><div><div class="setting__name">닫는 태그</div><div class="setting__desc">선택. 예: </Story> — 출력 위치가 ‘닫는 태그 앞’일 때 그 앞에 둡니다.</div><span class="argtag">hayaku_packet_closing_tag</span></div><input class="input" value="" placeholder="</Story>" style="width:210px" aria-label="닫는 태그"></div><div class="setting"><div><div class="setting__name">프롬프트 캐시</div><div class="setting__desc">캐시 사용 방식</div><span class="argtag">hayaku_prompt_cache</span></div><select class="select" style="width:210px" aria-label="프롬프트 캐시"><option>off</option><option>structural</option><option>native</option></select></div><div class="setting"><div><div class="setting__name">기억 언어</div><div class="setting__desc">대화 원문 언어를 고르면 완료된 대화의 언어를 따릅니다.</div><span class="argtag">hayaku_memory_language</span></div><select class="select" style="width:210px" aria-label="기억 언어"><option>source</option><option>ko</option><option>en</option><option>ja</option><option>zh</option></select></div><div class="setting"><div><div class="setting__name">패킷 프로필</div><div class="setting__desc">패킷 작성 지시의 압축 수준 (자동 · 전체 · 컴팩트 · 초경량)</div><span class="argtag">hayaku_packet_profile</span></div><select class="select" style="width:210px" aria-label="패킷 프로필"><option>auto</option><option>full</option><option>compact</option><option>critical</option></select></div></div>
         <div class="card" data-subpanel="pick" data-group="st" data-hayaku-settings-section="pick"><div class="split" style="margin-bottom:6px"><span class="hint">기억 선택 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div id="hayakuRecallBudgetHost" data-no-track style="margin-bottom:14px"></div><div class="setting" style="border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:12px"><div><div class="setting__name">리콜 성능 프리셋</div><div class="setting__desc" id="hayakuRecallPresetDesc">기억 주입량 프리셋: 적게 (핵심 3개/축) · 적당히 (균형 8개/축, 권장) · 많이 (총망라 16개/축). 위 기억 예산 · 컨텍스트 통합 설정에서 공통 예산을 켜면 회상 근거는 HAYAKU 몫 안에서 넣습니다.</div><span class="argtag">hayaku_recall_preset</span></div><div class="seg" role="group" aria-label="리콜 성능 프리셋" id="hayakuRecallPresetGroup"><button type="button" data-hayaku-recall-preset-value="light" aria-pressed="false">적게</button><button type="button" data-hayaku-recall-preset-value="balanced" aria-pressed="true">적당히</button><button type="button" data-hayaku-recall-preset-value="heavy" aria-pressed="false">많이</button></div></div><div class="setting"><div><div class="setting__name">축당 최대 항목</div><div class="setting__desc">기억 축 하나에서 가져올 최대 항목 수</div><span class="argtag">hayaku_max_items_per_axis</span></div><input class="input" type="number" value="8" style="width:90px" aria-label="축당 최대 항목"></div><div class="setting"><div><div class="setting__name">관련성 비중</div><div class="setting__desc">0–100. 비우면 70</div><span class="argtag">hayaku_recall_relatedness_weight</span></div><input class="input" type="number" value="70" style="width:90px" aria-label="관련성 비중"></div><div class="setting"><div><div class="setting__name">최신성 비중</div><div class="setting__desc">0–100. 비우면 30</div><span class="argtag">hayaku_recall_recency_weight</span></div><input class="input" type="number" value="30" style="width:90px" aria-label="최신성 비중"></div><div class="setting"><div><div class="setting__name">문맥 메시지 수</div><div class="setting__desc">현재 입력 앞의 고정 최근 메시지 창. 비우면 5</div><span class="argtag">hayaku_recall_context_messages</span></div><input class="input" type="number" value="5" style="width:90px" aria-label="문맥 메시지 수"></div><div class="setting"><div><div class="setting__name">안정성 가산</div><div class="setting__desc">0.0–0.08. 비우면 0.025</div><span class="argtag">hayaku_recall_stability_boost</span></div><input class="input" type="number" value="0.025" style="width:100px" aria-label="안정성 가산"></div><details class="fold" style="margin-top:12px"><summary>시간대별 회상 <span class="hint">선택 · 5개 값을 모두 입력해야 적용</span></summary><div class="fold__body"><div class="setting"><div><div class="setting__name">단기 최대 경과 턴</div><div class="setting__desc">선택</div><span class="argtag">hayaku_recall_short_max_age</span></div><input class="input" type="number" value="" style="width:110px" aria-label="단기 최대 경과 턴"></div><div class="setting"><div><div class="setting__name">중기 최대 경과 턴</div><div class="setting__desc">단기보다 커야 함</div><span class="argtag">hayaku_recall_medium_max_age</span></div><input class="input" type="number" value="" style="width:110px" aria-label="중기 최대 경과 턴"></div><div class="setting"><div><div class="setting__name">단기 턴 할당</div><div class="setting__desc">0–24</div><span class="argtag">hayaku_recall_short_turn_quota</span></div><input class="input" type="number" value="" style="width:90px" aria-label="단기 턴 할당"></div><div class="setting"><div><div class="setting__name">중기 턴 할당</div><div class="setting__desc">0–24</div><span class="argtag">hayaku_recall_medium_turn_quota</span></div><input class="input" type="number" value="" style="width:90px" aria-label="중기 턴 할당"></div><div class="setting"><div><div class="setting__name">장기 턴 할당</div><div class="setting__desc">0–24</div><span class="argtag">hayaku_recall_long_turn_quota</span></div><input class="input" type="number" value="" style="width:90px" aria-label="장기 턴 할당"></div></div></details></div>
         <div class="card" data-subpanel="safe" data-group="st" data-hayaku-settings-section="safe"><div class="note note--warn" style="margin-bottom:6px"><b>비용 안내</b> · 자동 복구는 Other Ax를 호출해 Provider 비용이 발생할 수 있습니다.</div><div class="note" style="margin-bottom:6px"><b>추론 모델 토큰 소진 실패 시 (Ollama 기준)</b> · RisuAI 보조 모델(Other Ax) 추가 파라미터에 <code>temperature=0.2</code> / <code>reasoning_effort="none"</code>을 설정하세요.</div><div class="split" style="margin-bottom:6px"><span class="hint">복구 · 안전 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">이전 턴 누락 점검</div><div class="setting__desc">요청 전에 지난 턴의 빠진 기억 패킷을 찾아 복구 화면에 올립니다. 모델은 호출하지 않습니다. 현재 턴의 자동 복구는 아래 afterRequest 설정이 따로 정합니다.</div><span class="badge" data-setting-state="packet-recovery" aria-live="polite">사용 · 저장됨</span><span class="argtag">hayaku_packet_recovery</span></div><label class="switch"><input type="checkbox" id="st-packet-recovery" checked><span class="switch__track"></span><span class="sr-only">이전 턴 누락 점검</span></label></div><div class="setting"><div><div class="setting__name">afterRequest 자동 복구</div><div class="setting__desc">유일한 자동 복구 호출입니다. 현재 턴 응답에 패킷이 없으면 Other Ax 1회, 실패하면 수동 복구로 남깁니다. 위 누락 점검과 별개로 동작합니다.</div><span class="badge" data-setting-state="after-request-otherax" hidden>otherAX 정본 작성 중이라 일시 중지 · 끄면 이 값으로 다시 동작</span><span class="argtag">hayaku_after_request_auto_repair</span></div><label class="switch"><input type="checkbox" id="st-after" checked><span class="switch__track"></span><span class="sr-only">afterRequest 자동 복구</span></label></div><div class="setting"><div><div class="setting__name">otherAX로 정본 패킷 작성</div><div class="setting__desc">켜면 본 응답 모델에 패킷 작성 지시를 보내지 않고, 매 턴 Other Ax가 복구와 같은 방식으로 정본 패킷을 작성합니다. 작성자는 otherAX로 기록됩니다. 턴마다 Other Ax 1회 · Provider 비용이 발생할 수 있습니다.</div><span class="argtag">hayaku_otherax_canonical_packet</span></div><label class="switch"><input type="checkbox" id="st-otherax-canonical"><span class="switch__track"></span><span class="sr-only">otherAX로 정본 패킷 작성</span></label></div><div class="setting"><div><div class="setting__name">추가 복구 허용량</div><div class="setting__desc">수동 복구(재시도)·Cold Start·재분석에서 패킷 형식 오류 시 턴·묶음당 Other Ax를 1회 더 호출합니다. 기본값: 추가 호출 없음 (afterRequest 자동 복구 제외)</div><span class="argtag">hayaku_recovery_extra_calls</span></div><select class="select" id="st-extra" style="width:155px" aria-label="추가 복구 허용량"><option>0</option><option>1</option></select></div><div class="setting"><div><div class="setting__name">Cold Start 묶음</div><div class="setting__desc">호출당 최대 완료 U+A 턴</div><span class="argtag">hayaku_cold_start_batch_turns</span></div><select class="select" style="width:110px" aria-label="Cold Start 묶음" id="st-cold"><option>1</option><option selected>5</option><option>10</option></select></div><div class="setting"><div><div class="setting__name">플러그인 보조 모델 허용</div><div class="setting__desc">RisuAI 보조 모델에 플러그인 제공 모델을 쓸 수 있게 합니다.</div><span class="argtag">risuai_aux_allow_plugins</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">플러그인 보조 모델 허용</span></label></div><div class="setting"><div><div class="setting__name">디버그</div><div class="setting__desc">상세 분석 원문·모델 응답을 보관합니다. 채팅별 최근 10건·총 100만 자, 건별 20만 자 이내입니다.</div><span class="argtag">hayaku_debug</span></div><label class="switch"><input type="checkbox"><span class="switch__track"></span><span class="sr-only">디버그</span></label></div></div>
         <div class="card" data-subpanel="adv" data-group="st" data-hayaku-settings-section="adv"><div class="split" style="margin-bottom:6px"><span class="hint">고급 검색 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">BM25 채널 <span class="lvl">고급</span></div><div class="setting__desc">키워드 기반 검색을 함께 사용합니다.</div><span class="argtag">hayaku_bm25_channel</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">BM25 채널 <span class="lvl">고급</span></span></label></div><div class="setting"><div><div class="setting__name">BM25 가중치</div><div class="setting__desc">비우면 0.08</div><span class="argtag">hayaku_bm25_weight</span></div><input class="input" type="number" value="0.08" style="width:100px" aria-label="BM25 가중치"></div><div class="setting"><div><div class="setting__name">원문 구절 회상</div><div class="setting__desc">Recovery Journal 증거를 정확/BM25/trigram/근접도로 검색</div><span class="argtag">hayaku_raw_passage_recall</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">원문 구절 회상</span></label></div><div class="setting"><div><div class="setting__name">원문 증거 최대 글자</div><div class="setting__desc">비우면 2400</div><span class="argtag">hayaku_raw_recall_max_chars</span></div><input class="input" type="number" value="2400" style="width:110px" aria-label="원문 증거 최대 글자"></div><div class="setting"><div><div class="setting__name">타입 기억 그래프</div><div class="setting__desc">패킷 기억 행 사이의 관계를 결정적으로 도출</div><span class="argtag">hayaku_typed_memory_graph</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">타입 기억 그래프</span></label></div><div class="setting"><div><div class="setting__name">그래프 이웃 회상</div><div class="setting__desc">일반 검색 게이트 이후 제한된 이웃 근거 허용</div><span class="argtag">hayaku_graph_closure_recall</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">그래프 이웃 회상</span></label></div><div class="setting"><div><div class="setting__name">그래프 최대 노드</div><div class="setting__desc">요청당. 비우면 8</div><span class="argtag">hayaku_graph_closure_max_nodes</span></div><input class="input" type="number" value="8" style="width:90px" aria-label="그래프 최대 노드"></div><div class="setting"><div><div class="setting__name">계층 에피소드 기억</div><div class="setting__desc">장면/턴 라우터 전용 계층</div><span class="argtag">hayaku_hierarchical_episode_memory</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">계층 에피소드 기억</span></label></div><div class="setting"><div><div class="setting__name">에피소드 라우터 최대 수</div><div class="setting__desc">요청당. 비우면 3</div><span class="argtag">hayaku_episode_router_max_hits</span></div><input class="input" type="number" value="3" style="width:90px" aria-label="에피소드 라우터 최대 수"></div><div class="setting"><div><div class="setting__name">RisuAI 보조 모델 호출 테스트</div><div class="setting__desc">API · 모델 · 지연 시간을 확인합니다 (1회 호출).</div></div><button class="btn btn--sm" id="ax-test" type="button">테스트</button></div></div>
@@ -61268,6 +62454,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     { argument: 'hayaku_enabled', type: 'boolean' },
     { argument: 'hayaku_mode', type: 'enum', values: ['auto', 'fast', 'balanced', 'deep'] },
     { argument: 'hayaku_prompt_mode', type: 'enum', values: ['auto', 'balanced', 'full'] },
+    { argument: 'hayaku_packet_profile', type: 'enum', values: ['auto', 'full', 'compact', 'critical'] },
     { argument: 'hayaku_packet_output_slot', type: 'enum', values: ['auto', 'tail', 'wrapper', 'footer'] },
     { argument: 'hayaku_packet_closing_tag', type: 'closing_tag' },
     { argument: 'hayaku_prompt_cache', type: 'enum', values: ['off', 'structural', 'native'] },
@@ -61394,6 +62581,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     hayaku_enabled: settings?.enabled === false ? 'false' : 'true',
     hayaku_mode: normalizedPerformanceMode(settings?.mode || DEFAULT_SETTINGS.mode, DEFAULT_SETTINGS.mode),
     hayaku_prompt_mode: ['auto', 'balanced', 'full'].includes(text(settings?.promptMode)) ? text(settings.promptMode) : DEFAULT_SETTINGS.promptMode,
+    hayaku_packet_profile: ['auto', 'full', 'compact', 'critical'].includes(text(settings?.packetProfile).trim().toLowerCase()) ? text(settings.packetProfile).trim().toLowerCase() : DEFAULT_SETTINGS.packetProfile,
     hayaku_packet_output_slot: ['auto', 'tail', 'wrapper', 'footer'].includes(text(settings?.packetOutputSlot)) ? text(settings.packetOutputSlot) : 'auto',
     hayaku_packet_closing_tag: text(settings?.packetClosingTag || ''),
     hayaku_prompt_cache: ['off', 'structural', 'native'].includes(text(settings?.promptCache)) ? text(settings.promptCache) : DEFAULT_SETTINGS.promptCache,
@@ -61661,6 +62849,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     hayaku_mode: { auto: '자동', fast: '빠르게', balanced: '균형', deep: '깊게' },
     hayaku_recall_preset: { light: '적게', balanced: '적당히', heavy: '많이', custom: '직접 설정' },
     hayaku_prompt_mode: { auto: '자동', balanced: '균형 · 핵심 지시', full: '전체 · 상세 지시' },
+    hayaku_packet_profile: { auto: '자동 (예산 기준)', full: '전체 (p4-full)', compact: '컴팩트 (p4-compact)', critical: '초경량 (p4-critical)' },
     hayaku_packet_output_slot: { auto: '자동 (본문 뒤)', tail: '본문 끝', wrapper: '닫는 태그 앞', footer: '꼬리말 영역' },
     hayaku_prompt_cache: { off: '사용 안 함', structural: '구조 캐시', native: '제공자 기본 캐시' },
     hayaku_memory_language: { source: '대화 원문 언어', ko: '한국어', en: '영어', ja: '일본어', zh: '중국어' },
@@ -65882,6 +67071,27 @@ function mountMemorySuiteReanalysisReview(container,config) {
         repairOwner: 'hayaku'
       },
       settings: () => clone(Memory.settings, {}),
+      getChatSettingsOverride: async (scopeKey = '') => {
+        const target = hayakuNormalizeScopeKeyString(scopeKey) || (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        return clone(await loadChatSettingsOverride(target), {});
+      },
+      saveChatSettingsOverride: async (scopeKey = '', patch = {}) => {
+        const hasExplicitScope = typeof scopeKey === 'string' && scopeKey.trim().length > 0;
+        const target = hasExplicitScope ? hayakuNormalizeScopeKeyString(scopeKey) : (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        const actualPatch = typeof scopeKey === 'object' && scopeKey !== null ? scopeKey : patch;
+        return clone(await saveChatSettingsOverride(target, actualPatch), {});
+      },
+      clearChatSettingsOverride: async (scopeKey = '') => {
+        const target = hayakuNormalizeScopeKeyString(scopeKey) || (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        return await clearChatSettingsOverride(target);
+      },
+      getEffectiveSettings: async (scopeKey = '') => {
+        const target = hayakuNormalizeScopeKeyString(scopeKey) || (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        return clone(await loadEffectiveSettings(target), {});
+      },
+      debugComputeStoryClock: (packets = [], options = {}) => clone(computeHayakuStoryClock(packets, options), null),
+      debugReadLibraStoryClockViaIpc: (scope = null, options = {}) => readLibraStoryClockViaIpc(scope, options),
+      debugPruneInactiveWorldlineNodes: (worldline, records = [], maxInactive) => clone(pruneInactiveWorldlineNodes(worldline, records, maxInactive), null),
       settingsControl: {
         schema: () => clone(HAYAKU_GUI_SETTING_SPECS, []),
         current: async () => clone(normalizeViewerSettingsInput(viewerSettingsValues(await loadSettings(true))), {}),
@@ -66652,7 +67862,16 @@ function mountMemorySuiteReanalysisReview(container,config) {
         packetCoverageAuditQuerySignal,
         selectPacketCoverageFallbackRows,
         createRequestRetrievalCache,
-        requestRetrievalCacheSnapshot
+        requestRetrievalCacheSnapshot,
+        evalLightCbs,
+        runEditProcessRegexScripts,
+        collectEditProcessScripts,
+        preprocessHayakuProjectionText,
+        runCoalescedAutoCatchup,
+        autoCatchupState: Memory.autoCatchupState,
+        setModelReqLease: until => { Memory.modelReqActiveUntil = Number(until || 0) || 0; },
+        mergeConcurrentLedgerCas,
+        computeHayakuLedgerDigest
       }
     };
     Memory.exposedApi = exposedApi;
@@ -66767,7 +67986,11 @@ function mountMemorySuiteReanalysisReview(container,config) {
         console.warn(`[HAYAKU] committed chat-output listener unavailable; selecting a legacy capture backend: ${Memory.chatOutputListener.registerError || 'registration_failed'}`);
       }
       const afterRequestRegistered = await RisuCompat.addAfterRequest(async (content, requestType) => {
-        if(text(requestType||'model').trim().toLowerCase()==='model')hayakuInputRequestActive=false;
+        const reqKind = text(requestType || 'model').trim().toLowerCase();
+        if (reqKind === 'model' || reqKind === 'main') {
+          hayakuInputRequestActive = false;
+          Memory.modelReqActiveUntil = 0;
+        }
         const isOocTurn = (Memory.lastOocRequest?.active === true && (now() - Number(Memory.lastOocRequest?.at || 0)) <= 120000) || isOocResponseContent(content);
         if (isOocTurn) {
           Memory.lastOocRequest = null;
@@ -66863,6 +68086,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         Memory.displayHandler.registered = false;
         Memory.displayHandler.registerError = 'disabled_by_setting';
       }
+      await RisuCompat.addProcessHandler(content => (Memory.settings?.enabled !== false && typeof content === 'string') ? stripHayakuDisplayArtifacts(content) : content);
       await RisuCompat.onUnload(async () => {
         try { hayakuStorageTransitionUnsubscribe?.(); } catch (_) {}
         hayakuStorageTransitionUnsubscribe = null;
@@ -66906,6 +68130,8 @@ function mountMemorySuiteReanalysisReview(container,config) {
         Memory.projectionCache.clear();
         Memory.recoveryVaultCache.clear();
         Memory.copiedChatSourceCache.clear();
+        Memory.chatSettingsOverrides.clear();
+        Memory.writtenLedgerChunkHashes.clear();
         HayakuArchiveBodyCache.clear();
         HayakuHydratedArchiveCache.clear();
         Memory.compatRequestDeadlines.clear();
@@ -66919,6 +68145,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         await RisuCompat.removeOutputHandler();
         await RisuCompat.removeChatOutputListener();
         await RisuCompat.removeDisplayHandler();
+        await RisuCompat.removeProcessHandler();
         try { await closeLedgerViewer(); } catch (_) {}
         try { await MemorySuiteStorageBridge.dispose?.(); } catch (_) {}
         if (Memory.ledgerViewer.root?.remove) {

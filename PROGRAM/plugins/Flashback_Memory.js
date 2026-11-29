@@ -1366,9 +1366,13 @@ const PLUGIN_VERSION = '2.2.4';
   const FLASHBACK_ARCHIVE_SHARD_GZIP_MIN_CHARS = 8192;
   const FLASHBACK_ARCHIVE_SHARD_GZIP_MIN_SAVINGS = 0.08;
   const FLASHBACK_VECTOR_SHARD_SCHEMA = 'flashback_memory.local_vector_shard.v1';
+  const FLASHBACK_VECTOR_SHARD_SCHEMA_V2 = 'flashback_memory.local_vector_shard.v2';
+  const FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS = new Set([FLASHBACK_VECTOR_SHARD_SCHEMA, FLASHBACK_VECTOR_SHARD_SCHEMA_V2]);
   const FLASHBACK_VECTOR_REF_SCHEMA = 'flashback_memory.local_vector_ref.v1';
   const FLASHBACK_VECTOR_STORAGE_PREFIX = `${PLUGIN_STORAGE_ID}:local-vector-shard:v1:`;
   const FLASHBACK_VECTOR_STORAGE_MODE = 'local_float32_shard_v1';
+  const FLASHBACK_VECTOR_STORAGE_MODE_INT8 = 'local_int8_shard_v1';
+  const FLASHBACK_VECTOR_STORAGE_ACCEPTED_MODES = new Set([FLASHBACK_VECTOR_STORAGE_MODE, FLASHBACK_VECTOR_STORAGE_MODE_INT8]);
   const FLASHBACK_VECTOR_CACHE_MAX = 20;
   const FLASHBACK_VECTOR_CACHE_TTL_MS = 10 * 60 * 1000;
   const MEMORY_SESSION_BRIDGE_IPC_SCHEMA = 'flashback-memory-bridge-ipc-v1';
@@ -1746,7 +1750,9 @@ const PLUGIN_VERSION = '2.2.4';
     entityFocusedMaxTotal: 3,
     maxRecallPerSourceHash: 2,
     maxRecallPerTurn: 3,
-    shardSize: 64
+    shardSize: 64,
+    vectorQuantization: 'float32',
+    contextualRecencyWeight: 0.015
   });
   const PENDING_TURN_MAX_AGE_MS = 30 * 60 * 1000;
   const MAX_PENDING_TURNS = 8;
@@ -1903,6 +1909,9 @@ const PLUGIN_VERSION = '2.2.4';
     argumentAudit: null,
     argumentOverrides: Object.freeze({}),
     storedSettingsOverrides: Object.freeze({}),
+    scopeSettingsOverrides: new Map(),
+    embeddingQueueCircuitBreakers: new Map(),
+    deferredWorldlineFlushInFlight: new Set(),
     operationLogSeq: 0,
     operationLogWrite: null,
     operationLogCache: null,
@@ -3304,6 +3313,13 @@ const PLUGIN_VERSION = '2.2.4';
   const LIBRARIAN_OOC_MODE_MARKER = '[LIBRARIAN_OOC_MODE:ACTIVE]';
   const LIBRARIAN_OOC_TAG_RE = /^\s*(?:<(?:thinking|thoughts?|think)\b[^>]*>[\s\S]*?<\/(?:thinking|thoughts?|think)>\s*)*<ooc\b[^>]*>[\s\S]*<\/ooc>\s*$/i;
   const isOocResponseContent = (value = '') => LIBRARIAN_OOC_TAG_RE.test(String(value ?? ''));
+  const isNaturalOocInput = (value = '') => {
+    const t = String(value ?? '').trim();
+    if (!t) return false;
+    if (/^(?:\(ooc\b|\[ooc\b|ooc\s*:)/i.test(t)) return true;
+    const stripped = t.replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc\s*>/gi, '').trim();
+    return stripped.length === 0 && /<ooc\b/i.test(t);
+  };
   const extractLibrarianOocMessageText = (msg) => {
     if (!msg) return '';
     const raw = msg?.content ?? msg?.data ?? msg?.text ?? msg?.message ?? msg?.mes ?? '';
@@ -3326,11 +3342,13 @@ const PLUGIN_VERSION = '2.2.4';
     }
     const rawUserText = String(resolvedUserText || fallbackUserText || '');
     const emptyTargets = { libra: false, hayaku: false, flashback: false };
-    if (!active) {
-      return { active: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
+    const naturalOoc = !active && isNaturalOocInput(rawUserText);
+    if (!active && !naturalOoc) {
+      return { active: false, naturalOoc: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
     }
     const targets = { libra: false, hayaku: false, flashback: false };
     let rest = rawUserText.trim();
+    if (naturalOoc) rest = rest.replace(/^(?:\(ooc\b\s*[:：]?|\[ooc\b\s*[:：]?|ooc\s*[:：])\s*/i, '').replace(/[)\]]\s*$/, '').trim();
     const tokenRe = /^@(기억|memory|전체|all|lib|리브라|libra|하야쿠|hayaku|플래시백|flashback|fb)(?=$|[\s,:：])[\s,:：]*/i;
     let matchedAny = false;
     while (rest) {
@@ -3351,7 +3369,7 @@ const PLUGIN_VERSION = '2.2.4';
       }
       rest = rest.slice(m[0].length).trim();
     }
-    return { active: true, triggered: matchedAny, targets, queryText: rest, rawUserText };
+    return { active: true, naturalOoc, triggered: matchedAny, targets, queryText: matchedAny || !naturalOoc ? rest : '', rawUserText };
   };
 
   const sanitizeSourceText = (value = '', max = 0) => {
@@ -16580,7 +16598,7 @@ async function memorySuiteFlashbackDiscoverGlobalScopes(input = {}) {
         issue('scope_identity_unresolved',row);
         continue;
       }
-      if (!bucketKeys.has(key) && !key.startsWith('vector_rag_memory:local-vector-shard:v1:') && !/^(?:manifest:v2(?::previous:v1)?$|turn_worldline:v1$|source-edit-consent:v1$|records:(?:shard:\d+|commit:.+:shard:\d+|bucket:v1:shard:\d+)$)/.test(match[2])) issue('unknown_scope_key',row);
+      if (!bucketKeys.has(key) && !key.startsWith('vector_rag_memory:local-vector-shard:v1:') && !/^(?:manifest:v2(?::previous:v1)?$|turn_worldline:v1$|source-edit-consent:v1$|settings_override:v1$|records:(?:shard:\d+|commit:.+:shard:\d+|bucket:v1:shard:\d+)$)/.test(match[2])) issue('unknown_scope_key',row);
       if (id) { row.classification='scope'; attach(row,id); }
       if (object(value) && value.scopeKey && value.scopeKey !== (id || archiveId)) {
         const scope = id ? scopesById.get(id) : null;
@@ -17344,7 +17362,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     'recall_relatedness_weight', 'recall_recency_weight', 'recall_context_messages', 'recall_stability_boost',
     'raw_sentence_window', 'cold_start_history_limit', 'episode_min_records', 'episode_max_records',
     'episode_recall_count', 'episode_child_limit', 'recall_shard_limit',
-    'recall_full_scan_threshold', 'episode_parent_size'
+    'recall_full_scan_threshold', 'episode_parent_size', 'contextual_recency_weight'
   ]));
 
   const SETTING_ARGUMENT_NAMES = Object.freeze([
@@ -17370,7 +17388,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     'cold_start_scope', 'cold_start_history_limit', 'episode_min_records', 'episode_max_records',
     'episode_recall_count', 'episode_child_limit', 'structured_state_enabled',
     'recall_shard_limit', 'recall_full_scan_threshold', 'episode_hierarchy_enabled',
-    'episode_parent_size'
+    'episode_parent_size', 'contextual_recency_weight', 'vector_quantization'
   ]);
 
   const FLASHBACK_SPECIAL_ARGUMENTS = Object.freeze([
@@ -17407,6 +17425,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     Object.freeze({ name: 'recency_half_life_turns', key: 'recencyHalfLifeTurns', group: 'recall', type: 'number', label: '스토리 최근성 반감기(턴)', min: 2, max: 200, step: 1 }),
     Object.freeze({ name: 'continuation_recent_items', key: 'continuationRecentItems', group: 'recall', type: 'number', label: '이어쓰기 최근 기억 수', min: 0, max: 50, step: 1 }),
     Object.freeze({ name: 'latest_turn_boost', key: 'latestTurnBoost', group: 'recall', type: 'number', label: '최신 턴 보너스', min: 0, max: 0.4, step: 0.01 }),
+    Object.freeze({ name: 'contextual_recency_weight', key: 'contextualRecencyWeight', group: 'recall', type: 'number', label: '문맥 리콜 최근성 가중치', min: 0, max: 0.08, step: 0.005, note: '문맥 임베딩 리콜에서 최신 턴에 주는 부드러운 우선 가중치입니다.' }),
     Object.freeze({ name: 'gate_exact_anchor', key: 'gateExactAnchor', group: 'recall', type: 'number', label: '정확 앵커 기준', min: 0, max: 1, step: 0.01 }),
     Object.freeze({ name: 'gate_keyword_overlap', key: 'gateKeywordOverlap', group: 'recall', type: 'number', label: '키워드 중첩 기준', min: 0, max: 1, step: 0.01 }),
     Object.freeze({ name: 'gate_name_overlap', key: 'gateNameOverlap', group: 'recall', type: 'number', label: '이름 중첩 기준', min: 0, max: 1, step: 0.01 }),
@@ -17432,6 +17451,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     Object.freeze({ name: 'episode_parent_size', key: 'episodeParentSize', group: 'storage', type: 'number', label: '상위 에피소드 묶음 크기', min: 2, max: 20, step: 1, impact: 'rebuild' }),
     Object.freeze({ name: 'recall_shard_limit', key: 'recallShardLimit', group: 'storage', type: 'number', label: '리콜 shard 로드 상한', min: 2, max: 64, step: 1, note: '낮추면 대형 저장소의 검색 범위가 줄어들 수 있습니다.' }),
     Object.freeze({ name: 'recall_full_scan_threshold', key: 'recallFullScanThreshold', group: 'storage', type: 'number', label: '전체 스캔 shard 기준', min: 1, max: 64, step: 1 }),
+    Object.freeze({ name: 'vector_quantization', key: 'vectorQuantization', group: 'storage', type: 'select', label: '로컬 벡터 저장 양자화', options: [['float32', 'Float32 (표준 · 서버 호환)'], ['int8', 'Int8 양자화 (로컬 ~4배 절감)']], note: '로컬 전용 shard 저장 시 Int8 양자화를 사용합니다. 서버 모드·백업은 호환성을 유지합니다.' }),
     Object.freeze({ name: 'raw_excerpt_mode', key: 'rawExcerptMode', group: 'developer', type: 'select', label: '원문 발췌 방식', options: [['sentence_window', '일치 문장 주변'], ['record', '기억 레코드 전체']] }),
     Object.freeze({ name: 'raw_sentence_window', key: 'rawSentenceWindow', group: 'developer', type: 'number', label: '원문 주변 문장 수', min: 0, max: 5, step: 1 }),
     Object.freeze({ name: 'debug_log', key: 'debugLog', group: 'developer', type: 'checkbox', label: '콘솔 디버그 로그', note: '민감한 원문 대신 제한된 진단 메시지만 기록합니다.' })
@@ -17624,7 +17644,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       entityFocusedMaxTotal: clampInt(raw.entityFocusedMaxTotal ?? raw.entity_focused_max_total, 0, 12, DEFAULTS.entityFocusedMaxTotal),
       maxRecallPerSourceHash: clampInt(raw.maxRecallPerSourceHash ?? raw.max_recall_per_source_hash, 1, 20, DEFAULTS.maxRecallPerSourceHash),
       maxRecallPerTurn: clampInt(raw.maxRecallPerTurn ?? raw.max_recall_per_turn, 1, 30, DEFAULTS.maxRecallPerTurn),
-      shardSize: DEFAULTS.shardSize
+      shardSize: DEFAULTS.shardSize,
+      vectorQuantization: normalizeChoice(raw.vectorQuantization ?? raw.vector_quantization, ['float32', 'int8'], DEFAULTS.vectorQuantization),
+      contextualRecencyWeight: clampNumber(raw.contextualRecencyWeight ?? raw.contextual_recency_weight, 0, 0.08, DEFAULTS.contextualRecencyWeight)
     };
   };
 
@@ -17940,6 +17962,72 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if (!normalized.operationLogEnabled) await clearOperationLogs().catch(() => false);
     scheduleFlashbackAttentionRefresh('settings_committed', 120);
     return normalized;
+  };
+
+  const flashbackNormalizeScopeKey = value => text(typeof value === 'string' ? value : value?.scopeKey || '').trim();
+  const computeFlashbackSparseSettingsDiff = (patch, baseSettings) => {
+    const base = normalizeSettings(baseSettings || DEFAULTS);
+    const merged = normalizeSettings({ ...base, ...(patch && typeof patch === 'object' ? patch : {}) });
+    const sparse = {};
+    for (const [k, v] of Object.entries(merged)) {
+      if (JSON.stringify(v) !== JSON.stringify(base[k])) sparse[k] = v;
+    }
+    return sparse;
+  };
+  const loadScopeSettingsOverride = async (scopeOrKey, options = {}) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return {};
+    if (options.force !== true && Runtime.scopeSettingsOverrides.has(scopeKey)) {
+      return { ...Runtime.scopeSettingsOverrides.get(scopeKey) };
+    }
+    const raw = await RisuCompat.getItem(scopeKeys.settingsOverride(scopeKey));
+    const parsed = raw ? (typeof raw === 'string' ? tryJsonParse(raw, null) : raw) : null;
+    const sparse = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.overrides && typeof parsed.overrides === 'object'
+      ? { ...parsed.overrides }
+      : {};
+    Runtime.scopeSettingsOverrides.set(scopeKey, sparse);
+    return { ...sparse };
+  };
+  const loadEffectiveSettingsForScope = async (scopeOrKey, options = {}) => {
+    const baseGlobal = options.baseSettings
+      ? normalizeSettings(options.baseSettings)
+      : await loadSettings(options.force === true);
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return baseGlobal;
+    const scopeOverrides = await loadScopeSettingsOverride(scopeKey, options);
+    if (!Object.keys(scopeOverrides).length) return baseGlobal;
+    // Precedence: DEFAULTS < global storedOverrides < scope sparse overrides < explicit ARG
+    const baseStored = normalizeSettings({ ...DEFAULTS, ...(Runtime.storedSettingsOverrides || {}) });
+    const withScope = normalizeSettings({ ...baseStored, ...scopeOverrides });
+    return applyArgumentOverrides(withScope, { overrides: Runtime.argumentOverrides || {} });
+  };
+  const saveScopeSettingsOverride = async (scopeOrKey, patch = {}) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) throw new Error('FLASHBACK_CHAT_OVERRIDE_SCOPE_REQUIRED');
+    await loadSettings();
+    const baseStored = normalizeSettings({ ...DEFAULTS, ...(Runtime.storedSettingsOverrides || {}) });
+    const existing = await loadScopeSettingsOverride(scopeKey);
+    const sparse = computeFlashbackSparseSettingsDiff({ ...existing, ...(patch && typeof patch === 'object' ? patch : {}) }, baseStored);
+    Runtime.scopeSettingsOverrides.set(scopeKey, sparse);
+    const key = scopeKeys.settingsOverride(scopeKey);
+    if (!Object.keys(sparse).length) {
+      await RisuCompat.removeItem?.(key).catch?.(() => false);
+    } else {
+      await requireStorageWrite(key, safeStringify({
+        schema: 'flashback.chat_settings_override.v1',
+        scopeKey,
+        overrides: sparse,
+        updatedAt: nowIso()
+      }), 'scope settings override save');
+    }
+    return await loadEffectiveSettingsForScope(scopeKey);
+  };
+  const clearScopeSettingsOverride = async (scopeOrKey) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return false;
+    Runtime.scopeSettingsOverrides.delete(scopeKey);
+    await RisuCompat.removeItem?.(scopeKeys.settingsOverride(scopeKey)).catch?.(() => false);
+    return true;
   };
 
   const clearFlashbackSettingArgument = async (argumentName) => {
@@ -18528,15 +18616,78 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return '키 유지 대기 · 키를 입력하고 저장해 주세요.';
   };
 
+  const isVectorArray = value => Array.isArray(value) || value instanceof Float32Array || (!!value && typeof value === 'object' && Object.prototype.toString.call(value) === '[object Float32Array]');
+  const toPlainVectorArray = value => (value instanceof Float32Array || (!!value && typeof value === 'object' && Object.prototype.toString.call(value) === '[object Float32Array]'))
+    ? Array.from(value)
+    : (Array.isArray(value) ? value : []);
+
+  const quantizeVectorInt8 = vector => {
+    if (!isVectorArray(vector) || !vector.length) return null;
+    const len = vector.length;
+    let maxAbs = 0;
+    for (let i = 0; i < len; i += 1) {
+      const n = Number(vector[i]);
+      if (!Number.isFinite(n)) return null;
+      const abs = Math.abs(n);
+      if (abs > maxAbs) maxAbs = abs;
+    }
+    const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+    const u8 = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const q = Math.round(Number(vector[i]) / scale) + 128;
+      u8[i] = q < 0 ? 0 : (q > 255 ? 255 : q);
+    }
+    return { encoding: 'int8_offset_v1', dim: len, scale, q8: flashbackBytesToBase64(u8) };
+  };
+
+  const dequantizeVectorInt8 = entry => {
+    if (!entry || entry.encoding !== 'int8_offset_v1' || typeof entry.q8 !== 'string') return null;
+    const dim = Math.max(0, Number(entry.dim || 0) || 0);
+    const scale = Number(entry.scale);
+    if (!dim || !Number.isFinite(scale) || scale <= 0) return null;
+    const bytes = flashbackBase64ToBytes(entry.q8);
+    if (!bytes || bytes.length !== dim) return null;
+    const floats = new Float32Array(dim);
+    for (let i = 0; i < dim; i += 1) floats[i] = (bytes[i] - 128) * scale;
+    return floats;
+  };
+
+  const cosineSimilarityInt8 = (queryVec, q8Bytes, offset, dim, scale) => {
+    const isByteView = q8Bytes instanceof Uint8Array || (ArrayBuffer.isView(q8Bytes) && !(q8Bytes instanceof DataView) && typeof q8Bytes.length === 'number');
+    if (!isVectorArray(queryVec) || !isByteView || !dim || queryVec.length !== dim) return 0;
+    if (!Number.isFinite(scale) || scale <= 0 || offset < 0 || offset + dim > q8Bytes.length) return 0;
+    let sum = 0;
+    let normQ = 0;
+    let normV = 0;
+    for (let i = 0; i < dim; i += 1) {
+      const q = Number(queryVec[i]);
+      if (!Number.isFinite(q)) return 0;
+      const v = (q8Bytes[offset + i] - 128) * scale;
+      sum += q * v;
+      normQ += q * q;
+      normV += v * v;
+    }
+    if (normQ <= 0 || normV <= 0) return 0;
+    return sum / (Math.sqrt(normQ) * Math.sqrt(normV));
+  };
+
   const normalizeVector = (vector) => {
-    const arr = Array.isArray(vector) ? vector.map(Number).filter(Number.isFinite) : [];
+    const arr = isVectorArray(vector) ? toPlainVectorArray(vector).map(Number).filter(Number.isFinite) : [];
     const norm = Math.sqrt(arr.reduce((sum, n) => sum + (n * n), 0)) || 1;
     return arr.map(n => n / norm);
   };
 
-  const compactVectorForStorage = (vector) => Array.isArray(vector)
-    ? vector.map(value => Math.round(Number(value || 0) * 1000000) / 1000000)
-    : [];
+  const compactVectorForStorage = (vector) => {
+    const source = (vector && typeof vector === 'object' && vector.encoding === 'int8_offset_v1')
+      ? dequantizeVectorInt8(vector)
+      : vector;
+    if (!isVectorArray(source)) return [];
+    const out = new Array(source.length);
+    for (let i = 0; i < source.length; i += 1) {
+      out[i] = Math.round(Number(source[i] || 0) * 1000000) / 1000000;
+    }
+    return out;
+  };
 
   const dot = (a, b) => {
     const isVec = v => Array.isArray(v) || (ArrayBuffer.isView(v) && !(v instanceof DataView));
@@ -20378,7 +20529,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const archive = record?.archiveReferenceOnly === true;
       if (archive) archiveTotal += 1;
       else localTotal += 1;
-      if (!Array.isArray(record?.vector) || !record.vector.length) {
+      if (!isVectorArray(record?.vector) || !record.vector.length) {
         missingVector += 1;
         continue;
       }
@@ -20872,6 +21023,29 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return allowed && typeof allowed === 'object' ? allowed : null;
   };
 
+  const loadFlashbackEditProcessScripts = async (character = null, chat = null, options = {}) => {
+    const scopeKey = String(character?.chaId || character?.id || '__default__');
+    const cached = !options.force ? flashbackEditProcessScopeCache.get(scopeKey) : null;
+    if (cached && Date.now() - cached.at < FLASHBACK_EDIT_PROCESS_TTL_MS) {
+      flashbackActiveEditProcessState.scopeKey = scopeKey;
+      flashbackActiveEditProcessState.scripts = cached.scripts;
+      flashbackActiveEditProcessState.at = cached.at;
+      return cached.scripts;
+    }
+    let modDb = null;
+    try {
+      const api = getLiveApi(['getDatabase']) || getLiveApi();
+      if (typeof api?.getDatabase === 'function') {
+        modDb = await Promise.resolve(api.getDatabase(['modules', 'enabledModules'])).catch(() => null);
+      }
+    } catch (_) {}
+    const scripts = collectFlashbackEditProcessScripts(character, modDb, chat, { scopeKey, force: options.force });
+    flashbackActiveEditProcessState.scopeKey = scopeKey;
+    flashbackActiveEditProcessState.scripts = scripts;
+    flashbackActiveEditProcessState.at = Date.now();
+    return scripts;
+  };
+
   const loadRisuSnapshot = async (requestPermission = false) => {
     if (requestPermission) await requestDbPermissionIfPossible();
     const characterInfoPromise = loadCurrentCharacter();
@@ -20880,6 +21054,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const character = characterInfo.character;
     const chatInfo = await loadCurrentChat(character, { preferDirect: true });
     const db = await dbPromise;
+    await loadFlashbackEditProcessScripts(character, chatInfo?.chat).catch(() => []);
     return { characterInfo, character, db, chatInfo, chat: chatInfo.chat };
   };
 
@@ -21603,7 +21778,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     shard: (scopeKey, no) => `${scopePrefix(scopeKey)}:records:shard:${String(no).padStart(4, '0')}`,
     commitShard: (scopeKey, commitId, no) => `${scopePrefix(scopeKey)}:records:commit:${commitId}:shard:${String(no).padStart(4, '0')}`,
     localVectorShard: (scopeKey, commitId, no) => `${FLASHBACK_VECTOR_STORAGE_PREFIX}${keyHash(scopeKey || 'global')}:${text(commitId || 'legacy')}:${String(no).padStart(4, '0')}`,
-    worldline: (scopeKey) => `${scopePrefix(scopeKey)}:turn_worldline:v1`
+    worldline: (scopeKey) => `${scopePrefix(scopeKey)}:turn_worldline:v1`,
+    settingsOverride: (scopeKey) => `${scopePrefix(scopeKey)}:settings_override:v1`
   });
 
   const flashbackArchiveScopeKey = archiveId => `${FLASHBACK_ARCHIVE_SCOPE_PREFIX}${text(archiveId || '').trim()}`;
@@ -22416,7 +22592,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const work = record?.embeddingWork;
     if (work?.schema !== 'flashback.embedding_work.v1' || !['pending', 'unconfigured', 'repair_needed', 'running', 'failed', 'uncertain'].includes(work.status)
       || !text(work.scopeKey || '') || work.scopeKey !== record.scopeKey || !text(record?.text || '') || !text(record?.sourceHash || '')
-      || !Array.isArray(record.vector) || record.vector.length || record.vectorRef != null
+      || !isVectorArray(record.vector) || record.vector.length || record.vectorRef != null
       || Number(record.dim || 0) !== 0 || Number(record.embeddingDimensions || 0) !== 0
       || work.sourceRevision !== rawEmbeddingSourceRevision(record)) return false;
     if (['running', 'failed', 'uncertain'].includes(work.status)) {
@@ -22442,7 +22618,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return work.jobId === embeddingPhysicalJobId(work.scopeKey, work.sourceRevision, target, work.originScopeKey);
   };
   const retainedEmbeddingProjection = record => ({
-    vector: record.vector, dim: record.dim, provider: record.provider, model: record.model,
+    vector: isVectorArray(record.vector) ? toPlainVectorArray(record.vector) : record.vector,
+    dim: record.dim, provider: record.provider, model: record.model,
     embeddingProvider: record.embeddingProvider, embeddingModel: record.embeddingModel,
     embeddingDimensions: record.embeddingDimensions, embeddingProfileId: record.embeddingProfileId,
     embeddingDescriptor: record.embeddingDescriptor, embeddingProvenance: record.embeddingProvenance,
@@ -22454,7 +22631,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       || !['pending', 'running', 'failed', 'uncertain'].includes(work.status)
       || work.retained?.schema !== 'flashback.retained_vector.v1'
       || work.retained.digest !== MemorySuiteExecutionContract.hash(retainedEmbeddingProjection(record))) return false;
-    try { MemorySuiteExecutionContract.vector(record.vector, { dimensions: record.dim }); } catch (_) { return false; }
+    try { MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector), { dimensions: record.dim }); } catch (_) { return false; }
     return isValidatedVectorlessRecord({ ...record, vector: [], vectorRef: null, dim: 0, embeddingDimensions: 0,
       embeddingWork: { ...work, schema: 'flashback.embedding_work.v1' } });
   };
@@ -22483,7 +22660,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const retainRawAfterDerivedVectorDamage = (record, settings) => {
     if (record?.vectorPayloadMissing !== true || (record.embeddingWork && record.embeddingWork.schema !== 'flashback.embedding_retained_work.v1')
       || !text(record.text || '') || !text(record.sourceHash || '')) return record;
-    const originalMetadata = safeStringify({ vector: Array.isArray(record.vector) ? record.vector : null,
+    const originalMetadata = safeStringify({ vector: isVectorArray(record.vector) ? toPlainVectorArray(record.vector) : null,
       vectorRef: record.vectorRef || null, dim: Number(record.dim || 0),
       provider: record.provider || '', model: record.model || '', embeddingProvider: record.embeddingProvider || '',
       embeddingModel: record.embeddingModel || '', embeddingDimensions: Number(record.embeddingDimensions || 0),
@@ -22582,6 +22759,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     nodes: [],
     retiredRecords: []
   });
+  const coerceSerializedRetiredVector = value => {
+    if (isVectorArray(value)) return toPlainVectorArray(value);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const keys = Object.keys(value);
+    if (!keys.length || keys.length > 65536) return null;
+    const out = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (!Object.prototype.hasOwnProperty.call(value, String(i))) return null;
+      const n = Number(value[i]);
+      if (!Number.isFinite(n)) return null;
+      out[i] = n;
+    }
+    return out;
+  };
   const normalizeTurnWorldline = (value, scopeKey = '') => {
     const parsed = value && typeof value === 'object' ? value : {};
     const seenNodes = new Set();
@@ -22611,12 +22802,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const seenRecords = new Set();
     const retiredRecords = (Array.isArray(parsed.retiredRecords) ? parsed.retiredRecords : []).filter(record => {
       const key = text(record?.id || record?.hash || '').trim();
-      if (!key || seenRecords.has(key) || !isResponseMemoryRecord(record) || !record.text || !Array.isArray(record.vector)) return false;
+      if (!key || seenRecords.has(key) || !isResponseMemoryRecord(record) || !record.text || coerceSerializedRetiredVector(record.vector) === null) return false;
       seenRecords.add(key);
       return true;
     }).map(record => record.retiredVectorDropped === true && !isValidatedVectorlessRecord(record)
       ? vectorlessRetiredRecord({ ...record, scopeKey: text(scopeKey || record.scopeKey || '') }) : record).map(record => ({
       ...record,
+      vector: coerceSerializedRetiredVector(record.vector),
       scopeKey: text(scopeKey || record.scopeKey || ''),
       lifecycleStatus: ['quarantined', 'inactive_variant', 'detached_branch', 'orphaned'].includes(record.lifecycleStatus) ? record.lifecycleStatus : 'orphaned',
       retiredAt: text(record.retiredAt || record.updatedAt || record.createdAt || nowIso())
@@ -22670,6 +22862,22 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const TURN_WORLDLINE_MAX_STORED_BYTES = 2 * 1024 * 1024;
   const serializeTurnWorldline = value => JSON.stringify(value);
   const turnWorldlineWireBytes = serialized => new TextEncoder().encode(JSON.stringify(serialized)).length - 2;
+  const lightweightRetiredRecordMetadata = record => {
+    const stripped = vectorlessRetiredRecord(record);
+    if (!stripped || typeof stripped !== 'object') return stripped;
+    const out = { ...stripped };
+    if (Array.isArray(out.anchors) && out.anchors.length > 8) out.anchors = out.anchors.slice(0, 8);
+    if (out.metadata && typeof out.metadata === 'object' && !Array.isArray(out.metadata)) {
+      const nextMeta = { ...out.metadata };
+      delete nextMeta.preview;
+      delete nextMeta.debug;
+      delete nextMeta.rawBlocks;
+      delete nextMeta.extractedDebug;
+      out.metadata = nextMeta;
+      out.retiredMetadataTrimmed = true;
+    }
+    return out;
+  };
   const compactTurnWorldlineForStorage = worldline => {
     let bytes = turnWorldlineWireBytes(serializeTurnWorldline(worldline));
     if (bytes <= TURN_WORLDLINE_MAX_STORED_BYTES) return worldline;
@@ -22681,6 +22889,17 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       // JSON escaping is per character, so the per-record delta is exact.
       bytes -= turnWorldlineWireBytes(serializeTurnWorldline(record)) - turnWorldlineWireBytes(serializeTurnWorldline(stripped));
       retiredRecords[index] = stripped;
+    }
+    // Stage 2: trim non-essential auxiliary metadata/excess anchors if still over budget; text is never dropped silently.
+    for (let index = 0; index < retiredRecords.length && bytes > TURN_WORLDLINE_MAX_STORED_BYTES; index++) {
+      const record = retiredRecords[index];
+      if (record.retiredMetadataTrimmed) continue;
+      const trimmed = lightweightRetiredRecordMetadata(record);
+      const delta = turnWorldlineWireBytes(serializeTurnWorldline(record)) - turnWorldlineWireBytes(serializeTurnWorldline(trimmed));
+      if (delta > 0) {
+        bytes -= delta;
+        retiredRecords[index] = trimmed;
+      }
     }
     // Text is never dropped; the storage layer still refuses a value it cannot hold.
     return { ...worldline, retiredRecords };
@@ -22697,6 +22916,42 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     await saveOptions.sourceEditValidate?.();
     return normalized;
     }finally{end();}
+  };
+  const pruneTurnWorldlineRetiredRecords = async (scopeOrKey, options = {}) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return { ok: false, beforeCount: 0, afterCount: 0, prunedCount: 0, reason: 'scope_unavailable' };
+    const maxKeep = clampInt(options?.maxKeep, 0, TURN_WORLDLINE_MAX_RETIRED_RECORDS, 512);
+    const worldline = await loadTurnWorldline(scopeKey);
+    const beforeCount = worldline.retiredRecords.length;
+    if (beforeCount <= maxKeep) {
+      return { ok: true, scopeKey, beforeCount, afterCount: beforeCount, prunedCount: 0 };
+    }
+    const protectedNodeIds = new Set(
+      worldline.nodes
+        .filter(n => n.status === 'active' || n.status === 'quarantined')
+        .map(n => n.turnNodeId)
+    );
+    const mustKeep = [];
+    const candidates = [];
+    for (const rec of worldline.retiredRecords) {
+      if (protectedNodeIds.has(text(rec.turnNodeId || '')) || rec.lifecycleStatus === 'quarantined') mustKeep.push(rec);
+      else candidates.push(rec);
+    }
+    const allowCandidates = Math.max(0, maxKeep - mustKeep.length);
+    const keptCandidates = candidates
+      .slice()
+      .sort((a, b) => text(a.retiredAt).localeCompare(text(b.retiredAt)))
+      .slice(Math.max(0, candidates.length - allowCandidates));
+    const nextRetired = [...mustKeep, ...keptCandidates]
+      .sort((a, b) => text(a.retiredAt).localeCompare(text(b.retiredAt)));
+    await saveTurnWorldline(scopeKey, { ...worldline, retiredRecords: nextRetired });
+    return {
+      ok: true,
+      scopeKey,
+      beforeCount,
+      afterCount: nextRetired.length,
+      prunedCount: Math.max(0, beforeCount - nextRetired.length)
+    };
   };
 
   const statsForRecords = (records = []) => {
@@ -22895,12 +23150,12 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const recordSortKey = (record) => `${record.sourceType || ''}:${record.createdAt || ''}:${record.id || ''}`;
 
   const centroidForVectors = (vectors = []) => {
-    const base = vectors.find(vector => Array.isArray(vector) && vector.length) || [];
+    const base = vectors.find(vector => isVectorArray(vector) && vector.length) || [];
     if (!base.length) return [];
     const sum = new Array(base.length).fill(0);
     let count = 0;
     for (const vector of vectors) {
-      if (!Array.isArray(vector) || vector.length !== base.length) continue;
+      if (!isVectorArray(vector) || vector.length !== base.length) continue;
       for (let i = 0; i < base.length; i += 1) sum[i] += Number(vector[i]) || 0;
       count += 1;
     }
@@ -23106,7 +23361,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           counts.set(term, (counts.get(term) || 0) + 1);
         }
       }
-      if (Array.isArray(record.vector) && record.vector.length) {
+      if (isVectorArray(record.vector) && record.vector.length) {
         const provider = normalizeProvider(record.provider || settings.embeddingProvider || DEFAULTS.embeddingProvider);
         const model = text(record.model || (provider === 'hash' ? `hash-${record.vector.length}` : settings.embeddingModel) || '');
         const profileId = recordEmbeddingProfileId(record, settings);
@@ -23223,7 +23478,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         ...(queryAnchors.quotes || []).map(flashbackMemoryLaneNormalizePhrase),
         ...(queryAnchors.surfaceAnchors || []).map(a=>a.normalized)
       ].map(value => text(value || '').trim()).filter(Boolean))).slice(0, 160);
-      const hasSemantic = Array.isArray(queryVector) && queryVector.length > 0;
+      const hasSemantic = isVectorArray(queryVector) && queryVector.length > 0;
       const signalCount = queryTerms.size + queryPhrases.length + queryAnchorValues.length + queryProperties.size + (hasSemantic ? 4 : 0);
       if (!signalCount) {
         return { indexes: all, fullScan: true, reason: 'query_fingerprint_empty', shardCount,
@@ -23240,7 +23495,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           const centroidModel = text(centroid?.model || '').trim();
           const modelMatches = !queryModel || !centroidModel || centroidModel === queryModel;
           const profileMatches = recordEmbeddingCompatibility({provider:centroid?.provider,model:centroid?.model,vector:centroid?.vector,embeddingProfileId:centroid?.profileId},settings,{provider:queryProvider,model:queryModel,dimensions:queryVector.length}).comparable;
-          if (!providerMatches || !modelMatches || !profileMatches || !Array.isArray(centroid?.vector) || centroid.vector.length !== queryVector.length) continue;
+          if (!providerMatches || !modelMatches || !profileMatches || !isVectorArray(centroid?.vector) || centroid.vector.length !== queryVector.length) continue;
           semanticComparable = true;
           semantic = Math.max(semantic, clampNumber(dot(queryVector, centroid.vector), 0, 1, 0));
         }
@@ -23726,16 +23981,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
   };
 
-  const flashbackVectorRefFor = (storageKey, item, payloadDigest = '') => ({
-    schema: FLASHBACK_VECTOR_REF_SCHEMA,
-    storage: 'local',
-    storageKey: text(storageKey || ''),
-    recordId: text(item?.recordId || ''),
-    offset: Math.max(0, Number(item?.offset || 0) || 0),
-    length: Math.max(0, Number(item?.length || 0) || 0),
-    digest: text(payloadDigest || ''),
-    mode: FLASHBACK_VECTOR_STORAGE_MODE
-  });
+  const flashbackVectorRefFor = (storageKey, item, payloadDigest = '') => {
+    const requestedMode = text(item?.mode || '');
+    const mode = FLASHBACK_VECTOR_STORAGE_ACCEPTED_MODES.has(requestedMode) ? requestedMode : FLASHBACK_VECTOR_STORAGE_MODE;
+    return {
+      schema: FLASHBACK_VECTOR_REF_SCHEMA,
+      storage: 'local',
+      storageKey: text(storageKey || ''),
+      recordId: text(item?.recordId || ''),
+      offset: Math.max(0, Number(item?.offset || 0) || 0),
+      length: Math.max(0, Number(item?.length || 0) || 0),
+      digest: text(payloadDigest || ''),
+      mode
+    };
+  };
 
   const normalizeFlashbackVectorRef = value => {
     const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -23745,16 +24004,61 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
 
   const flashbackVectorShardCacheKey = storageKey => text(storageKey || '');
   const decodedFlashbackVectorShard = payload => {
-    if (!payload || payload.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || !text(payload.data || '')) return null;
+    if (!payload || !FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(payload.schema) || !text(payload.data || '')) return null;
+    const isV2Int8 = payload.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2;
     try {
       const bytes = flashbackBase64ToBytes(payload.data);
+      const members = Array.isArray(payload.items) ? payload.items : [];
+      if (!members.length || new Set(members.map(item => String(item.recordId))).size !== members.length) return null;
+      if (isV2Int8) {
+        if (payload.encoding !== 'int8_offset_v1' || !bytes.length) return null;
+        if (Number(payload.floatCount || 0) > 0 && bytes.length !== Number(payload.floatCount)) return null;
+        let nextOffset = 0;
+        const floats = new Float32Array(bytes.length);
+        for (const item of members) {
+          const scale = Number(item?.scale);
+          if (!Number.isInteger(item.offset) || !Number.isInteger(item.length) || !Number.isFinite(scale) || scale <= 0
+            || item.offset !== nextOffset || item.length < 1 || item.offset + item.length > bytes.length) return null;
+          for (let i = 0; i < item.length; i += 1) {
+            floats[item.offset + i] = (bytes[item.offset + i] - 128) * scale;
+          }
+          MemorySuiteExecutionContract.vector(Array.from(floats.subarray(item.offset, item.offset + item.length)));
+          nextOffset += item.length;
+        }
+        if (nextOffset !== bytes.length) return null;
+        if (payload.digest && memorySuiteFlashbackVectorShardDigest(payload) !== payload.digest) return null;
+        const normalizedItems = members.map(item => ({
+          recordId: text(item?.recordId || ''),
+          offset: Math.max(0, Number(item?.offset || 0) || 0),
+          length: Math.max(0, Number(item?.length || 0) || 0),
+          scale: Number(item?.scale || 1)
+        }));
+        const itemByRecordId = Object.create(null);
+        for (const item of normalizedItems) {
+          if (item.recordId) itemByRecordId[item.recordId] = { recordId: item.recordId, offset: item.offset, length: item.length, scale: item.scale };
+        }
+        return {
+          schema: payload.schema,
+          version: Number(payload.version || 2),
+          encoding: 'int8_offset_v1',
+          scopeKey: text(payload.scopeKey || ''),
+          commitId: text(payload.commitId || ''),
+          shardIndex: Number(payload.shardIndex || 0),
+          itemCount: Number(payload.itemCount || 0),
+          floatCount: floats.length,
+          byteLength: bytes.byteLength,
+          items: normalizedItems,
+          itemByRecordId,
+          digest: text(payload.digest || ''),
+          floats,
+          q8Bytes: bytes
+        };
+      }
       if (!bytes.length || bytes.byteLength % 4 !== 0) return null;
       const copy = new Uint8Array(bytes.length);
       copy.set(bytes);
       const floats = new Float32Array(copy.buffer);
       if (Number(payload.floatCount || 0) > 0 && floats.length !== Number(payload.floatCount)) return null;
-      const members = Array.isArray(payload.items) ? payload.items : [];
-      if (!members.length || new Set(members.map(item => String(item.recordId))).size !== members.length) return null;
       let nextOffset = 0;
       for (const item of members) {
         if (!Number.isInteger(item.offset) || !Number.isInteger(item.length) || item.offset !== nextOffset || item.length < 1 || item.offset + item.length > floats.length) return null;
@@ -23818,17 +24122,53 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return removed;
   };
 
-  const buildFlashbackVectorShardPayload = (scopeKey, commitId, shardIndex, records = []) => {
+  const buildFlashbackVectorShardPayload = (scopeKey, commitId, shardIndex, records = [], options = {}) => {
     const rows = [];
     let total = 0;
     for (const record of Array.isArray(records) ? records : []) {
       if (isValidatedRetainedEmbeddingRecord(record)) continue;
-      const vector = Array.isArray(record?.vector) && record.vector.length ? MemorySuiteExecutionContract.vector(record.vector) : [];
+      const vector = isVectorArray(record?.vector) && record.vector.length
+        ? MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector))
+        : [];
       if (!vector.length) continue;
       rows.push({ recordId: text(record.id || record.hash || ''), offset: total, length: vector.length, vector });
       total += vector.length;
     }
     if (!rows.length || total <= 0) return null;
+    if (options?.quantization === 'int8') {
+      const u8 = new Uint8Array(total);
+      const items = [];
+      for (const row of rows) {
+        let maxAbs = 0;
+        for (let i = 0; i < row.length; i += 1) {
+          const abs = Math.abs(row.vector[i]);
+          if (abs > maxAbs) maxAbs = abs;
+        }
+        const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+        for (let i = 0; i < row.length; i += 1) {
+          const q = Math.round(row.vector[i] / scale) + 128;
+          u8[row.offset + i] = q < 0 ? 0 : (q > 255 ? 255 : q);
+        }
+        items.push({ recordId: row.recordId, offset: row.offset, length: row.length, scale });
+      }
+      const data = flashbackBytesToBase64(u8);
+      const digestValue = memorySuiteFlashbackVectorShardDigest({ scopeKey, commitId, shardIndex, items, data });
+      return {
+        schema: FLASHBACK_VECTOR_SHARD_SCHEMA_V2,
+        version: 2,
+        encoding: 'int8_offset_v1',
+        scopeKey: text(scopeKey || ''),
+        commitId: text(commitId || ''),
+        shardIndex: Number(shardIndex || 0),
+        itemCount: items.length,
+        floatCount: total,
+        byteLength: u8.byteLength,
+        items,
+        data,
+        digest: digestValue,
+        createdAt: nowIso()
+      };
+    }
     const floats = new Float32Array(total);
     const items = [];
     for (const row of rows) {
@@ -23854,7 +24194,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   };
 
   const persistFlashbackVectorShard = async (scopeKey, commitId, shardIndex, records = [], saveOptions = {}) => {
-    const payload = buildFlashbackVectorShardPayload(scopeKey, commitId, shardIndex, records);
+    const quantization = saveOptions?.quantization === 'int8' ? 'int8' : 'float32';
+    const payload = buildFlashbackVectorShardPayload(scopeKey, commitId, shardIndex, records, { quantization });
     if (!payload) return { ok: false, reason: 'no_vectors', records, sidecarCount: 0, sidecarBytes: 0 };
     const status = await RisuCompat.localStorageStatus();
     if (!status.available || !status.writable) {
@@ -23870,12 +24211,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     const readback = await (physicalContext(saveOptions)?.readers.readLocal||RisuCompat.localGetItem)(storageKey);
     const parsed = typeof readback === 'string' ? tryJsonParse(readback, null) : readback;
-    if (!parsed || parsed.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || text(parsed.digest || '') !== payload.digest) {
+    if (!parsed || parsed.schema !== payload.schema || text(parsed.digest || '') !== payload.digest) {
       await RisuCompat.localRemoveItem(storageKey).catch?.(() => {});
       Runtime.localVectorShardStats.inlineFallbacks += 1;
       return { ok: false, reason: 'local_vector_readback_failed', records, sidecarCount: 0, sidecarBytes: 0, backend: status.backend };
     }
     rememberFlashbackVectorShard(storageKey, parsed);
+    const storageMode = payload.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2
+      ? FLASHBACK_VECTOR_STORAGE_MODE_INT8
+      : FLASHBACK_VECTOR_STORAGE_MODE;
     const itemById = new Map(payload.items.map(item => [item.recordId, item]));
     const persistedRecords = records.map(record => {
       const item = itemById.get(text(record.id || record.hash || ''));
@@ -23883,23 +24227,23 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       return {
         ...record,
         vector: [],
-        vectorRef: flashbackVectorRefFor(storageKey, item, payload.digest),
-        vectorStorageMode: FLASHBACK_VECTOR_STORAGE_MODE,
+        vectorRef: flashbackVectorRefFor(storageKey, { ...item, mode: storageMode }, payload.digest),
+        vectorStorageMode: storageMode,
         vectorPayloadLocal: true,
         dim: item.length
       };
     });
     Runtime.localVectorShardStats.writes += 1;
     Runtime.localVectorShardStats.bytesWritten += Number(payload.byteLength || 0) || 0;
-    return { ok: true, reason: 'local_vector_sidecar_written', records: persistedRecords, storageKey, payload, sidecarCount: 1, sidecarBytes: Number(payload.byteLength || 0) || 0, backend: status.backend };
+    return { ok: true, reason: 'local_vector_sidecar_written', records: persistedRecords, storageKey, payload, storageMode, sidecarCount: 1, sidecarBytes: Number(payload.byteLength || 0) || 0, backend: status.backend };
   };
 
   const loadFlashbackVectorShardPayload = async (storageKey, readOptions = {}) => {
     if(typeof readOptions.readLocal==='function'){
       const raw=await readOptions.readLocal(storageKey,readOptions.readScopeKey),parsed=typeof raw==='string'?tryJsonParse(raw,null):raw;
-      if(!parsed||text(parsed.digest||'')!==memorySuiteFlashbackVectorShardDigest({scopeKey:parsed.scopeKey,commitId:parsed.commitId,shardIndex:parsed.shardIndex,items:parsed.items,data:parsed.data}))return null;
+      if(!parsed||!FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema)||text(parsed.digest||'')!==memorySuiteFlashbackVectorShardDigest({scopeKey:parsed.scopeKey,commitId:parsed.commitId,shardIndex:parsed.shardIndex,items:parsed.items,data:parsed.data}))return null;
       return readFlashbackPureProjection(serializedFlashbackReadValue(raw),
-        { segmentId: storageKey, codecVersion: 'flashback-float32-sidecar-v1', transformVersion: 'decode-vector-v1' },
+        { segmentId: storageKey, codecVersion: parsed.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2 ? 'flashback-int8-sidecar-v2' : 'flashback-float32-sidecar-v1', transformVersion: 'decode-vector-v1' },
         readOptions, () => decodedFlashbackVectorShard(parsed));
     }
     const cacheKey = flashbackVectorShardCacheKey(storageKey);
@@ -23914,7 +24258,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const raw = await RisuCompat.localGetItem(storageKey);
     const parsed = typeof raw === 'string' ? tryJsonParse(raw, null) : raw;
     Runtime.localVectorShardStats.reads += 1;
-    if (!parsed || parsed.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || !text(parsed.data || '')) {
+    if (!parsed || !FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema) || !text(parsed.data || '')) {
       Runtime.localVectorShardStats.misses += 1;
       return null;
     }
@@ -23947,7 +24291,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     let allowedMissingPayloads = 0;
 
     for (const record of list) {
-      const vector = Array.isArray(record?.vector) ? record.vector : [];
+      const vector = isVectorArray(record?.vector) ? record.vector : [];
       const ref = normalizeFlashbackVectorRef(record?.vectorRef);
       if (vector.length) {
         inlineVectors += 1;
@@ -23995,15 +24339,19 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         continue;
       }
       const parsed = typeof raw === 'string' ? tryJsonParse(raw, null) : raw;
+      const isV2Int8 = parsed?.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2;
       const data = text(parsed?.data || '');
       const items = Array.isArray(parsed?.items) ? parsed.items : [];
       const expectedDigest = parsed && typeof parsed === 'object' ? memorySuiteFlashbackVectorShardDigest(parsed) : '';
       const byteLength = flashbackBase64DecodedByteLength(data);
-      const floatCount = byteLength >= 0 && byteLength % 4 === 0 ? byteLength / 4 : -1;
+      const floatCount = isV2Int8
+        ? (byteLength > 0 ? byteLength : -1)
+        : (byteLength >= 0 && byteLength % 4 === 0 ? byteLength / 4 : -1);
       const normalizedItems = items.map(item => ({
         recordId: text(item?.recordId || ''),
         offset: Number(item?.offset),
-        length: Number(item?.length)
+        length: Number(item?.length),
+        scale: isV2Int8 ? Number(item?.scale) : 1
       }));
       const sortedItems = normalizedItems.slice().sort((a, b) => a.offset - b.offset || a.recordId.localeCompare(b.recordId));
       const itemIds = new Set();
@@ -24017,6 +24365,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           && item.length > 0
           && item.offset === expectedOffset
           && item.offset + item.length <= floatCount
+          && (!isV2Int8 || (Number.isFinite(item.scale) && item.scale > 0))
           && !itemIds.has(item.recordId);
         if (!valid) itemLayoutValid = false;
         itemIds.add(item.recordId);
@@ -24027,7 +24376,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const itemMembershipValid = itemIds.size === entryIds.size
         && Array.from(itemIds).every(recordId => entryIds.has(recordId));
       const envelopeValid = !!parsed
-        && parsed.schema === FLASHBACK_VECTOR_SHARD_SCHEMA
+        && FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema)
+        && (!isV2Int8 || parsed.encoding === 'int8_offset_v1')
         && !!data
         && text(parsed.scopeKey || '') === text(context.scopeKey || parsed.scopeKey || '')
         && (!text(context.commitId || '') || text(parsed.commitId || '') === text(context.commitId || ''))
@@ -24035,7 +24385,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         && text(parsed.digest || '') === expectedDigest
         && Number(parsed.itemCount || 0) === items.length
         && byteLength >= 0
-        && byteLength % 4 === 0
+        && (isV2Int8 || byteLength % 4 === 0)
         && Number(parsed.byteLength || byteLength) === byteLength
         && Number(parsed.floatCount || floatCount) === floatCount
         && itemLayoutValid
@@ -24091,6 +24441,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     };
   };
 
+  const attachVectorJsonSerializer = vec => {
+    if (vec instanceof Float32Array) {
+      Object.defineProperty(vec, 'toJSON', { value() { return Array.from(this); }, configurable: true });
+    }
+    return vec;
+  };
+
   const hydrateFlashbackVectorRecords = async (records = [], metrics = null, readOptions = {}) => {
     const list = Array.isArray(records) ? records : [];
     const refs = list.map(record => normalizeFlashbackVectorRef(record?.vectorRef)).filter(Boolean);
@@ -24102,8 +24459,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     let missingPayloads = 0;
     const hydrated = list.map(record => {
+      if (isVectorArray(record.vector) && record.vector.length) return record;
+      if (record.vector && typeof record.vector === 'object' && record.vector.encoding === 'int8_offset_v1') {
+        const dequantized = dequantizeVectorInt8(record.vector);
+        if (dequantized && dequantized.length) {
+          return {
+            ...record,
+            vector: attachVectorJsonSerializer(dequantized),
+            dim: dequantized.length,
+            vectorPayloadMissing: false,
+            vectorPayloadLocal: true
+          };
+        }
+      }
       const ref = normalizeFlashbackVectorRef(record?.vectorRef);
-      if (Array.isArray(record.vector) && record.vector.length) return record;
       if (!ref) {
         if (isValidatedVectorlessRecord(record)) return record;
         missingPayloads += 1;
@@ -24118,8 +24487,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         missingPayloads += 1;
         return { ...record, vector: [], vectorPayloadMissing: true, vectorPayloadLocal: true };
       }
-      // Hydrate in a single pass with direct Float32 indexing (avoiding Array.from callbacks + extra slice).
-      let vec = new Array(ref.length);
+      // Hydrate in a single pass directly into Float32Array (~4x less RAM than JS Number[]).
+      let vec = new Float32Array(ref.length);
       let sum = 0;
       let valid = ref.length <= 65536;
       const isF32 = floats instanceof Float32Array;
@@ -24136,7 +24505,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       }
       return {
         ...record,
-        vector: vec,
+        vector: attachVectorJsonSerializer(vec),
         dim: ref.length,
         vectorPayloadMissing: false,
         vectorPayloadLocal: true
@@ -25003,13 +25372,13 @@ const MemorySuiteSnapshotCache = (() => {
               }
             }
           }
-          const qVec = Array.isArray(query.queryVector) ? query.queryVector : [];
+          const qVec = isVectorArray(query.queryVector) ? query.queryVector : [];
           const epFloor = Math.max(Number(querySettings.minScore || 0) + 0.08, 0.24);
           const epLimit = clampInt(querySettings.episodeRecallCount, 1, 20, DEFAULTS.episodeRecallCount);
           const matchedArchiveEps = loadedArchiveEpisodes
             .map(ep => {
               let score = 0;
-              if (qVec.length && Array.isArray(ep.vector) && ep.vector.length === qVec.length) {
+              if (qVec.length && isVectorArray(ep.vector) && ep.vector.length === qVec.length) {
                 const sem = recallSemanticSignals(ep, qVec, querySettings, {
                   queryProvider: query.queryProvider || 'hash',
                   queryModel: query.queryModel || ''
@@ -25634,10 +26003,14 @@ const MemorySuiteSnapshotCache = (() => {
   const isPendingVectorlessPublicationRecord = record => !!record?.embeddingWork
     && !isValidatedRetainedEmbeddingRecord(record)
     && (!record.embeddingReceipt || record.embeddingReceipt.status !== 'ready')
-    && Array.isArray(record.vector) && !record.vector.length && !normalizeFlashbackVectorRef(record.vectorRef);
+    && isVectorArray(record.vector) && !record.vector.length && !normalizeFlashbackVectorRef(record.vectorRef);
 
   const rawPageAppendRecordProjection = record => {
-    const { vectorRef, vectorHydrated, vectorPayloadMissing, vectorPayloadError, vectorPayloadLocal, vectorStorageMode, ...source } = record;
+    const { vector, vectorRef, vectorHydrated, vectorPayloadMissing, vectorPayloadError, vectorPayloadLocal, vectorStorageMode, ...source } = record;
+    return { ...source, vector: isVectorArray(vector) ? toPlainVectorArray(vector) : vector };
+  };
+  const dirtyShardRecordMetaProjection = record => {
+    const { vector, vectorRef, vectorHydrated, vectorPayloadMissing, vectorPayloadError, vectorPayloadLocal, vectorStorageMode, ...source } = record;
     return source;
   };
   const prepareFlashbackRawPageAppend = async (scope, cfg, oldManifest, clean, saveOptions, boundary) => {
@@ -25678,6 +26051,74 @@ const MemorySuiteSnapshotCache = (() => {
     const current = await loadScopeManifest(scope);
     if (current[MANIFEST_STORAGE_READ]?.raw !== oldManifest[MANIFEST_STORAGE_READ]?.raw) return null;
     return { pages, boundary };
+  };
+
+  const dirtyShardRecordsMatch = (leftRecords = [], rightRecords = [], quantization = 'float32') => {
+    if (leftRecords.length !== rightRecords.length) return false;
+    if (MemorySuiteExecutionContract.stable(leftRecords.map(dirtyShardRecordMetaProjection))
+      !== MemorySuiteExecutionContract.stable(rightRecords.map(dirtyShardRecordMetaProjection))) return false;
+    for (let i = 0; i < leftRecords.length; i += 1) {
+      const aVec = leftRecords[i]?.vector, bVec = rightRecords[i]?.vector;
+      const aHas = isVectorArray(aVec) && aVec.length > 0;
+      const bHas = isVectorArray(bVec) && bVec.length > 0;
+      if (aHas !== bHas) return false;
+      if (aHas) {
+        if (aVec.length !== bVec.length) return false;
+        if (quantization === 'int8') {
+          if (dot(aVec, bVec) < 0.999) return false;
+        } else {
+          for (let j = 0; j < aVec.length; j += 1) {
+            if (Math.abs(Number(aVec[j]) - Number(bVec[j])) > 1e-6) return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  const prepareFlashbackDirtyShardReuse = async (scope, cfg, oldManifest, clean, saveOptions, vectorQuantization = 'float32') => {
+    const oldShardCount = Math.max(0, Number(oldManifest?.shardCount || 0) || 0);
+    const shardSize = cfg.shardSize || DEFAULTS.shardSize;
+    if (!globalThis.crypto?.subtle || saveOptions.metadataOnly === true || saveOptions.forceFullRewrite === true
+      || saveOptions.publicationSourceHashes?.size || !clean.length || !oldShardCount
+      || oldManifest.manifestCorrupt || oldManifest.manifestRecovered || oldManifest.archiveOwner || oldManifest.archiveRef
+      || text(scope.scopeKey).startsWith(FLASHBACK_ARCHIVE_SCOPE_PREFIX)
+      || Number(oldManifest.shardSize) !== shardSize) return null;
+    const newShardCount = Math.ceil(clean.length / shardSize);
+    const overlapCount = Math.min(oldShardCount, newShardCount);
+    const pages = new Map();
+    for (let index = 0; index < overlapCount; index += 1) {
+      const targetShard = clean.slice(index * shardSize, (index + 1) * shardSize);
+      if (!targetShard.length) continue;
+      const read = await readScopeShardRecords(scope.scopeKey, index, oldManifest,
+        { verifyPhysicalVectorPayload: true, includeSerializedRaw: true }).catch(() => null);
+      if (!read || read.missing || read.corrupt || read.vectorPayloadMissing || typeof read.serializedRaw !== 'string') continue;
+      if (!dirtyShardRecordsMatch(read.records, targetShard, vectorQuantization)) continue;
+      const decoded = await decodeFlashbackShardEnvelope(read.serializedRaw).catch(() => null);
+      const payload = decoded?.parsed;
+      if (!payload || payload.scopeKey !== scope.scopeKey || Number(payload.shard) !== index || !payload.commitId) continue;
+      const storageKey = scopeShardKeyForManifest(scope.scopeKey, oldManifest, index);
+      if (storageKey !== scopeKeys.commitShard(scope.scopeKey, payload.commitId, index)) continue;
+      const vectorRefs = payload.records.map(record => normalizeFlashbackVectorRef(record.vectorRef)).filter(Boolean);
+      pages.set(index, {
+        ref: {
+          scopeKey: scope.scopeKey,
+          storageKey,
+          payloadCommitId: payload.commitId,
+          payloadShardIndex: index,
+          recordCount: read.records.length,
+          serializedValueDigest: await embeddingCheckpointDigest(read.serializedRaw)
+        },
+        serializedRaw: read.serializedRaw,
+        vectorTier: {
+          ok: vectorRefs.length > 0,
+          reason: vectorRefs.length ? 'immutable_dirty_shard_reuse' : 'no_vectors',
+          sidecarCount: new Set(vectorRefs.map(ref => ref.storageKey)).size,
+          sidecarBytes: vectorRefs.reduce((sum, ref) => sum + ref.length * 4, 0),
+          backend: oldManifest.vectorStorageBackend || ''
+        }
+      });
+    }
+    return pages.size > 0 ? { pages } : null;
   };
 
   const verifyScopeCommitReadbackBeforeManifestSwap = async (scope = {}, manifest = {}, expectedCount = 0, options = {}) => {
@@ -25775,7 +26216,7 @@ const MemorySuiteSnapshotCache = (() => {
     assertNoForeignScopeCollision(oldManifest, 'scope save');
     let clean = (records || [])
       .filter(record => record?.archiveReferenceOnly !== true)
-      .filter(record => record && typeof record === 'object' && record.text && Array.isArray(record.vector))
+      .filter(record => record && typeof record === 'object' && record.text && isVectorArray(record.vector))
       .filter(isRetainedMemoryRecord);
     const derivedRecords = clean.filter(isResponseDerivedIndexRecord);
     let responseRecords = clean.filter(r => (r.sourceType === 'chat_turn' ? 'response' : r.sourceType) === 'response');
@@ -25817,18 +26258,40 @@ const MemorySuiteSnapshotCache = (() => {
     clean = [...derivedRecords, ...responseRecords]
       .map(record => ({
         ...rebindRawEmbeddingRecordScope(record, scope.scopeKey),
+        ...(record?.pinned === true ? { pinned: true } : {}),
         sourceType: record.sourceType === 'chat_turn' ? 'response' : record.sourceType,
         scopeKey: scope.scopeKey,
-        vector: isValidatedRetainedEmbeddingRecord(record) ? record.vector.slice() : compactVectorForStorage(record.vector),
-        dim: Array.isArray(record.vector) ? record.vector.length : Number(record.dim || 0) || 0
+        vector: isValidatedRetainedEmbeddingRecord(record) ? toPlainVectorArray(record.vector).slice() : compactVectorForStorage(record.vector),
+        dim: isVectorArray(record.vector) ? record.vector.length : Number(record.dim || 0) || 0
       }))
       .sort((a, b) => recordSortKey(a).localeCompare(recordSortKey(b)));
-    if(saveOptions.metadataOnly===true)clean=records.map(record => rebindRawEmbeddingRecordScope(record, scope.scopeKey));
+    if(saveOptions.metadataOnly===true){
+      clean=(records||[]).map(record => {
+        const rebound=rebindRawEmbeddingRecordScope(record, scope.scopeKey);
+        return isVectorArray(rebound.vector)?{...rebound,vector:toPlainVectorArray(rebound.vector)}:rebound;
+      });
+    }
+    let scopeStorageMode = 'plugin_only';
+    try {
+      if (typeof MemorySuiteStorageBridge?.getScopeMode === 'function') {
+        const route = await MemorySuiteStorageBridge.getScopeMode({ scopeId: scope.scopeKey, scopeKey: scope.scopeKey });
+        if (route?.mode) scopeStorageMode = route.mode;
+      } else if (typeof MemorySuiteStorageBridge?.getMode === 'function') {
+        scopeStorageMode = await MemorySuiteStorageBridge.getMode();
+      }
+    } catch (_) {}
+    const vectorQuantization = ((cfg.vectorQuantization === 'int8' || saveOptions?.quantization === 'int8')
+      && !recovery && !saveOptions?.forceFloat32 && scopeStorageMode === 'plugin_only')
+      ? 'int8'
+      : 'float32';
     const carriedAttemptRegistry = saveOptions.attemptRegistryTransfer || (Object.prototype.hasOwnProperty.call(saveOptions, 'embeddingAttemptRegistry')
       ? null : await carryEmbeddingAttemptRegistryForRawSave(oldManifest, clean));
     const shardSize = cfg.shardSize || DEFAULTS.shardSize;
     const shardCount = Math.ceil(clean.length / shardSize);
     const rawPageAppend = await prepareFlashbackRawPageAppend(scope, cfg, oldManifest, clean, saveOptions, publicationBoundary);
+    const dirtyShardReuse = (!rawPageAppend && !recovery && saveOptions.disableDirtyShardReuse !== true)
+      ? await prepareFlashbackDirtyShardReuse(scope, cfg, oldManifest, clean, saveOptions, vectorQuantization).catch(() => null)
+      : null;
     const commitId = await allocateFlashbackCommitId(scope.scopeKey, shardCount, text(oldManifest.commitId || ''),physicalReaders(saveOptions));
     const shardSummaries = [];
     const shardWriteStartedAt = Date.now();
@@ -25841,13 +26304,14 @@ const MemorySuiteSnapshotCache = (() => {
         try {
         const shard = clean.slice(i * shardSize, (i + 1) * shardSize);
           const summary = buildRecallShardSummary(shard, i, cfg);
-          const reused = rawPageAppend?.pages.get(i);
+          const reused = rawPageAppend?.pages.get(i) || dirtyShardReuse?.pages.get(i);
           if (reused) return { ok: true, summary, elapsed: Date.now() - startedAt, reused: true,
             rawPageReference: reused.ref, vectorTier: reused.vectorTier, archiveCompression: { serialized: reused.serializedRaw } };
           await saveOptions.assertCurrent?.();
-          const vectorTier = await persistFlashbackVectorShard(scope.scopeKey, commitId, i, shard, saveOptions);
+          const vectorTier = await persistFlashbackVectorShard(scope.scopeKey, commitId, i, shard, { ...saveOptions, quantization: vectorQuantization });
           const persistedShard = vectorTier.ok ? vectorTier.records : shard;
-          const shardEnvelope = { version: 2, shard: i, scopeKey: scope.scopeKey, commitId, checksum: storageShardChecksum(persistedShard), vectorStorageMode: vectorTier.ok ? FLASHBACK_VECTOR_STORAGE_MODE : 'inline', vectorStorageKey: vectorTier.storageKey || '', records: persistedShard };
+          const shardVectorMode = vectorTier.ok ? (vectorTier.storageMode || FLASHBACK_VECTOR_STORAGE_MODE) : 'inline';
+          const shardEnvelope = { version: 2, shard: i, scopeKey: scope.scopeKey, commitId, checksum: storageShardChecksum(persistedShard), vectorStorageMode: shardVectorMode, vectorStorageKey: vectorTier.storageKey || '', records: persistedShard };
           const encodedShard = await encodeFlashbackShardEnvelope(scope.scopeKey, shardEnvelope);
           await saveOptions.assertCurrent?.();
           if(recovery)await recovery.writeCandidate(scopeKeys.commitShard(scope.scopeKey, commitId, i),encodedShard.serialized);
@@ -25855,7 +26319,7 @@ const MemorySuiteSnapshotCache = (() => {
           const elapsed = Date.now() - startedAt;
           shardWriteWorkMs += elapsed;
           return { ok: true, summary, elapsed, vectorTier, archiveCompression: encodedShard,
-            ...(rawPageAppend ? { rawPageReference: { scopeKey: scope.scopeKey,
+            ...((rawPageAppend || dirtyShardReuse) ? { rawPageReference: { scopeKey: scope.scopeKey,
               storageKey: scopeKeys.commitShard(scope.scopeKey, commitId, i), payloadCommitId: commitId,
               payloadShardIndex: i, recordCount: persistedShard.length,
               serializedValueDigest: await embeddingCheckpointDigest(encodedShard.serialized) } } : {}) };
@@ -25905,7 +26369,9 @@ const MemorySuiteSnapshotCache = (() => {
       shardIndexVersion: FLASHBACK_SHARD_INDEX_VERSION,
       shardSummaries,
       commitId,
-      vectorStorageMode: shardWriteResults.some(result => result?.vectorTier?.ok) ? FLASHBACK_VECTOR_STORAGE_MODE : 'inline',
+      vectorStorageMode: shardWriteResults.some(result => result?.vectorTier?.ok)
+        ? (shardWriteResults.find(result => result?.vectorTier?.ok && result?.vectorTier?.storageMode)?.vectorTier?.storageMode || FLASHBACK_VECTOR_STORAGE_MODE)
+        : 'inline',
       vectorStorageBackend: shardWriteResults.find(result => result?.vectorTier?.backend)?.vectorTier?.backend || '',
       vectorSidecarCount: shardWriteResults.reduce((sum, result) => sum + Number(result?.vectorTier?.sidecarCount || 0), 0),
       vectorSidecarBytes: shardWriteResults.reduce((sum, result) => sum + Number(result?.vectorTier?.sidecarBytes || 0), 0),
@@ -25959,7 +26425,7 @@ const MemorySuiteSnapshotCache = (() => {
       delete manifest[FLASHBACK_BUCKET_DIRECTORY];
     }
     if (hasFlashbackRawPageDirectory(oldManifest) || oldManifest.rawPageRetentionRequired === true) manifest.rawPageRetentionRequired = true;
-    if (rawPageAppend) {
+    if (rawPageAppend || dirtyShardReuse) {
       manifest.rawPageLayout = 'flashback.raw_pages.v1';
       manifest.rawPageReferences = shardWriteResults.map(result => result.rawPageReference);
       manifest.rawPageDirectoryDigest = await embeddingCheckpointDigest(manifest.rawPageReferences);
@@ -25974,12 +26440,23 @@ const MemorySuiteSnapshotCache = (() => {
     {
       try {
         const stagedManifest = { ...manifest };
-        if (rawPageAppend) delete stagedManifest[MANIFEST_STORAGE_READ];
+        if (rawPageAppend || dirtyShardReuse) delete stagedManifest[MANIFEST_STORAGE_READ];
         commitReadback = await verifyScopeCommitReadbackBeforeManifestSwap(scope, stagedManifest, clean.length,physicalReaders(saveOptions));
         if(saveOptions.metadataOnly===true){
           const actual=[];for(let i=0;i<manifest.shardCount;i++){const read=await readScopeShardRecords(scope.scopeKey,i,manifest,{...physicalReaders(saveOptions),verifyPhysicalVectorPayload:true});if(read.missing||read.corrupt)throw new Error('MIGRATION_READBACK_FAILED');actual.push(...read.records);}
-          const projection=r=>{const {vectorRef,vectorHydrated,vectorPayloadMissing,vectorPayloadError,vectorPayloadLocal,vectorStorageMode,...rest}=r;return rest;};
-          if(MemorySuiteExecutionContract.stable(actual.map(projection))!==MemorySuiteExecutionContract.stable(clean.map(projection)))throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+          if(vectorQuantization==='int8'){
+            const metaProj=r=>{const {vector,vectorRef,vectorHydrated,vectorPayloadMissing,vectorPayloadError,vectorPayloadLocal,vectorStorageMode,...rest}=r;return rest;};
+            if(MemorySuiteExecutionContract.stable(actual.map(metaProj))!==MemorySuiteExecutionContract.stable(clean.map(metaProj)))throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+            for(let idx=0;idx<clean.length;idx+=1){
+              const expVec=clean[idx]?.vector, actVec=actual[idx]?.vector;
+              if(isVectorArray(expVec)&&expVec.length>0){
+                if(!isVectorArray(actVec)||actVec.length!==expVec.length||dot(expVec,actVec)<0.99)throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+              }
+            }
+          }else{
+            const projection=r=>{const {vector,vectorRef,vectorHydrated,vectorPayloadMissing,vectorPayloadError,vectorPayloadLocal,vectorStorageMode,...rest}=r;return {...rest,vector:isVectorArray(vector)?toPlainVectorArray(vector):vector};};
+            if(MemorySuiteExecutionContract.stable(actual.map(projection))!==MemorySuiteExecutionContract.stable(clean.map(projection)))throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+          }
           await saveOptions.assertCurrent?.();
         }
       } catch (error) {
@@ -26052,7 +26529,7 @@ const MemorySuiteSnapshotCache = (() => {
     const publicationReadback = saveOptions.portableCopyFinalReadback === true ? null
       : await verifyScopeCommitReadbackBeforeManifestSwap(scope, savedManifest, clean.length,
         { ...physicalReaders(saveOptions),expectedRaw: publicationExpectedRaw, sourceHashes: saveOptions.publicationSourceHashes });
-    if (!recovery && !rawPageAppend && !saveOptions.retainPreviousGeneration) await cleanupExtraScopeShards(scope.scopeKey, shardCount, oldManifest);
+    if (!recovery && !rawPageAppend && !dirtyShardReuse && !saveOptions.retainPreviousGeneration) await cleanupExtraScopeShards(scope.scopeKey, shardCount, oldManifest);
     // Other commit IDs may belong to a writer in another runtime. A normal
     // commit has no authority to garbage-collect an unobserved generation.
     const saved = {
@@ -26783,7 +27260,7 @@ const MemorySuiteSnapshotCache = (() => {
             }
           }
           const classifyInvalidVector = record => {
-            const vector = Array.isArray(record.vector) ? record.vector : [];
+            const vector = isVectorArray(record.vector) ? record.vector : [];
             if (record.vectorPayloadMissing === true) return 'vector_sidecar_missing';
             if (!vector.length) return record.vectorRef ? 'vector_reference_invalid' : '';
             if (!vector.every(value => typeof value === 'number' && Number.isFinite(value))) return 'inline_vector_invalid';
@@ -26825,14 +27302,16 @@ const MemorySuiteSnapshotCache = (() => {
           copiedRecordList.push(...records);
           clonedShardSummaries.push(buildRecallShardSummary(records, i, settings));
           const vectorTier = await persistFlashbackVectorShard(toScope.scopeKey, targetCommitId, i, records);
-          const persistedRecords = vectorTier.ok ? vectorTier.records : records;
+          const persistedRecords = vectorTier.ok
+            ? vectorTier.records
+            : records.map(record => (isVectorArray(record.vector) ? { ...record, vector: toPlainVectorArray(record.vector) } : record));
           clonedVectorSidecarCount += Number(vectorTier.sidecarCount || 0) || 0;
           clonedVectorSidecarBytes += Number(vectorTier.sidecarBytes || 0) || 0;
           if (vectorTier.backend) clonedVectorStorageBackend ||= vectorTier.backend;
           if (!vectorTier.ok && vectorTier.reason !== 'no_vectors') clonedVectorInlineFallbacks += 1;
           await requireStorageWrite(
             scopeKeys.commitShard(toScope.scopeKey, targetCommitId, i),
-            safeStringify({ version: 2, shard: i, scopeKey: toScope.scopeKey, commitId: targetCommitId, checksum: storageShardChecksum(persistedRecords), vectorStorageMode: vectorTier.ok ? FLASHBACK_VECTOR_STORAGE_MODE : 'inline', vectorStorageKey: vectorTier.storageKey || '', records: persistedRecords }),
+            safeStringify({ version: 2, shard: i, scopeKey: toScope.scopeKey, commitId: targetCommitId, checksum: storageShardChecksum(persistedRecords), vectorStorageMode: vectorTier.ok ? (vectorTier.storageMode || FLASHBACK_VECTOR_STORAGE_MODE) : 'inline', vectorStorageKey: vectorTier.storageKey || '', records: persistedRecords }),
             'scope shard clone save'
           );
         }
@@ -27971,7 +28450,7 @@ const MemorySuiteSnapshotCache = (() => {
       }
       const archiveVectorMissing = (archiveVerification.recordsList || [])
         .filter(isRetainedMemoryRecord)
-        .filter(record => (!Array.isArray(record.vector) || !record.vector.length) && !isValidatedVectorlessRecord(record))
+        .filter(record => (!isVectorArray(record.vector) || !record.vector.length) && !isValidatedVectorlessRecord(record))
         .length;
       if (archiveVectorMissing > 0) {
         const error = new Error(`immutable handoff archive has ${archiveVectorMissing} record(s) without readable vectors`);
@@ -28976,7 +29455,7 @@ const MemorySuiteSnapshotCache = (() => {
 
   const restoredLegacyCompactionRecord = (record = {}, scopeKey = '', settings = DEFAULTS) => {
     const source = { ...(record || {}) };
-    let vector = Array.isArray(source.vector) ? source.vector.slice() : [];
+    let vector = isVectorArray(source.vector) ? toPlainVectorArray(source.vector).slice() : [];
     try { MemorySuiteExecutionContract.vector(vector); } catch (_) { vector = []; }
     const missingVector = !vector.length;
     if (source.embeddingWork) {
@@ -30275,7 +30754,7 @@ const MemorySuiteSnapshotCache = (() => {
   // Same checks as MemorySuiteExecutionContract.vector without copying the vector
   // (no normalization, Float32 representable, nonzero norm).
   const embeddingVectorNumericValid = input => {
-    if (!Array.isArray(input) || !input.length || input.length > 65536) return false;
+    if (!isVectorArray(input) || !input.length || input.length > 65536) return false;
     let sum = 0, storedNorm = 0;
     for (const n of input) {
       if (typeof n !== 'number' || !Number.isFinite(n)) return false;
@@ -30317,7 +30796,7 @@ const MemorySuiteSnapshotCache = (() => {
     return id;
   };
   const recordEmbeddingCompatibility = (record = {}, settings = DEFAULTS, context = {}) => {
-    const vector = Array.isArray(record.vector) ? record.vector : [];
+    const vector = isVectorArray(record.vector) ? record.vector : [];
     const recordProvider = text(record.provider || '').trim();
     const recordModel = text(record.model || '').trim();
     const recordProfileId = recordEmbeddingProfileId(record, settings);
@@ -30383,7 +30862,7 @@ const MemorySuiteSnapshotCache = (() => {
   };
 
   const reusableVectorRecord = (record, settings = Runtime.settings || DEFAULTS) => {
-    if (!record || !Array.isArray(record.vector) || !record.vector.length) return false;
+    if (!record || !isVectorArray(record.vector) || !record.vector.length) return false;
     if (record.autoEpisode || record.sourceType === 'episode_index') return false;
     if (Number(record.dim || record.vector.length) !== record.vector.length) return false;
     if (!text(record.provider || '').trim() || !text(record.model || '').trim()) return false;
@@ -30456,6 +30935,214 @@ const MemorySuiteSnapshotCache = (() => {
     return preserved;
   };
 
+  const FLASHBACK_EDIT_PROCESS_TTL_MS = 60000;
+  const FLASHBACK_EDIT_PROCESS_MAX_PATTERN_CHARS = 2000;
+  const FLASHBACK_EDIT_PROCESS_MAX_INPUT_CHARS = 200000;
+  const flashbackEditProcessCompiledCache = new Map();
+  const flashbackEditProcessScopeCache = new Map();
+  const flashbackActiveEditProcessState = { scopeKey: '', scripts: [], at: 0 };
+
+  const evalLightCbs = (input, ctx = {}, depth = 0) => {
+    const str = String(input ?? '');
+    if (!str || depth > 16 || !str.includes('{{')) return str;
+    const chatVars = ctx.chatVars && typeof ctx.chatVars === 'object' ? ctx.chatVars : (ctx.chatVars = {});
+    const globalVars = ctx.globalVars && typeof ctx.globalVars === 'object' ? ctx.globalVars : {};
+    const evalSimple = expr => {
+      const inner = String(expr || '').trim();
+      if (!inner || /^(?:specialcomment|inlay)::/i.test(inner)) return `{{${inner}}}`;
+      const parts = inner.split('::');
+      const cmd = (parts[0] || '').trim().toLowerCase();
+      if (cmd === 'user') return String(ctx.personaName ?? ctx.userName ?? 'User');
+      if (cmd === 'char' || cmd === 'bot') return String(ctx.charName ?? ctx.characterName ?? 'Character');
+      if (cmd === 'chat_index') return String(ctx.chatIndex ?? 0);
+      if (cmd === 'getvar' || cmd === 'var') return String(chatVars[parts[1]] ?? 'null');
+      if (cmd === 'getglobalvar') return String(globalVars[parts[1]] ?? 'null');
+      if (cmd === 'setvar') { chatVars[parts[1]] = String(parts[2] ?? ''); return ''; }
+      if (cmd === 'equal') return String(evalLightCbs(parts[1] || '', ctx, depth + 1) === evalLightCbs(parts[2] || '', ctx, depth + 1));
+      if (cmd === 'greater_equal') return String(Number(evalLightCbs(parts[1] || '0', ctx, depth + 1)) >= Number(evalLightCbs(parts[2] || '0', ctx, depth + 1)));
+      if (cmd === 'or') return String(parts.slice(1).some(p => { const v = evalLightCbs(p, ctx, depth + 1); return v === 'true' || v === '1'; }));
+      return `{{${inner}}}`;
+    };
+    let out = '';
+    for (let i = 0; i < str.length;) {
+      const m = str.slice(i).match(/^\{\{#(if|when)(?:::|\s+)/i);
+      if (m) {
+        let bd = 1, p = i + 2;
+        while (p < str.length && bd > 0) {
+          if (str[p] === '{' && str[p + 1] === '{') { bd += 1; p += 2; }
+          else if (str[p] === '}' && str[p + 1] === '}') { bd -= 1; if (bd === 0) break; p += 2; }
+          else p += 1;
+        }
+        const closeTag = `{{/${m[1].toLowerCase()}}}`;
+        const endIdx = bd === 0 ? str.toLowerCase().indexOf(closeTag, p + 2) : -1;
+        if (bd === 0 && endIdx >= 0) {
+          const cond = str.slice(i + m[0].length, p);
+          const body = str.slice(p + 2, endIdx);
+          const val = evalLightCbs(cond, ctx, depth + 1).trim().toLowerCase();
+          if (val && val !== 'false' && val !== '0' && val !== 'null') {
+            out += evalLightCbs(body, ctx, depth + 1).replace(/^\r?\n|\r?\n$/g, '');
+          }
+          i = endIdx + closeTag.length;
+          continue;
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    for (let pass = 0; pass < 4 && out.includes('{{'); pass += 1) {
+      const next = out.replace(/\{\{([^{}]+)\}\}/g, (_, inner) => evalSimple(inner));
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  };
+
+  const normalizeEditProcessRegexEntry = entry => {
+    if (!entry || typeof entry !== 'object') return null;
+    const normalized = {
+      comment: String(entry.comment ?? ''),
+      in: String(entry.in ?? ''),
+      out: String(entry.out ?? ''),
+      type: String(entry.type ?? ''),
+      ableFlag: Boolean(entry.ableFlag),
+      flag: typeof entry.flag === 'string' ? entry.flag : ''
+    };
+    if (normalized.type !== 'editprocess' || !normalized.in || normalized.out.startsWith('@@')) return null;
+    return normalized;
+  };
+
+  const sortEditProcessScripts = list => {
+    if (!Array.isArray(list) || !list.length) return [];
+    const bucketOf = f => f.includes('<move_top>') ? 0 : (f.includes('<move_bottom>') ? 2 : 1);
+    const orderOf = f => { const m = /<order\s+(-?\d+)>/i.exec(f); return m ? Number(m[1]) : 0; };
+    const entries = [];
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const s = normalizeEditProcessRegexEntry(list[idx]);
+      if (!s) continue;
+      const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+      entries.push({ s, flagText, bucket: bucketOf(flagText), order: orderOf(flagText), idx });
+    }
+    entries.sort((a, b) => (a.bucket - b.bucket) || (b.order - a.order) || (a.idx - b.idx));
+    return entries.map(item => item.s);
+  };
+
+  const compileEditProcessFlags = entry => {
+    const flagText = entry?.ableFlag ? String(entry.flag || 'g') : 'g';
+    const meta = (flagText.includes('<ignore_case>') ? 'i' : '')
+      + (flagText.includes('<multiline>') ? 'm' : '')
+      + (flagText.includes('<dotall>') ? 's' : '')
+      + (flagText.includes('<global>') ? 'g' : '');
+    const cleanedFlags = flagText.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
+    let flags = Array.from(new Set((cleanedFlags + meta).split(''))).join('');
+    if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
+    return flags;
+  };
+
+  const runEditProcessRegexScripts = (inputText, scripts, cbsFn = null) => {
+    let cur = String(inputText ?? '').replace(/\r\n/g, '\n');
+    if (!cur || !Array.isArray(scripts) || !scripts.length || cur.length > FLASHBACK_EDIT_PROCESS_MAX_INPUT_CHARS) return cur;
+    const sorted = sortEditProcessScripts(scripts);
+    for (const s of sorted) {
+      try {
+        const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+        const inPattern = (s.ableFlag && flagText.includes('<cbs>') && s.in.includes('{{') && typeof cbsFn === 'function')
+          ? String(cbsFn(s.in))
+          : s.in;
+        if (!inPattern || inPattern.length > FLASHBACK_EDIT_PROCESS_MAX_PATTERN_CHARS) continue;
+        const flags = compileEditProcessFlags(s);
+        const cacheKey = `${flags}\u0000${inPattern}`;
+        let re = flashbackEditProcessCompiledCache.get(cacheKey);
+        if (!re) {
+          re = new RegExp(inPattern, flags);
+          if (flashbackEditProcessCompiledCache.size >= 256) flashbackEditProcessCompiledCache.delete(flashbackEditProcessCompiledCache.keys().next().value);
+          flashbackEditProcessCompiledCache.set(cacheKey, re);
+        }
+        re.lastIndex = 0;
+        if (!re.test(cur)) continue;
+        re.lastIndex = 0;
+        let rawOut = String(s.out ?? '').replace(/\\n/g, '\n');
+        if (flagText.includes('<no_end_nl>') && rawOut.endsWith('\n')) rawOut = rawOut.slice(0, -1);
+        cur = cur.replace(re, (...args) => {
+          const whole = args[0];
+          const hasGroups = args.length >= 4 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null && typeof args[args.length - 2] === 'string';
+          const groups = hasGroups ? args[args.length - 1] : null;
+          const inputStr = hasGroups ? args[args.length - 2] : args[args.length - 1];
+          const offset = hasGroups ? args[args.length - 3] : args[args.length - 2];
+          const caps = hasGroups ? args.slice(1, -3) : args.slice(1, -2);
+          const substituted = rawOut.replace(/\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g, (tok, gName, numStr) => {
+            if (tok === '$$') return '$';
+            if (tok === '$&') return whole;
+            if (tok === '$`') return typeof inputStr === 'string' ? inputStr.slice(0, offset) : '';
+            if (tok === "$'") return typeof inputStr === 'string' ? inputStr.slice(offset + whole.length) : '';
+            if (gName !== undefined) return groups && groups[gName] !== undefined ? String(groups[gName]) : '';
+            const n = parseInt(numStr, 10);
+            if (n === 0) return whole;
+            return (n >= 1 && n <= caps.length && caps[n - 1] !== undefined) ? String(caps[n - 1]) : '';
+          });
+          return (substituted.includes('{{') && typeof cbsFn === 'function') ? String(cbsFn(substituted)) : substituted;
+        });
+      } catch (_) {}
+    }
+    return cur;
+  };
+
+  const collectFlashbackEditProcessScripts = (charObj = null, dbObj = null, chatObj = null, options = {}) => {
+    const scopeKey = String(options.scopeKey || charObj?.chaId || charObj?.id || '__default__');
+    const nowMs = Date.now();
+    const cached = !options.force && options.useCache !== false ? flashbackEditProcessScopeCache.get(scopeKey) : null;
+    if (cached && nowMs - cached.at < FLASHBACK_EDIT_PROCESS_TTL_MS) return cached.scripts;
+    const collected = [];
+    if (options.useCharRegex !== false && charObj && typeof charObj === 'object') {
+      const charScripts = Array.isArray(charObj.customscript)
+        ? charObj.customscript
+        : (Array.isArray(charObj.customScripts) ? charObj.customScripts : []);
+      for (const entry of charScripts) {
+        const normalized = normalizeEditProcessRegexEntry(entry);
+        if (normalized) collected.push(normalized);
+      }
+    }
+    if (options.useModuleRegex !== false && dbObj && typeof dbObj === 'object') {
+      const modulePools = [dbObj.modules, dbObj.installedModules, dbObj.customModules].filter(Array.isArray);
+      if (modulePools.length) {
+        const enabledIds = new Set([
+          ...(Array.isArray(dbObj.enabledModules) ? dbObj.enabledModules : []),
+          ...(Array.isArray(chatObj?.modules) ? chatObj.modules : []),
+          ...(Array.isArray(charObj?.modules) ? charObj.modules : [])
+        ].map(v => String(v || '').trim()).filter(Boolean));
+        const seenMod = new Set();
+        for (const pool of modulePools) {
+          for (const mod of pool) {
+            if (!mod || typeof mod !== 'object') continue;
+            const modId = String(mod.id || mod.name || mod.namespace || '').trim();
+            if (!modId || !enabledIds.has(modId) || seenMod.has(modId)) continue;
+            seenMod.add(modId);
+            const modScripts = Array.isArray(mod.regex) ? mod.regex : (Array.isArray(mod.customScripts) ? mod.customScripts : []);
+            for (const entry of modScripts) {
+              const normalized = normalizeEditProcessRegexEntry(entry);
+              if (normalized) collected.push(normalized);
+            }
+          }
+        }
+      }
+    }
+    const sorted = sortEditProcessScripts(collected);
+    if (flashbackEditProcessScopeCache.size >= 32) flashbackEditProcessScopeCache.delete(flashbackEditProcessScopeCache.keys().next().value);
+    flashbackEditProcessScopeCache.set(scopeKey, { scripts: sorted, at: nowMs });
+    return sorted;
+  };
+
+  const preprocessFlashbackText = (value, scripts = null, cbsCtx = null) => {
+    const raw = text(value || '');
+    if (!raw) return raw;
+    const activeScripts = Array.isArray(scripts)
+      ? scripts
+      : (flashbackActiveEditProcessState.scripts.length ? flashbackActiveEditProcessState.scripts : []);
+    const cbsFn = cbsCtx ? (s => evalLightCbs(s, cbsCtx)) : null;
+    const afterCbs = cbsFn && raw.includes('{{') ? String(cbsFn(raw)) : raw;
+    if (!activeScripts.length) return afterCbs;
+    return runEditProcessRegexScripts(afterCbs, activeScripts, s => evalLightCbs(s, cbsCtx || {}));
+  };
+
   const buildRecordsFromSources = async (sources, settings = null, scopeOverride = null, options = {}) => {
     const cfg = settings || await loadSettings();
     if (!configuredModelEmbedding(cfg)) options = { ...options, deferEmbedding: true };
@@ -30469,9 +31156,15 @@ const MemorySuiteSnapshotCache = (() => {
         ...(source?.metadata && typeof source.metadata === 'object' ? source.metadata : {}),
         ...(source?.memoryMetadata && typeof source.memoryMetadata === 'object' ? source.memoryMetadata : {})
       });
-      const body = source?.sanitizeMemory === false
+      const sanitizedBody = source?.sanitizeMemory === false
         ? sanitizeSourceText(rawBody)
         : sanitizeAssistantForMemory(rawBody, { stripRolePrefix: false });
+      const epScripts = Array.isArray(options?.editProcessScripts)
+        ? options.editProcessScripts
+        : (flashbackActiveEditProcessState.scripts.length && options?.skipEditProcess !== true ? flashbackActiveEditProcessState.scripts : []);
+      const body = epScripts.length && memorySuiteCanonicalSource(rawBody, 'flashback') === null
+        ? preprocessFlashbackText(sanitizedBody, epScripts, options?.cbsCtx || null)
+        : sanitizedBody;
       if (!body) continue;
       const metadata = {
         ...sourceMetadata,
@@ -30639,7 +31332,7 @@ const MemorySuiteSnapshotCache = (() => {
       if (preservedRaw.has(index)) return { ...preservedRaw.get(index) };
       const recordHash = stableHash(`${scope.scopeKey}\n${draft.sourceType}\n${draft.sourceId}\n${draft.sourceHash}\n${draft.chunkIndex}\n${draft.text}`);
       const reusedRecord = reused[index];
-      const embeddedVector = (Array.isArray(vectors[index]) && vectors[index].length)
+      const embeddedVector = (isVectorArray(vectors[index]) && vectors[index].length)
         ? vectors[index]
         : [];
       const pendingRaw = !embeddedVector.length;
@@ -30653,6 +31346,7 @@ const MemorySuiteSnapshotCache = (() => {
       id: `vrm_${recordHash.slice(0, 20)}`,
       hash: recordHash,
       scopeKey: scope.scopeKey,
+      ...(reusedRecord?.pinned === true || draft?.pinned === true ? { pinned: true } : {}),
       sourceType: draft.sourceType === 'chat_turn' ? 'response' : draft.sourceType,
       title: draft.title,
       sourceId: draft.sourceId,
@@ -30705,7 +31399,7 @@ const MemorySuiteSnapshotCache = (() => {
     const batchSize = clampInt(cfg.embeddingBatchSize, 1, 128, DEFAULTS.embeddingBatchSize);
     Object.defineProperty(records, 'flashbackEmbeddingStats', {
       value: Object.freeze({
-        totalVectors: records.filter(record => record && Array.isArray(record.vector) && record.vector.length > 0).length,
+        totalVectors: records.filter(record => record && isVectorArray(record.vector) && record.vector.length > 0).length,
         reusedVectors: records.filter((record, index) => record && reused[index]).length,
         embeddedVectors: options.deferEmbedding === true ? 0 : missingIndexes.filter(index => records[index] != null).length,
         attemptedVectors: options.deferEmbedding === true ? 0 : missingIndexes.length,
@@ -30804,7 +31498,7 @@ const MemorySuiteSnapshotCache = (() => {
     let updated = 0;
     let deduped = 0;
     for (const record of incoming || []) {
-      if (!record?.hash || !record.text || !Array.isArray(record.vector)) continue;
+      if (!record?.hash || !record.text || !isVectorArray(record.vector)) continue;
       const previous = map.get(record.hash);
       if (previous) {
         let next = { ...previous, ...record, id: previous.id || record.id, createdAt: previous.createdAt || record.createdAt, updatedAt: nowIso() };
@@ -31522,7 +32216,7 @@ const MemorySuiteSnapshotCache = (() => {
       storedRecords.push(record);
       // Only the durable owner can establish inline authority; request hydration
       // must never make a physical sidecar optional.
-      const vector = Array.isArray(record?.vector) ? record.vector : [];
+      const vector = isVectorArray(record?.vector) ? record.vector : [];
       const declaredDim = Math.max(0, Number(record?.dim || record?.embeddingDimensions || vector.length) || 0);
       if (vector.length && declaredDim === vector.length
         && vector.every(value => typeof value === 'number' && Number.isFinite(value))
@@ -31544,7 +32238,11 @@ const MemorySuiteSnapshotCache = (() => {
       addVectorKeys(Array.isArray(parsed) ? parsed : parsed?.records);
     }
     const history = typeof worldlineRaw === 'string' ? tryJsonParse(worldlineRaw, null) : worldlineRaw;
-    addVectorKeys(history?.retiredRecords);
+    const retiredForReadset = (Array.isArray(history?.retiredRecords) ? history.retiredRecords : []).map(r => {
+      const coerced = coerceSerializedRetiredVector(r?.vector);
+      return coerced !== null ? { ...r, vector: coerced } : r;
+    });
+    addVectorKeys(retiredForReadset);
     const vectors = [];
     for (const key of Array.from(vectorKeys).sort()) {
       const raw = await RisuCompat.localGetItem(key);
@@ -34080,7 +34778,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const sourcePublication={manifests:new Set(),validate:options.sourceEditValidate};
     const saveOptions={assertCurrent:options.sourceEditValidate,sourcePublication,retainPreviousGeneration:true};
     const turns=new Set(incoming.filter(isResponseMemoryRecord).map(finiteTurnIndex));
-    if(!turns.size || incoming.some(r=>!r.text||!Array.isArray(r.vector)))throw new Error('SOURCE_EDIT_REPLACEMENT_EMPTY');
+    if(!turns.size || incoming.some(r=>!r.text||!isVectorArray(r.vector)))throw new Error('SOURCE_EDIT_REPLACEMENT_EMPTY');
     const replaced=loaded.records.filter(r=>isResponseMemoryRecord(r)&&!isInheritedScopeMemoryRecord(r,scope.scopeKey)&&turns.has(finiteTurnIndex(r)));
     const kept=loaded.records.filter(r=>!replaced.includes(r)&&!(r.autoEpisode||r.sourceType==='episode_index'));
     const newRecords=incoming.map(r=>({...r,lifecycleStatus:'active',retiredAt:'',metadata:{...r.metadata,captureAuthority:{...(r.metadata?.captureAuthority||{}),provisional:false,liveConfirmed:true,confirmedBy:'explicit_reanalysis'}}}));
@@ -35428,7 +36126,7 @@ const MemorySuiteHealthRecovery = (() => {
   };
 
   const recordVectorSpace = (record = {}, settings = Runtime.settings || DEFAULTS) => {
-    const vector = Array.isArray(record?.vector) ? record.vector : [];
+    const vector = isVectorArray(record?.vector) ? record.vector : [];
     if (!vector.length) return { key: '', provider: '', model: '', dim: 0, profileId: '' };
     const providerRaw = text(record?.provider || '').trim();
     if (!providerRaw) return { key: '', provider: '', model: '', dim: vector.length, profileId: '', legacy: true };
@@ -35464,7 +36162,7 @@ const MemorySuiteHealthRecovery = (() => {
     .filter(record => (record.sourceType === 'chat_turn' ? 'response' : record.sourceType) === 'response')
     .filter(record => settings?.includeInheritedRecords === true || !isInheritedScopeMemoryRecord(record))
     .filter(isRecallIndexableRecord)
-    .filter(record => Array.isArray(record.vector) && record.vector.length && sanitizeAssistantForMemory(record.text, { stripRolePrefix: false }) && !isOwnInjection(record.text)))
+    .filter(record => isVectorArray(record.vector) && record.vector.length && sanitizeAssistantForMemory(record.text, { stripRolePrefix: false }) && !isOwnInjection(record.text)))
     .map(group => {
       const first = group.records[0] || {};
       const vectorGroup = compatibleRecordVectorGroup(group.records, settings);
@@ -36887,19 +37585,22 @@ const MemorySuiteHealthRecovery = (() => {
   const selectFusedRecallCandidates = (fusedAll, queryAnchors, settings, candidateLimit, effectiveTopK) => {
     // Eligibility has already been checked. Preserve direct targets before truncation,
     // within the existing limit, even when other records hit more RRF channels.
+    const isPinnedItem = item => item?.record?.pinned === true;
     if(settings.contextualRecall!==false && normalizeProvider(settings.embeddingProvider)!=='hash' && fusedAll.some(item=>item.channels?.dense)){
+      const pinned=fusedAll.filter(isPinnedItem);
       // Keep semantic hits above the floor plus records the lexical arms ranked,
       // ordered by the fused (dense + sparse + exact) reciprocal rank.
-      const dense=fusedAll.filter(item=>item.channels?.dense && (Number(item.channels.dense.score)>=Number(settings.minScore||0)
+      const dense=fusedAll.filter(item=>!isPinnedItem(item) && item.channels?.dense && (Number(item.channels.dense.score)>=Number(settings.minScore||0)
           || flashbackHybridLexicalSignal(item.channels)>0))
         .sort((a,b)=>b.rrfScore-a.rrfScore||Number(b.channels.dense.score)-Number(a.channels.dense.score)||text(a.record?.id).localeCompare(text(b.record?.id)));
       // These rows have no compatible semantic vector. Keep their independent
       // fallback rank; never mix its score into a semantic candidate's score.
-      const fallback=fusedAll.filter(item=>!item.channels?.dense)
+      const fallback=fusedAll.filter(item=>!isPinnedItem(item) && !item.channels?.dense)
         .sort((a,b)=>b.rrfScore-a.rrfScore||text(a.record?.id).localeCompare(text(b.record?.id)));
-      return [...dense,...fallback].slice(0,candidateLimit+effectiveTopK);
+      return [...pinned,...dense,...fallback].slice(0,candidateLimit+effectiveTopK+pinned.length);
     }
-    const required=fusedAll.filter(item=>item.armHits.includes('forced')||item.armHits.includes('exact'));
+    const pinned=fusedAll.filter(isPinnedItem);
+    const required=fusedAll.filter(item=>isPinnedItem(item)||item.armHits.includes('forced')||item.armHits.includes('exact'));
     const selected=new Map(), focusCache=new WeakMap();
     const focus=item=>{
       if(settings.heuristicRecall===false)return 0;
@@ -36907,14 +37608,16 @@ const MemorySuiteHealthRecovery = (() => {
       return focusCache.get(item);
     };
     const add=item=>{const id=text(item.record?.id||item.record?.hash||item.record?.sourceId||'');if(id&&!selected.has(id))selected.set(id,item);};
+    pinned.forEach(add);
     fusedAll.slice(0,candidateLimit).forEach(add);
     required.slice(0,Math.max(effectiveTopK,Math.ceil(candidateLimit*.35))).forEach(add);
     fusedAll.filter(item=>focus(item)>0).forEach(add);
-    const ranked=Array.from(selected.values()).sort((a,b)=>focus(b)-focus(a)||b.rrfScore-a.rrfScore||text(a.record?.id||a.record?.hash).localeCompare(text(b.record?.id||b.record?.hash)));
-    const cap=candidateLimit+effectiveTopK;
+    const ranked=Array.from(selected.values()).sort((a,b)=>Number(isPinnedItem(b))-Number(isPinnedItem(a))||focus(b)-focus(a)||b.rrfScore-a.rrfScore||text(a.record?.id||a.record?.hash).localeCompare(text(b.record?.id||b.record?.hash)));
+    const cap=candidateLimit+effectiveTopK+pinned.length;
     if(settings.heuristicRecall===false)return ranked.slice(0,cap);
     const targets=queryAnchors?.queryPlan?.targets||queryAnchors?.surfaceAnchors||[],covered=new Set(),prioritized=[];
     const hits=new Map(ranked.map(item=>[item,recallFocusForRecord(item.record,queryAnchors).matches.map(t=>t.id||t.normalized)]));
+    for (const item of ranked) { if (isPinnedItem(item)) prioritized.push(item); }
     while(prioritized.length<cap){
       let best=null,bestGain=0;
       for(const item of ranked){if(prioritized.includes(item))continue;const gain=hits.get(item).filter(id=>!covered.has(id)).length;if(gain>bestGain){best=item;bestGain=gain;}}
@@ -37651,19 +38354,23 @@ const MemorySuiteHealthRecovery = (() => {
     const isModelComparable = (record) => {
       if (!configuredModelEmbedding(settings)) return false;
       if (context.allowLexicalFallback === true && context.lexicalFallbackStatus !== 'vectors_pending') {
-        return recordEmbeddingCompatibility(record, settings, { ...modelContext, dimensions: Array.isArray(record?.vector) ? record.vector.length : 0, profileId: '' }).comparable;
+        return recordEmbeddingCompatibility(record, settings, { ...modelContext, dimensions: isVectorArray(record?.vector) ? record.vector.length : 0, profileId: '' }).comparable;
       }
       return queryVector.length ? recordEmbeddingCompatibility(record, settings, modelContext).comparable : false;
     };
     records = (records || []).filter(record => {
+      if (record?.pinned === true && text(record?.text || '').trim().length > 0) return true;
       if (isModelComparable(record)) return true;
       if (allowPendingVectorRecords && isRetainedMemoryRecord(record) && text(record?.text || '').trim().length > 0) return true;
       return false;
     });
     const responseRecords = records.filter(record => isResponseMemoryRecord(record));
+    const pinnedForced = responseRecords
+      .filter(record => record?.pinned === true)
+      .map(record => ({ record, score: 1, reasons: ['pinned'] }));
     delete context.computeCosine;
     const dense = [];
-    if (Array.isArray(queryVector) && queryVector.length) {
+    if (isVectorArray(queryVector) && queryVector.length) {
       for (const record of responseRecords) {
         const semantic = recallSemanticSignals(record, queryVector, settings, context);
         if (!semantic.vectorComparable) continue;
@@ -37682,7 +38389,7 @@ const MemorySuiteHealthRecovery = (() => {
       const sceneText=text(context.sceneContext?.text||'').trim();
       const contextSparse=sceneText?scoreBm25fCandidates(responseRecords,sceneText,settings,{limit:cap}):[];
       const hashRecovery = [];
-      return {dense,hashRecovery,sparse,exact,forced:[],contextSparse,topicSparse:[],topicExact:[]};
+      return {dense,hashRecovery,sparse,exact,forced:pinnedForced,contextSparse,topicSparse:[],topicExact:[]};
     }
     const sparse = scoreBm25fCandidates(responseRecords, queryText, settings, { limit: cap });
     const exact = [];
@@ -37743,6 +38450,7 @@ const MemorySuiteHealthRecovery = (() => {
     const latestTurn = Math.max(0, Number(context.latestResponseTurn || context.latestTurn || 0) || latestLiveResponseTurnIndex(responseRecords));
     const previousTurnNumber = Math.max(0, Number(context.previousTurnNumber || 0) || 0);
     const currentSceneTurnKeys = currentSceneTurnKeysForRecords(responseRecords, settings);
+    for (const entry of pinnedForced) force(entry.record, 'pinned', 1);
     for (const record of responseRecords) {
       if (['referential','continuation'].includes(anchors.queryMode) && contextPreviousTurnMatchesRecord(record, {
         previousTurnNumber,
@@ -37776,7 +38484,7 @@ const MemorySuiteHealthRecovery = (() => {
       const episodeParents = (records || [])
         .filter(record => record.autoEpisode || record.sourceType === 'episode_index')
         .map(record => {
-          const semantic = Array.isArray(queryVector) && queryVector.length
+          const semantic = isVectorArray(queryVector) && queryVector.length
             ? recallSemanticSignals(record, queryVector, settings, context)
             : { vectorComparable: false, fusedSemantic: 0 };
           const sparseHit = scoreBm25fCandidates([record], queryText, settings, { limit: 1 })[0];
@@ -38212,9 +38920,29 @@ const MemorySuiteHealthRecovery = (() => {
 
   // Stored turns the model already sees in its recent chat. They are not delivered again as memory,
   // which also leaves their budget to older turns.
+  const flashbackWordOverlapRatio = (a, b) => {
+    const aWords = new Set(String(a || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []);
+    if (!aWords.size) return 0;
+    const bWords = new Set(String(b || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []);
+    let hits = 0;
+    for (const word of aWords) if (bWords.has(word)) hits += 1;
+    return hits / aWords.size;
+  };
+
   const inspectRecentChatDuplicateTurns = (records = [], options = {}) => {
     const canonical = value => text(canonicalTurnCompareText(value) || '');
-    const normalized = normalizedMessagesFrom(options.messages || []);
+    const rawMessages = Array.isArray(options.messages) ? options.messages : [];
+    const visibleMessageIds = new Set();
+    for (const msg of rawMessages) {
+      if (!msg || typeof msg !== 'object') continue;
+      const role = text(msg?.role || '').trim().toLowerCase();
+      if (role === 'system') continue;
+      for (const field of ['memo', 'chatId', 'chat_id', 'messageId', 'message_id', 'id']) {
+        const val = text(msg?.[field] || '').trim();
+        if (val) visibleMessageIds.add(val);
+      }
+    }
+    const normalized = normalizedMessagesFrom(rawMessages);
     const shownAssistants = [];
     for (let idx = 0; idx < normalized.length; idx += 1) {
       const message = normalized[idx];
@@ -38234,7 +38962,7 @@ const MemorySuiteHealthRecovery = (() => {
     const duplicates = new Set();
     const matchesByKey = new Map();
     const matches = [];
-    if (!shownAssistants.length) {
+    if (!shownAssistants.length && !visibleMessageIds.size) {
       return {
         duplicates,
         shownMessageCount: normalized.length,
@@ -38249,12 +38977,31 @@ const MemorySuiteHealthRecovery = (() => {
       const stored = canonical(group.assistantText);
       const storedChars = Array.from(stored).length;
       if (storedChars < 12) continue;
-      const matched = shownAssistants.find(item => item.body === stored) || shownAssistants.find(item => item.body.includes(stored));
+      const nativeIdHit = visibleMessageIds.size > 0 && group.records.some(rec =>
+        Array.isArray(rec?.sourceMessageIds) && rec.sourceMessageIds.some(id => {
+          const s = text(id || '').trim();
+          return s && !s.startsWith('live:') && visibleMessageIds.has(s);
+        })
+      );
+      let matched = null;
+      let matchType = '';
+      if (nativeIdHit) {
+        matchType = 'native_message_id';
+        matched = shownAssistants[0] || { role: 'assistant', requestMessageIndex: 0, assistantOrdinal: 0, chars: storedChars, body: stored };
+      } else {
+        matched = shownAssistants.find(item => item.body === stored) || shownAssistants.find(item => item.body.includes(stored));
+        if (matched) {
+          matchType = matched.body === stored ? 'exact' : 'contained_in_recent_message';
+        } else if (storedChars >= 40) {
+          matched = shownAssistants.find(item => flashbackWordOverlapRatio(stored, item.body) >= 0.78) || null;
+          if (matched) matchType = 'lexical_overlap';
+        }
+      }
       if (!matched) continue;
       duplicates.add(group.key);
-      const exact = matched.body === stored;
-      const matchOffset = exact ? 0 : matched.body.indexOf(stored);
-      const excerpt = exact
+      const exact = matchType === 'exact';
+      const matchOffset = matchType === 'contained_in_recent_message' ? matched.body.indexOf(stored) : 0;
+      const excerpt = (exact || matchType === 'native_message_id')
         ? matched.body
         : matched.body.slice(Math.max(0, matchOffset - 24), matchOffset + Math.min(stored.length, 96) + 24);
       const matchInfo = {
@@ -38265,7 +39012,7 @@ const MemorySuiteHealthRecovery = (() => {
         title: text(group.records[0] ? memoryRecordDisplayTitle(group.records[0]) : '') || `턴 ${group.turnIndex}`,
         storedRecords: group.records.length,
         droppedCandidates: 0,
-        matchType: exact ? 'exact' : 'contained_in_recent_message',
+        matchType,
         role: matched.role,
         requestMessageIndex: matched.requestMessageIndex,
         assistantOrdinal: matched.assistantOrdinal,
@@ -38636,7 +39383,7 @@ const MemorySuiteHealthRecovery = (() => {
       && (!sceneContext.modelUsed || sceneContext.modelUsed===queryModel)
       && (!sceneContext.profileId || !context.queryProfileId || sceneContext.profileId===context.queryProfileId)
       && vectorComparable
-      && Array.isArray(sceneVector)
+      && isVectorArray(sceneVector)
       && sceneVector.length === record.vector.length;
     const sceneContextCosine = sceneContextComparable ? (context.computeCosine ? context.computeCosine(sceneVector, record.vector, dot) : dot(sceneVector, record.vector)) : 0;
     const sceneContextSemantic = sceneContextComparable ? clampNumber(sceneContextCosine, 0, 1, 0) : 0;
@@ -38645,7 +39392,7 @@ const MemorySuiteHealthRecovery = (() => {
     const previousProfile = context.previousTurnProfile || { active: false, currentWeight: 1, previousWeight: 0 };
     const previousVectorComparable = previousProfile.active === true
       && vectorComparable
-      && Array.isArray(previousVector)
+      && isVectorArray(previousVector)
       && previousVector.length === record.vector.length;
     const previousTurnCosine = previousVectorComparable ? (context.computeCosine ? context.computeCosine(previousVector, record.vector, dot) : dot(previousVector, record.vector)) : 0;
     const previousSemantic = previousVectorComparable ? clampNumber(previousTurnCosine, 0, 1, 0) : 0;
@@ -38697,31 +39444,48 @@ const MemorySuiteHealthRecovery = (() => {
   };
 
   const scoreRecordForRecall = (record, query, queryVector, queryAnchors, settings, context = {}) => {
-    if (isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, context)) return null;
+    const isPinned = record?.pinned === true;
+    if (!isPinned && isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, context)) return null;
     const semantic = recallSemanticSignals(record, queryVector, settings, context);
     const { vectorComparable, cosine } = semantic;
     const allowPendingVector = context.allowVectorsPending === true && isRetainedMemoryRecord(record);
-    if (!vectorComparable && !context.allowLexicalFallback && !allowPendingVector) return null;
-    if (isCurrentInputDuplicate(record, context.currentUser || query)) return null;
+    if (!vectorComparable && !context.allowLexicalFallback && !allowPendingVector && !isPinned) return null;
+    if (!isPinned && isCurrentInputDuplicate(record, context.currentUser || query)) return null;
     if (isOwnInjection(record.text)) return null;
     const candidateMeta = context.candidateMeta instanceof Map
       ? context.candidateMeta.get(text(record.id || record.hash || record.sourceId || ''))
       : null;
-    if(context.allowLexicalFallback || (!vectorComparable && allowPendingVector)){
+    const pinBoost = isPinned ? 0.35 : 0;
+    if(context.allowLexicalFallback || (!vectorComparable && allowPendingVector) || (isPinned && !vectorComparable)){
       // Keyword fallback (no query vector this request or pending vector): rank-based keyword evidence only. The scene-context BM25
       // arm counts at half strength, as it does in fusion.
       const channels=candidateMeta?.channels||{};
       const contextRank=Number(channels.contextSparse?.rank||0);
       const lexicalSignal=Math.max(flashbackHybridLexicalSignal(channels),contextRank>0&&contextRank<=8?0.5/Math.sqrt(contextRank):0);
-      return {record,score:lexicalSignal,cosine:0,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels,mmrScore:lexicalSignal,gate:null,
-        components:{contextualSemantic:false,lexicalFallback:true,hybridLexicalSignal:lexicalSignal,vectorComparable:false,cosine:0,semanticCosine:0}};
+      const score=clampNumber(lexicalSignal+pinBoost,0,1,lexicalSignal);
+      return {record,pinned:isPinned,score,cosine:0,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels,mmrScore:score,gate:null,
+        components:{contextualSemantic:false,lexicalFallback:true,hybridLexicalSignal:lexicalSignal,vectorComparable:false,cosine:0,semanticCosine:0,pinned:isPinned}};
     }
     if(semantic.contextualSemantic){
       const lexicalSignal=flashbackHybridLexicalSignal(candidateMeta?.channels||{});
       const lexicalBoost=lexicalSignal*Math.max(0,Number(settings.lexicalWeight??DEFAULTS.lexicalWeight)||0);
-      const score=clampNumber(semantic.fusedSemantic+lexicalBoost,0,1,semantic.fusedSemantic);
-      return {record,score,cosine,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels:candidateMeta?.channels||{},mmrScore:score,gate:null,
-        components:{contextualSemantic:true,semanticCosine:semantic.fusedSemantic,hybridLexicalSignal:lexicalSignal,hybridLexicalBoost:lexicalBoost,vectorComparable:true,cosine,
+      const recencyWeight=clampNumber(settings.contextualRecencyWeight??DEFAULTS.contextualRecencyWeight,0,0.08,DEFAULTS.contextualRecencyWeight);
+      let recencyTieBonus=0;
+      let smoothTurnDecay=0;
+      if(recencyWeight>0&&Number(context.latestResponseTurn||0)>0){
+        const storyRecency=computeStoryRecency(record,context.records||[],settings,context.latestResponseTurn||0);
+        const recordTurn=finiteTurnIndex(record);
+        const ageTurns=recordTurn>0?Math.max(0,Number(context.latestResponseTurn||0)-recordTurn):0;
+        smoothTurnDecay=recordTurn>0?(1/Math.sqrt(1+ageTurns/120)):0;
+        const recency=recordTurn>0?(storyRecency*0.5+smoothTurnDecay*0.5):storyRecency;
+        recencyTieBonus=recency*recencyWeight;
+      }
+      const minScoreFloor=Number(settings.minScore??DEFAULTS.minScore)||0;
+      const entityContinuity=semantic.fusedSemantic>=minScoreFloor?recallEntityMatch(record,queryAnchors):0;
+      const entityTieBonus=entityContinuity>0?Math.min(0.02,entityContinuity*0.02):0;
+      const score=clampNumber(semantic.fusedSemantic+lexicalBoost+recencyTieBonus+entityTieBonus+pinBoost,0,1,semantic.fusedSemantic);
+      return {record,pinned:isPinned,score,cosine,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels:candidateMeta?.channels||{},mmrScore:score,gate:null,
+        components:{contextualSemantic:true,semanticCosine:semantic.fusedSemantic,hybridLexicalSignal:lexicalSignal,hybridLexicalBoost:lexicalBoost,recencyTieBonus,smoothTurnDecay,entityTieBonus,pinned:isPinned,vectorComparable:true,cosine,
           currentSemantic:semantic.currentSemantic,sceneContextCosine:semantic.sceneContextCosine,
           sceneContextComparable:semantic.sceneContextComparable,sceneContextQueryWeight:semantic.sceneContextWeight,
           sceneContextContribution:semantic.sceneContextContribution,semanticSupportSource:semantic.supportSource,
@@ -38879,14 +39643,16 @@ const MemorySuiteHealthRecovery = (() => {
       1,
       0
     ) - staleStatePenalty;
-    const components = { contextualSemantic:semantic.contextualSemantic, explicitSurface, keywordFeatureVersion:RecallKeywordFeatures.version, queryType: context.queryType || QUERY_TYPES.FACT, temporalIntent, truthIntent: context.truthIntent || TRUTH_INTENTS.NORMAL, cosine, cosine01, semanticCosine, currentSemantic: semantic.currentSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextSemantic: semantic.sceneContextSemantic, sceneContextContribution: semantic.sceneContextContribution, sceneContextComparable: semantic.sceneContextComparable, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnSemantic: semantic.previousSemantic, previousTurnContribution: semantic.previousTurnContribution, previousTurnComparable: semantic.previousVectorComparable, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight, vectorComparable, lexicalFallback: !vectorComparable, lexical, keywordOverlap, nameOverlap, entityAnchor, numberOverlap, numberContext, semanticAnchor, quote, exactAnchor, source, recency, recencyBase, storyRecency, latestTurn, latestAfterRequest, scope, continuationRecent, stateRelevant, stateUpdate, currentStateEvidence, importance, typePriority, stalePenalty, staleStatePenalty, entityMismatchPenalty, historicalPenalty, bm25f: armBm25f, exactArm: armExact, contextSparse: armContextSparse, topicSparse: armTopicSparse, topicExact: armTopicExact, rrfScore, armHits, forcedReasons, currentSceneTail: forcedReasons.includes('current_scene_tail') ? 1 : 0, entityFocused: forcedReasons.includes('entity_focused') ? 1 : 0, episodeTraversal: forcedReasons.includes('episode_child') ? 1 : 0, previousTurnBridge: forcedReasons.includes('previous_turn_bridge') ? 1 : 0, heat };
+    const components = { contextualSemantic:semantic.contextualSemantic, pinned:isPinned, explicitSurface, keywordFeatureVersion:RecallKeywordFeatures.version, queryType: context.queryType || QUERY_TYPES.FACT, temporalIntent, truthIntent: context.truthIntent || TRUTH_INTENTS.NORMAL, cosine, cosine01, semanticCosine, currentSemantic: semantic.currentSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextSemantic: semantic.sceneContextSemantic, sceneContextContribution: semantic.sceneContextContribution, sceneContextComparable: semantic.sceneContextComparable, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnSemantic: semantic.previousSemantic, previousTurnContribution: semantic.previousTurnContribution, previousTurnComparable: semantic.previousVectorComparable, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight, vectorComparable, lexicalFallback: !vectorComparable, lexical, keywordOverlap, nameOverlap, entityAnchor, numberOverlap, numberContext, semanticAnchor, quote, exactAnchor, source, recency, recencyBase, storyRecency, latestTurn, latestAfterRequest, scope, continuationRecent, stateRelevant, stateUpdate, currentStateEvidence, importance, typePriority, stalePenalty, staleStatePenalty, entityMismatchPenalty, historicalPenalty, bm25f: armBm25f, exactArm: armExact, contextSparse: armContextSparse, topicSparse: armTopicSparse, topicExact: armTopicExact, rrfScore, armHits, forcedReasons, currentSceneTail: forcedReasons.includes('current_scene_tail') ? 1 : 0, entityFocused: forcedReasons.includes('entity_focused') ? 1 : 0, episodeTraversal: forcedReasons.includes('episode_child') ? 1 : 0, previousTurnBridge: forcedReasons.includes('previous_turn_bridge') ? 1 : 0, heat };
     // With a real embedding, word coincidences do not override the contextual
     // comparison. Lexical search still supplies candidates, including rare names.
-    const finalScore=semantic.contextualSemantic ? semantic.fusedSemantic : clampNumber(score,0,1,0);
-    return { record, score:finalScore, cosine, lexical, rrfScore, channels:candidateMeta?.channels||{}, components, gate:null, mmrScore:finalScore };
+    const rawFinalScore=semantic.contextualSemantic ? semantic.fusedSemantic : clampNumber(score,0,1,0);
+    const finalScore=clampNumber(rawFinalScore + pinBoost, 0, 1, rawFinalScore);
+    return { record, pinned:isPinned, score:finalScore, cosine, lexical, rrfScore, channels:candidateMeta?.channels||{}, components, gate:null, mmrScore:finalScore };
   };
 
   const evidenceGateForRecall = (item, queryAnchors, settings) => {
+    if (item?.record?.pinned === true || item?.pinned === true) return { passed: true, reasons: ['pinned'] };
     if (!settings.evidenceGate) return { passed: true, reasons: ['gate_disabled'] };
     const c = item.components || {};
     if(c.lexicalFallback)return {passed:Number(c.hybridLexicalSignal||0)>=0.3,reasons:['keyword_fallback']};
@@ -39330,7 +40096,8 @@ const MemorySuiteHealthRecovery = (() => {
   };
 
   const compareRecallItemsFinal = (context = {}) => (a, b) => (
-    ((a.components?.contextualSemantic||b.components?.contextualSemantic)?b.score-a.score:0)
+    (Number(b?.pinned === true || b?.record?.pinned === true) - Number(a?.pinned === true || a?.record?.pinned === true))
+    || ((a.components?.contextualSemantic||b.components?.contextualSemantic)?b.score-a.score:0)
     || (context.settings?.heuristicRecall!==false && context.queryAnchors?.surfaceAnchors?.length ? recallFocusForRecord(b.record,context.queryAnchors).coverage-recallFocusForRecord(a.record,context.queryAnchors).coverage : 0)
     || recallFinalPriority(b, context) - recallFinalPriority(a, context)
     || b.score - a.score
@@ -39717,8 +40484,8 @@ const MemorySuiteHealthRecovery = (() => {
     const queryEmbeddingResult = embeddingState.result;
     const sceneContextEmbeddingResult = embeddingState.contextResult;
     const remoteEmbeddingError = embeddingState.error;
-    let queryVector = !lexicalFallback && Array.isArray(queryEmbeddingResult?.vector) ? queryEmbeddingResult.vector : [];
-    let sceneContextVector = Array.isArray(sceneContextEmbeddingResult?.vector) ? sceneContextEmbeddingResult.vector : [];
+    let queryVector = !lexicalFallback && isVectorArray(queryEmbeddingResult?.vector) ? queryEmbeddingResult.vector : [];
+    let sceneContextVector = isVectorArray(sceneContextEmbeddingResult?.vector) ? sceneContextEmbeddingResult.vector : [];
     let queryFallbackUsed = queryEmbeddingResult?.fallbackUsed === true;
     let semanticQuery=cfg.contextualRecall!==false && normalizeProvider(cfg.embeddingProvider)!=='hash' && queryVector.length>0 && !queryFallbackUsed;
     const queryEmbeddingCost = estimateEmbeddingCostForTokens(estimateTokens(semanticQuery?(sceneContextProfile.text||primaryQueryText):primaryQueryText), cfg);
@@ -39886,7 +40653,7 @@ const MemorySuiteHealthRecovery = (() => {
         const epFloor = Math.max(Number(cfg.minScore || 0) + 0.08, 0.24);
         const epLimit = clampInt(cfg.episodeRecallCount, 1, 20, DEFAULTS.episodeRecallCount);
         const matchedEps = loadedEpisodes
-          .filter(ep => Array.isArray(ep.vector) && queryVector.length && ep.vector.length === queryVector.length)
+          .filter(ep => isVectorArray(ep.vector) && queryVector.length && ep.vector.length === queryVector.length)
           .map(ep => ({ ep, sem: recallSemanticSignals(ep, queryVector, cfg, { queryProvider, queryModel, queryProfileId, sceneContext }) }))
           .filter(row => row.sem.vectorComparable && row.sem.fusedSemantic >= epFloor)
           .sort((a, b) => b.sem.fusedSemantic - a.sem.fusedSemantic)
@@ -39935,7 +40702,7 @@ const MemorySuiteHealthRecovery = (() => {
     const modelEligible = record => recordEmbeddingCompatibility(record, cfg, {
       provider: queryProvider,
       model: queryModel,
-      dimensions: lexicalFallback && Array.isArray(record?.vector) ? record.vector.length : queryVector.length,
+      dimensions: lexicalFallback && isVectorArray(record?.vector) ? record.vector.length : queryVector.length,
       profileId: lexicalFallback ? '' : queryProfileId
     }).comparable;
     let records = storedRecords.filter(modelEligible);
@@ -39948,6 +40715,11 @@ const MemorySuiteHealthRecovery = (() => {
       records = storedRecords.filter(r => isRetainedMemoryRecord(r) && text(r?.text || '').trim().length > 0);
     } else if (!lexicalFallback && cfg.heuristicRecall && records.length < storedRecords.length) {
       records = storedRecords.filter(r => modelEligible(r) || (isRetainedMemoryRecord(r) && text(r?.text || '').trim().length > 0));
+    } else if (storedRecords.some(r => r?.pinned === true)) {
+      const recordSet = new Set(records);
+      for (const r of storedRecords) {
+        if (r?.pinned === true && !recordSet.has(r) && text(r?.text || '').trim().length > 0) records.push(r);
+      }
     }
     const inactiveBranchFiltered = Number(branchGate.diagnostics?.inactiveBranchFiltered || 0) || 0;
     const worldlineMismatchFiltered = Number(branchGate.diagnostics?.worldlineMismatchFiltered || 0) || 0;
@@ -39989,7 +40761,7 @@ const MemorySuiteHealthRecovery = (() => {
       turnIndex: previousTurnNumber,
       pairIndex: Number(previousTurn.pairIndex || previousTurnNumber || 0) || 0,
       assistantPosition: Number(previousTurn.assistantPosition || 0) || 0,
-      vectorDim: Array.isArray(previousTurn.vector) ? previousTurn.vector.length : 0,
+      vectorDim: isVectorArray(previousTurn.vector) ? previousTurn.vector.length : 0,
       compatibleChunks: Number(previousTurn.compatibleChunks || 0) || 0,
       totalChunks: Number(previousTurn.totalChunks || 0) || 0,
       liveMatched: previousTurn.liveMatched === true,
@@ -40063,18 +40835,19 @@ const MemorySuiteHealthRecovery = (() => {
     const vectorCompatibility = {reasons:{}, samples:[], legacyCompatible:0};
     for (const fused of candidateHardGate) {
       const record = fused.record;
+      const isPinned = record?.pinned === true;
       const recordProvider = text(record?.provider || '').trim();
       const compatibility = recordEmbeddingCompatibility(record, cfg, { provider: queryProvider, model: queryModel,
-        dimensions: lexicalFallback && Array.isArray(record?.vector) ? record.vector.length : queryVector.length, profileId: lexicalFallback ? '' : queryProfileId });
+        dimensions: lexicalFallback && isVectorArray(record?.vector) ? record.vector.length : queryVector.length, profileId: lexicalFallback ? '' : queryProfileId });
       if (compatibility.legacyProfileCompatible && compatibility.comparable) vectorCompatibility.legacyCompatible++;
       const keywordOnly = lexicalFallback?.status === 'vectors_pending' || (recallContext.allowVectorsPending && isRetainedMemoryRecord(record));
-      if (!compatibility.comparable && !keywordOnly) {
+      if (!compatibility.comparable && !keywordOnly && !isPinned) {
         dimSkipped += 1;
         for(const reason of compatibility.reasons)vectorCompatibility.reasons[reason]=(vectorCompatibility.reasons[reason]||0)+1;
         if(vectorCompatibility.samples.length<64)vectorCompatibility.samples.push({id:record.id,provider:record.provider,model:record.model,recordDimensions:compatibility.recordDimensions,queryDimensions:compatibility.queryDimensions,recordProfileId:compatibility.recordProfileId,queryProfileId:compatibility.queryProfileId,reasons:compatibility.reasons});
       }
-      if (!compatibility.comparable && !keywordOnly) continue;
-      if (isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) {
+      if (!compatibility.comparable && !keywordOnly && !isPinned) continue;
+      if (!isPinned && isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) {
         recentChatFiltered += 1;
         const groupKey = responseTurnGroupKey(record);
         const assistantMatch = groupKey ? recentChatInspection.matchesByKey.get(groupKey) : null;
@@ -40122,14 +40895,15 @@ const MemorySuiteHealthRecovery = (() => {
       const item = cfg.heuristicRecall
         ? scoreRecordForRecall(record, primaryQueryText, queryVector, queryAnchors, cfg, recallContext)
         : (() => {
-            if (isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) return null;
-            if (!Array.isArray(record.vector) || record.vector.length !== queryVector.length) return null;
+            if (!isPinned && isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) return null;
+            if ((!isVectorArray(record.vector) || record.vector.length !== queryVector.length) && !isPinned) return null;
             const semantic = recallSemanticSignals(record, queryVector, cfg, recallContext);
-            if (!semantic.vectorComparable) return null;
-            const cosine = semantic.cosine;
+            if (!semantic.vectorComparable && !isPinned) return null;
+            const cosine = semantic.vectorComparable ? semantic.cosine : 0;
             const lexical = lexicalOverlap(primaryQueryText, `${record.title}\n${record.tags?.join(' ') || ''}\n${record.text}`);
-            const score = semantic.contextualSemantic ? semantic.fusedSemantic : semantic.fusedSemantic + (lexical * cfg.lexicalWeight) + (sourceSignal(record.sourceType) * 0.03);
-            return { record, score, cosine, lexical, components: { legacy: true, contextualSemantic:semantic.contextualSemantic, semanticCosine:semantic.fusedSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextContribution: semantic.sceneContextContribution, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnContribution: semantic.previousTurnContribution, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight }, gate: { passed: true, reasons: ['legacy'] }, mmrScore: score };
+            const base = semantic.contextualSemantic ? semantic.fusedSemantic : (semantic.vectorComparable ? semantic.fusedSemantic : 0) + (lexical * cfg.lexicalWeight) + (sourceSignal(record.sourceType) * 0.03);
+            const score = clampNumber(base + (isPinned ? 0.35 : 0), 0, 1, base);
+            return { record, pinned: isPinned, score, cosine, lexical, components: { legacy: true, pinned: isPinned, contextualSemantic:semantic.contextualSemantic, semanticCosine:semantic.fusedSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextContribution: semantic.sceneContextContribution, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnContribution: semantic.previousTurnContribution, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight }, gate: { passed: true, reasons: [isPinned ? 'pinned' : 'legacy'] }, mmrScore: score };
           })();
       if (!item) continue;
       scoredRaw.push(item);
@@ -40164,7 +40938,7 @@ const MemorySuiteHealthRecovery = (() => {
       const gate = cfg.heuristicRecall ? evidenceGateForRecall(item, queryAnchors, cfg) : { passed: true, reasons: ['legacy'] };
       item.gate = gate;
       if (!gate.passed) { gateRejected += 1; continue; }
-      if (item.score >= cfg.minScore) gated.push(item);
+      if (item.pinned === true || item.record?.pinned === true || item.score >= cfg.minScore) gated.push(item);
       else scoreRejected += 1;
     }
     gated.sort((a, b) => b.score - a.score);
@@ -40600,7 +41374,7 @@ const MemorySuiteHealthRecovery = (() => {
     const events = (title, values, prefix) => {
       if (!values.length) return;
       body += `\n\n${title}`;
-      values.forEach((entry,index) => append(`[${prefix}${String(index+1).padStart(2,'0')}] `,entry.choice));
+      values.forEach((entry,index) => append(`${entry.choice?.unit?.item?.record?.pinned === true || entry.choice?.unit?.item?.pinned === true ? '★ ' : ''}[${prefix}${String(index+1).padStart(2,'0')}] `,entry.choice));
     };
     events('ORDERED PAST EVENTS — EARLIEST TO LATEST',known,'E');
     events('PAST EVENTS — ORDER UNKNOWN',unknown,'U');
@@ -40656,6 +41430,8 @@ const MemorySuiteHealthRecovery = (() => {
     const stateCount = units.filter(u=>u.state).length, eventCount = units.length-stateCount;
     const render = values => renderFlashbackEvidencePlan({ choices:values,
       omittedEvents:values.filter(c=>!c.unit.state).length<eventCount, omittedStates:values.filter(c=>c.unit.state).length<stateCount });
+    const isPinnedUnit = u => !u?.state && (u?.item?.pinned === true || u?.item?.record?.pinned === true);
+    const isPinnedGroup = group => additions(group).some(isPinnedUnit);
     const canAdd = (added, group) => {
       const all = [...choices.map(c=>c.unit),...added], records=all.filter(u=>!u.state);
       if(records.length>policy.topK) return false;
@@ -40665,10 +41441,11 @@ const MemorySuiteHealthRecovery = (() => {
         const r=unit.item.record,c=unit.item.components||{},reasons=[...(unit.item.forcedReasons||[]),...(c.forcedReasons||[])];
         const hash=text(r.sourceHash||r.hash||r.sourceId||''),turn=storyTurnKey(r);
         const lane=resolveRecallLane(r,{...policy.context,components:c});
-        const privileged=policy.priority(unit)<3||group.requirement?.ids.includes(unit.id);
+        const unitPinned=isPinnedUnit(unit);
+        const privileged=unitPinned||policy.priority(unit)<3||group.requirement?.ids.includes(unit.id);
         lanes.set(lane,(lanes.get(lane)||0)+1);
         if(policy.cfg.heuristicRecall!==false&&!privileged&&lanes.get(lane)>(policy.lanes[lane]||Infinity))return false;
-        const bypass=(reasons.includes('current_scene_tail')&&forced.current_scene_tail<Math.max(0,Number(policy.cfg.currentSceneTailMinKeep)||0))
+        const bypass=unitPinned||(reasons.includes('current_scene_tail')&&forced.current_scene_tail<Math.max(0,Number(policy.cfg.currentSceneTailMinKeep)||0))
           ||(reasons.includes('entity_focused_anchor')&&forced.entity_focused_anchor<1)||(reasons.includes('latent_episode_cue')&&forced.latent_episode_cue<1);
         if(policy.cfg.heuristicRecall!==false&&!bypass&&((hash&&(sources.get(hash)||0)>=policy.maxSource)||(turn&&(turns.get(turn)||0)>=policy.maxTurn)))return false;
         if(hash)sources.set(hash,(sources.get(hash)||0)+1);if(turn)turns.set(turn,(turns.get(turn)||0)+1);
@@ -40753,7 +41530,7 @@ const MemorySuiteHealthRecovery = (() => {
     };
     const rank = group => {
       let value=score(group);
-      if(policy.cfg.heuristicRecall!==false&&policy.cfg.mmrEnabled&&(policy.contextualSemantic||group.priority>=3)){
+      if(policy.cfg.heuristicRecall!==false&&policy.cfg.mmrEnabled&&!isPinnedGroup(group)&&(policy.contextualSemantic||group.priority>=3)){
         const lambda=clampNumber(policy.cfg.mmrLambda,.05,.98,DEFAULTS.mmrLambda);value=lambda*value-(1-lambda)*redundancy(group);
       }
       return value;
@@ -40793,7 +41570,7 @@ const MemorySuiteHealthRecovery = (() => {
           :null;
         metrics=new Map(groups.map(group=>{
           const added=additions(group);
-          return [group,{rank:rank(group),semantic:added.some(u=>u.item?.components?.contextualSemantic)?1:0,priority:finalPriority(group),gain:fulfilled(group),focus:groupFocus(group),dominated:Math.min(...added.map(policy.retrievalDominance),Infinity)}];
+          return [group,{rank:rank(group),pinned:isPinnedGroup(group)?1:0,semantic:added.some(u=>u.item?.components?.contextualSemantic)?1:0,priority:finalPriority(group),gain:fulfilled(group),focus:groupFocus(group),dominated:Math.min(...added.map(policy.retrievalDominance),Infinity)}];
         }));
         needsRebuildMetrics=false;
       }
@@ -40802,7 +41579,7 @@ const MemorySuiteHealthRecovery = (() => {
           // Required co-evidence is an admission condition, not a lexical boost.
           // Resolve it before semantic preferences consume the available slots.
           const requirementOrder=Number(!!b.requirement)-Number(!!a.requirement);
-          return requirementOrder||(policy.contextualSemantic?y.semantic-x.semantic||y.rank-x.rank:0)||y.focus-x.focus||x.dominated-y.dominated||a.priority-b.priority||(policy.explicit ? y.rank-x.rank : 0)||y.priority-x.priority
+          return requirementOrder||(y.pinned-x.pinned)||(policy.contextualSemantic?y.semantic-x.semantic||y.rank-x.rank:0)||y.focus-x.focus||x.dominated-y.dominated||a.priority-b.priority||(policy.explicit ? y.rank-x.rank : 0)||y.priority-x.priority
           ||y.rank-x.rank||y.gain-x.gain||(policy.cfg.heuristicRecall===false?0:redundancy(a)-redundancy(b))
           ||fit(a).cost-fit(b).cost||a.id.localeCompare(b.id);});
         needsResort=false;
@@ -40813,7 +41590,7 @@ const MemorySuiteHealthRecovery = (() => {
       const added=additions(group);if(!added.length)continue;
       if(!canAddGroup(group)){discarded.push({id:group.id,reason:'not_selected'});continue;}
       if(fit(group).next?.some(c=>c.priorityDowngraded)&&!group.evidenceDowngraded){group.evidenceDowngraded=true;group.priority=3;groups.push(group);needsRebuildMetrics=true;needsResort=true;continue;}
-      if(policy.cfg.heuristicRecall!==false&&group.priority>=3&&choices.some(c=>!c.unit.state)&&policy.cfg.mmrEnabled&&rank(group)<.04){discarded.push({id:group.id,reason:'low_novelty'});continue;}
+      if(policy.cfg.heuristicRecall!==false&&!isPinnedGroup(group)&&group.priority>=3&&choices.some(c=>!c.unit.state)&&policy.cfg.mmrEnabled&&rank(group)<.04){discarded.push({id:group.id,reason:'low_novelty'});continue;}
       const accepted=fit(group).next;
       if(!accepted){discarded.push({id:group.id,reason:added.some(u=>u.lastFitFailure==='target_evidence_omitted')?'target_evidence_omitted':'not_delivered_budget'});continue;}
       for(const choice of accepted){choices.push(choice);picked.add(choice.unit.id);}
@@ -41077,6 +41854,9 @@ const MemorySuiteHealthRecovery = (() => {
     let body = normalizedRole === 'user'
       ? canonicalChatUserText(value)
       : canonicalChatResponseText(value);
+    if (body && flashbackActiveEditProcessState.scripts.length && memorySuiteCanonicalSource(value, 'flashback') === null) {
+      body = preprocessFlashbackText(body, flashbackActiveEditProcessState.scripts, null);
+    }
     body = stripNarrativeSeparatorLines(stripNarrativeStructuralRoleMarkers(body))
       .replace(/^(?:사용자|유저|어시스턴트|AI)\s*:\s*/i, '')
       .replace(/\n{3,}/g, '\n\n')
@@ -41398,7 +42178,7 @@ const MemorySuiteHealthRecovery = (() => {
     const requestType = text(raw || '');
     const mainEvidence = options.mainEvidence || flashbackModelMainRequestEvidence(messages);
     return FlashbackRequestKindCore.classify(requestType, messages, options.content || '', {
-      mainTypes: ['model'],
+      mainTypes: ['model', 'main'],
       requireMainEvidence: true,
       mainEvidence: mainEvidence?.strong === true,
       failOpenMainTypeWithoutEvidence: true
@@ -41827,6 +42607,7 @@ const MemorySuiteHealthRecovery = (() => {
   const FLASHBACK_EXTERNAL_MEMORY_INJECTION_RE = /\[VECTOR RAG MEMORY\]|\[[A-Z0-9_-]+\s+[^\]\n]{1,100}\s+Injection\]/i;
   const flashbackIsBackstageUserPayload = value => FLASHBACK_HAYAKU_BACKSTAGE_PAYLOAD_RE.test(text(value));
   const flashbackIsExternalMemoryInjectionPayload = value => FLASHBACK_EXTERNAL_MEMORY_INJECTION_RE.test(text(value));
+  const isSyntheticUserMeta = value => /^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(text(value).trim());
 
   const FlashbackCurrentInputRequestKind = (() => {
     const moduleMarkerPattern = /(?:<\s*\/?\s*(?:lb-[a-z0-9-]+|lightboard-[a-z0-9-]+)\b|\blb-(?:rerolling|pending|lazy|reroll|interaction-identifier|xnai)\b|재생성\s*중)/i;
@@ -41923,7 +42704,7 @@ const MemorySuiteHealthRecovery = (() => {
       if(range?.text && usable(range.text, false) && i>=range.start && i<=(range.end??range.start))continue;
       const raw=flashbackRawCurrentTurnBody(message),wrapped=flashbackCurrentInputFrom(raw),body=wrapped||raw;
       const provenance = hasFlashbackChatProvenance(message);
-      if(!wrapped && !provenance && isLikelyMetaUserMessage(raw))continue;
+      if(!wrapped && !provenance && (isLikelyMetaUserMessage(raw) || isSyntheticUserMeta(raw)))continue;
       if(!usable(raw, provenance)||!usable(body, provenance))continue;
       candidates.push({body,start:i,end:i,source:wrapped?'inline_wrapper':provenance?'request_provenance_user':'request_order_user'});
     }
@@ -41944,13 +42725,28 @@ const MemorySuiteHealthRecovery = (() => {
     const boundary = candidate => (hasAnyProvenance ? provenanceBoundaries[candidate.start] : boundaries[candidate.start]) ?? -1;
     const authority = candidate => candidate.source==='request_provenance_user' ? 1 : 0;
     candidates.sort((a,b)=>boundary(b)-boundary(a)||explicit(b)-explicit(a)||authority(b)-authority(a)||b.end-a.end||b.start-a.start);
-    const selected=candidates[0],start=selected?.start??-1,end=selected?.end??-1,message=normalized[start]||null;
-    const rawText=selected?sanitizeSourceText(selected.body):'',requestDigest=messageHash(normalized);
+    const liveList = Array.isArray(options.liveMessages) ? options.liveMessages : [];
+    let lastLiveUser = null, lastLiveUserPos = 0;
+    for (let i = liveList.length - 1; i >= 0; i -= 1) {
+      const liveMsg = liveList[i];
+      if (!/^(?:user|human)$/i.test(flashbackCurrentTurnRole(liveMsg) || '')) continue;
+      const liveBody = text(liveMsg?.contentText ?? liveMsg?.content ?? liveMsg?.data ?? '').trim();
+      if (!liveBody || isSyntheticUserMeta(liveBody)) continue;
+      lastLiveUser = liveMsg;
+      lastLiveUserPos = i + 1;
+      break;
+    }
+    const selected=candidates[0],start=selected?.start??-1,end=selected?.end??-1;
+    const liveFallbackText = !selected && lastLiveUser ? text(lastLiveUser.contentText ?? lastLiveUser.content ?? lastLiveUser.data ?? '') : '';
+    const message=normalized[start] || (!selected ? lastLiveUser : null) || null;
+    const rawText=selected?sanitizeSourceText(selected.body):(liveFallbackText?sanitizeSourceText(liveFallbackText):''),requestDigest=messageHash(normalized);
+    const resolvedSource = selected?.source || (liveFallbackText ? 'live_chat_first' : 'none');
+    const resolvedConfidence = selected ? 'request_order' : (liveFallbackText ? 'live_chat' : 'none');
     return {version:2,text:RecallKeywordFeatures.prepareInput(rawText,6000),rawText,requestDigest,
       requestToken:options.requestToken||requestDigest,scopeKey:options.scopeKey||'',
-      requestSpec:RecallKeywordFeatures.requestSpec(rawText,{source:selected?.source||'none',requestIndex:start}),
-      requestIndex:start,requestEndIndex:end,liveUserPosition:0,source:selected?.source||'none',
-      confidence:selected?'request_order':'none',tag:selected?.tag||'',terminalPrefillIndex,message,liveMessage:null,
+      requestSpec:RecallKeywordFeatures.requestSpec(rawText,{source:resolvedSource,requestIndex:start}),
+      requestIndex:start,requestEndIndex:end,liveUserPosition:lastLiveUserPos,source:resolvedSource,
+      confidence:resolvedConfidence,tag:selected?.tag||'',terminalPrefillIndex,message,liveMessage:lastLiveUser,
       messageIdentity:stableChatMessageSourceIdentity(message||{})};
   };
   const mappedFlashbackCurrentTurn = (messages,resolution) => {
@@ -43694,7 +44490,7 @@ const MemorySuiteHealthRecovery = (() => {
     return !!receipt && receipt.schema === 'flashback.embedding_work_receipt.v1' && receipt.status === 'ready'
       && text(receipt.attemptId || '') !== '' && receipt.sourceRevision === rawEmbeddingSourceRevision(record)
       && receipt.targetProfile?.profileFingerprint === boundary.profile
-      && Array.isArray(record.vector) && record.vector.length > 0;
+      && isVectorArray(record.vector) && record.vector.length > 0;
   };
   const settleRecordForStaleAttempt = (record, boundary) => {
     const work = record?.embeddingWork;
@@ -44018,16 +44814,16 @@ const MemorySuiteHealthRecovery = (() => {
     if (recoveryOffer) {
       for (const record of candidates) {
         if (record.embeddingWork && !isValidatedEmbeddingWorkRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
-        if (record.vector?.length) MemorySuiteExecutionContract.vector(record.vector, { dimensions: record.dim });
+        if (record.vector?.length) MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector), { dimensions: record.dim });
         else if (!isValidatedVectorlessRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
       }
-      const bytes = candidates.reduce((sum, record) => sum + (record.vector.length ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(record.vector)) : 0), 0);
+      const bytes = candidates.reduce((sum, record) => sum + (record.vector.length ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(record.vector))) : 0), 0);
       if (bytes > 1048576) throw embeddingWorkError('FLASHBACK_EMBEDDING_RECOVERY_INLINE_BUDGET');
       const ids = new Set(candidates.map(embeddingOwnedRecordId)), shardBytes = new Map();
       loaded.records.forEach((record, index) => {
         if (!ids.has(embeddingOwnedRecordId(record)) && !isValidatedRetainedEmbeddingRecord(record)) return;
         const shard = Math.floor(index / (boundary.settings.shardSize || DEFAULTS.shardSize));
-        shardBytes.set(shard, (shardBytes.get(shard) || 0) + MemorySuiteExecutionContract.utf8Bytes(safeStringify(record.vector)));
+        shardBytes.set(shard, (shardBytes.get(shard) || 0) + MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(record.vector))));
       });
       if ([...shardBytes.values()].some(bytes => bytes > 2097152)) throw embeddingWorkError('FLASHBACK_EMBEDDING_RECOVERY_INLINE_BUDGET');
     }
@@ -44284,7 +45080,7 @@ const MemorySuiteHealthRecovery = (() => {
         try {
           for (const record of candidates) {
             if (record.embeddingWork && !isValidatedEmbeddingWorkRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
-            if (record.vector?.length) MemorySuiteExecutionContract.vector(record.vector, { dimensions: record.dim });
+            if (record.vector?.length) MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector), { dimensions: record.dim });
             else if (!isValidatedVectorlessRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
             const retained = { ...record, vectorRef: null, vectorPayloadMissing: false, vectorPayloadLocal: false,
               vectorStorageMode: '', embeddingOriginScopeKey: embeddingOriginScope(record) };
@@ -44292,12 +45088,12 @@ const MemorySuiteHealthRecovery = (() => {
             groupPatches.push(retained);
           }
         } catch (_) { deferred++; continue; }
-        const addedBytes = groupPatches.reduce((sum, record) => sum + (isValidatedRetainedEmbeddingRecord(record) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(record.vector)) : 0), 0);
+        const addedBytes = groupPatches.reduce((sum, record) => sum + (isValidatedRetainedEmbeddingRecord(record) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(record.vector))) : 0), 0);
         const shardDeltas = new Map();
         for (const record of groupPatches) {
           const id = embeddingOwnedRecordId(record), shard = shardByRecord.get(id);
           const previous = source.find(row => embeddingOwnedRecordId(row) === id);
-          const size = row => isValidatedRetainedEmbeddingRecord(row) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(row.vector)) : 0;
+          const size = row => isValidatedRetainedEmbeddingRecord(row) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(row.vector))) : 0;
           shardDeltas.set(shard, (shardDeltas.get(shard) || 0) + size(record) - size(previous));
         }
         const groupChars = groupPatches.reduce((sum, record) => sum + record.text.length, 0);
@@ -44383,6 +45179,44 @@ const MemorySuiteHealthRecovery = (() => {
     }
     return { eligible, blocked, inventorySources: groups.size, blockedSources: blocked.length, uncertainSources, failedSources, legacySources };
   };
+  const FLASHBACK_EMBEDDING_CIRCUIT_THRESHOLD = 2;
+  const FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS = 120000;
+  const FLASHBACK_CIRCUIT_PROVIDER_REASONS = new Set(['AUTH_ERROR', 'RATE_LIMIT', 'SERVER_ERROR', 'NETWORK_ERROR', 'TIMEOUT', 'EMBEDDING_PHYSICAL_PENDING', 'embedding_failed', 'queue_failed']);
+  const getEmbeddingQueueCircuitState = scopeKey => {
+    const key = text(scopeKey || '').trim() || 'global';
+    const entry = Runtime.embeddingQueueCircuitBreakers.get(key);
+    if (!entry) return { scopeKey: key, failStreak: 0, pausedUntil: 0, open: false, lastErrorCode: '', cooldownMs: FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS };
+    return { scopeKey: key, ...entry, open: Number(entry.pausedUntil || 0) > Date.now() };
+  };
+  const isEmbeddingQueueCircuitOpen = scopeKey => getEmbeddingQueueCircuitState(scopeKey).open;
+  const recordEmbeddingQueueCircuitSuccess = scopeKey => {
+    const key = text(scopeKey || '').trim() || 'global';
+    Runtime.embeddingQueueCircuitBreakers.set(key, { failStreak: 0, pausedUntil: 0, lastErrorCode: '', cooldownMs: FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS });
+  };
+  const recordEmbeddingQueueCircuitFailure = (scopeKey, reason = '', options = {}) => {
+    const key = text(scopeKey || '').trim() || 'global';
+    const prev = Runtime.embeddingQueueCircuitBreakers.get(key) || { failStreak: 0, pausedUntil: 0, lastErrorCode: '', cooldownMs: FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS };
+    const threshold = Math.max(1, Number(options.threshold || FLASHBACK_EMBEDDING_CIRCUIT_THRESHOLD) || FLASHBACK_EMBEDDING_CIRCUIT_THRESHOLD);
+    const cooldownMs = Math.max(1000, Number(options.cooldownMs || FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS) || FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS);
+    const failStreak = Number(prev.failStreak || 0) + 1;
+    const tripped = failStreak >= threshold;
+    const next = {
+      failStreak,
+      pausedUntil: tripped ? Date.now() + cooldownMs : 0,
+      lastErrorCode: compact(text(reason || 'embedding_failed'), 120),
+      cooldownMs
+    };
+    Runtime.embeddingQueueCircuitBreakers.set(key, next);
+    return { scopeKey: key, ...next, open: tripped };
+  };
+  const resetEmbeddingQueueCircuitBreaker = scopeKey => {
+    if (!scopeKey) {
+      Runtime.embeddingQueueCircuitBreakers.clear();
+      return true;
+    }
+    Runtime.embeddingQueueCircuitBreakers.delete(text(scopeKey).trim());
+    return true;
+  };
   const processPendingEmbeddingQueuePass = async (options = {}) => {
     if(flashbackRecoveryActions?.isBusy()&&!physicalContext(options))return {ok:false,ready:0,failed:0,reason:'FLASHBACK_REPAIR_ACTION_BUSY'};
     if(physicalRepairUnresolved()&&!physicalContext(options))await reverifyMaintenanceJournal();
@@ -44404,6 +45238,11 @@ const MemorySuiteHealthRecovery = (() => {
       return { ...empty, ok: false, reason: 'view_changed' };
     }
     if (!boundary.configured) return { ...empty, ok: false, reason: 'embedding_unconfigured' };
+    if (options.automatic === true && isEmbeddingQueueCircuitOpen(scopeKey)) {
+      const circuit = getEmbeddingQueueCircuitState(scopeKey);
+      return { ...empty, ok: false, passStopped: true, circuitOpen: true, pausedUntil: circuit.pausedUntil, reason: 'circuit_open' };
+    }
+    if (options.automatic !== true) resetEmbeddingQueueCircuitBreaker(scopeKey);
     if (activeEmbeddingQueues.has(scopeKey)) return { ...empty, ok: false, reason: 'queue_running' };
     activeEmbeddingQueues.add(scopeKey);
     const maxSources = clampInt(options.maxSources, 0, 200, boundary.settings.progressiveReembedMaxRecords);
@@ -44466,20 +45305,28 @@ const MemorySuiteHealthRecovery = (() => {
         if (!result.ok && !result.failed && !result.uncertain) {
           stopReason = result.reason || 'no_durable_progress'; break;
         }
-        if (result.uncertain || ['AUTH_ERROR', 'RATE_LIMIT', 'NETWORK_ERROR', 'TIMEOUT', 'EMBEDDING_PHYSICAL_PENDING'].includes(result.reason)) {
+        if (result.uncertain || ['AUTH_ERROR', 'RATE_LIMIT', 'SERVER_ERROR', 'NETWORK_ERROR', 'TIMEOUT', 'EMBEDDING_PHYSICAL_PENDING'].includes(result.reason)) {
           stopReason = result.reason || 'uncertain_attempt'; break;
         }
       }
       if (!processedSources && budgetDeferred) stopReason = 'source_budget_exhausted';
+      const finalReason = stopReason || failureReason || 'queue_pass_complete';
+      if (ready > 0 || (!stopReason && !failed)) {
+        recordEmbeddingQueueCircuitSuccess(scopeKey);
+      } else if (FLASHBACK_CIRCUIT_PROVIDER_REASONS.has(stopReason) || (failed > 0 && ready === 0)) {
+        recordEmbeddingQueueCircuitFailure(scopeKey, finalReason, options);
+      }
       return { ...empty, ok: !stopReason && !failed, passStopped: !!stopReason, ready, failed, uncertain:uncertainRecords>0, uncertainRecords, processedSources, processedRecords, processedChars, budgetDeferred,
         physicalRequests: requestCount(), pendingSources: Math.max(0, inventory.eligible.length - processedSources) + migration.remainingSources, migrationPrepared: migration.prepared, migrationDeferred: migration.deferred,
         inventorySources: inventory.inventorySources, blockedSources: inventory.blockedSources,
         uncertainSources: inventory.uncertainSources, failedSources: inventory.failedSources, legacySources: inventory.legacySources,
-        blocked: inventory.blocked, reason: stopReason || failureReason || 'queue_pass_complete', elapsedMs: Date.now() - startedAt };
+        blocked: inventory.blocked, reason: finalReason, elapsedMs: Date.now() - startedAt };
     } catch (error) {
+      const errCode = error?.code || error?.type || 'queue_failed';
+      recordEmbeddingQueueCircuitFailure(scopeKey, errCode, options);
       return { ...empty, ok: false, passStopped: true, ready, failed, uncertain:uncertainRecords>0, uncertainRecords, processedSources, processedRecords, processedChars, physicalRequests: requestCount(),
         pendingSources: Math.max(0, (inventory?.eligible.length || 0) - processedSources),
-        reason: error?.code || error?.type || 'queue_failed', elapsedMs: Date.now() - startedAt };
+        reason: errCode, elapsedMs: Date.now() - startedAt };
     } finally { activeEmbeddingQueues.delete(scopeKey); }
   };
   const processPendingEmbeddingQueue = async (options = {}) => {
@@ -44503,8 +45350,10 @@ const MemorySuiteHealthRecovery = (() => {
   const schedulePendingEmbeddingWork = (scopeKey, options = {}) => {
     const key = text(scopeKey || '');
     if (!key || Runtime.unloaded || Runtime.settings?.embeddingAutoProcess === false || !configuredModelEmbedding(Runtime.settings)) return false;
+    if (options.ignoreCircuit !== true && isEmbeddingQueueCircuitOpen(key)) return false;
     if (scheduledEmbeddingQueues.has(key)) return true;
-    const marker = {};
+    const effectiveDelayMs = clampInt(options.delayMs, 0, 30000, 250);
+    const marker = { delayMs: effectiveDelayMs, at: Date.now() };
     scheduledEmbeddingQueues.set(key, marker);
     scheduleTimer(() => {
       if (scheduledEmbeddingQueues.get(key) !== marker) return;
@@ -44512,7 +45361,7 @@ const MemorySuiteHealthRecovery = (() => {
       if (Runtime.inBefore) { schedulePendingEmbeddingWork(key, { ...options, delayMs: 250 }); return; }
       const generation = Runtime.embeddingGeneration;
       void (async () => {
-        const settings = await loadSettings(true);
+        const settings = await loadEffectiveSettingsForScope(key).catch(() => loadSettings(true));
         if (settings.embeddingAutoProcess === false || !configuredModelEmbedding(settings)) return;
         const result = await processPendingEmbeddingQueue({ scopeKey: key, scope: options.scope, automatic: true });
         Runtime.lastEmbeddingQueue = { ...result, scopeKey: key, generation, reason: result.reason, trigger: options.reason || 'background', at: Date.now() };
@@ -44531,13 +45380,13 @@ const MemorySuiteHealthRecovery = (() => {
         const conflictStopped = /conditional_batch_state_changed|FLASHBACK_COMMIT_READBACK_UNCONFIRMED|FLASHBACK_COMMIT_CONFLICT|COMMIT_CONFLICT/.test(String(result.reason || ''));
         const conflictRetries = conflictStopped ? (embeddingQueueConflictRetries.get(key) || 0) + 1 : 0;
         if (conflictStopped) embeddingQueueConflictRetries.set(key, conflictRetries); else embeddingQueueConflictRetries.delete(key);
-        if ((!result.passStopped && !result.uncertain && result.pendingSources > 0 && Number(result.ready || 0) + Number(result.failed || 0) > 0)
-          || ['queue_running', 'request_active', 'maintenance_inspection_active', 'maintenance_running'].includes(result.reason)) {
+        if (!isEmbeddingQueueCircuitOpen(key) && ((!result.passStopped && !result.uncertain && result.pendingSources > 0 && Number(result.ready || 0) + Number(result.failed || 0) > 0)
+          || ['queue_running', 'request_active', 'maintenance_inspection_active', 'maintenance_running'].includes(result.reason))) {
           schedulePendingEmbeddingWork(key, { reason: 'continue_pending', delayMs: result.reason === 'queue_running' ? 1000 : 250 });
-        } else if (conflictStopped && conflictRetries <= 4) {
+        } else if (!isEmbeddingQueueCircuitOpen(key) && conflictStopped && conflictRetries <= 4) {
           // 2s → 5s → 10s → 20s, then give up until the next capture or a manual retry.
           schedulePendingEmbeddingWork(key, { reason: 'conflict_retry', delayMs: [2000, 5000, 10000, 20000][conflictRetries - 1] || 20000 });
-        } else if (unsentTimeout && timeoutRetries <= 3) {
+        } else if (!isEmbeddingQueueCircuitOpen(key) && unsentTimeout && timeoutRetries <= 3) {
           schedulePendingEmbeddingWork(key, { reason: 'unsent_timeout_retry', delayMs: 5000 });
         }
         if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('embedding_queue', 120);
@@ -44546,7 +45395,7 @@ const MemorySuiteHealthRecovery = (() => {
         if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('embedding_queue_failed', 120);
         warn('pending embedding queue failed', error);
       });
-    }, clampInt(options.delayMs, 0, 5000, 250));
+    }, effectiveDelayMs);
     return true;
   };
 
@@ -45218,7 +46067,54 @@ const MemorySuiteHealthRecovery = (() => {
           Runtime.lastRecallByScope.get(Runtime.lastRecall.scopeKey).injectedPrompt = content;
         }
       }
-      return { content };
+      let structured = null;
+      if (content) {
+        const choices = Array.isArray(plan?.selectionPlan?.choices) ? plan.selectionPlan.choices : [];
+        const axisItems = [];
+        const rawEpisodes = [];
+        for (const choice of choices) {
+          const fragText = text(choice?.fragment?.text || '').trim();
+          if (!fragText) continue;
+          if (choice?.unit?.state === true) {
+            const entity = text(choice.unit.fact?.entity || '').trim();
+            const upperEntity = entity.toUpperCase();
+            const axis = upperEntity === 'WORLD' ? 'W' : upperEntity === 'NARRATIVE' ? 'P' : 'E';
+            axisItems.push({
+              id: text(choice.unit.id || ''),
+              axis,
+              key: [entity, text(choice.unit.fact?.property || '').trim()].filter(Boolean).join(':'),
+              text: fragText,
+              score: Number(choice.unit.score || 1) || 1,
+              stateStatus: 'current',
+              owner: 'flashback'
+            });
+          } else {
+            const rec = choice?.unit?.item?.record || {};
+            rawEpisodes.push({
+              id: text(choice?.unit?.id || rec.id || ''),
+              text: fragText,
+              turn: Number(rec.turnIndex || rec.pairIndex || 0) || 0,
+              score: Number(choice?.unit?.score || 0) || 0,
+              pinned: rec.pinned === true,
+              msgChatIds: Array.isArray(rec.sourceMessageIds) ? rec.sourceMessageIds.map(v => String(v)).filter(Boolean).slice(0, 16) : [],
+              sourceKey: text(choice?.unit?.sourceKey || ''),
+              owner: 'flashback'
+            });
+          }
+        }
+        structured = {
+          schema: 'memory-suite.structured-memory.v2',
+          owner: 'flashback',
+          provenanceTag: 'FLASHBACK_MEMORY',
+          storyClock: null,
+          activeScene: null,
+          storyArcs: [],
+          axisItems,
+          rawEpisodes,
+          lensNotes: []
+        };
+      }
+      return { content, ...(structured ? { structured } : {}) };
     } finally { closeFlashbackRecallReadSet(token); }
   };
   const beforeRequest = async (messages, type = 'model') => {
@@ -45255,7 +46151,7 @@ const MemorySuiteHealthRecovery = (() => {
       warn('beforeRequest settings unavailable; request passed through', error);
       return cleanFlashbackOwnedMessages(messages);
     }
-    const settings = configuredSettings;
+    let settings = configuredSettings;
     Runtime.settings = configuredSettings;
     Runtime.effectiveSettings = settings;
     const staticContract = buildFlashbackStaticEvidenceContract(settings);
@@ -45395,6 +46291,14 @@ const MemorySuiteHealthRecovery = (() => {
     try {
       const scopeBundle = await withinHookDeadline(resolveCurrentScopeIdentityBundle(false), 'beforeRequest scope identity');
       const scope = scopeBundle.scope;
+      if (scope?.scopeKey) {
+        settings = await loadEffectiveSettingsForScope(scope.scopeKey, { baseSettings: settings }).catch(() => settings);
+        Runtime.effectiveSettings = settings;
+        if (settings.mode === 'off') {
+          clearPendingTurn('before_scope_mode_off');
+          return cleanFlashbackOwnedMessages(messages);
+        }
+      }
       syncFlashbackRuntimeState(settings, scope);
       ensureRequestDecision(scope?.scopeKey || '');
       const liveChat = liveChatReadState(scopeBundle.snapshot?.chat || {}, scope?.scopeKey || scopeBundle?.scope?.scopeKey || '');
@@ -46358,7 +47262,7 @@ const MemorySuiteHealthRecovery = (() => {
 
   const afterRequest = async (content, type = 'model') => {
     const configuredSettings = await loadSettings();
-    const settings = configuredSettings;
+    let settings = configuredSettings;
     Runtime.settings = configuredSettings;
     Runtime.effectiveSettings = settings;
     syncFlashbackRuntimeState(settings, Runtime.currentScope || null);
@@ -46921,8 +47825,8 @@ const MemorySuiteHealthRecovery = (() => {
   };
 
   const embeddingRecordPatch = (record = {}) => ({
-    vector: Array.isArray(record.vector) ? record.vector : [],
-    dim: Number(record.dim || (Array.isArray(record.vector) ? record.vector.length : 0)) || 0,
+    vector: isVectorArray(record.vector) ? toPlainVectorArray(record.vector) : [],
+    dim: Number(record.dim || (isVectorArray(record.vector) ? record.vector.length : 0)) || 0,
     provider: record.provider,
     model: record.model,
     embeddingProvider: record.embeddingProvider,
@@ -46938,7 +47842,7 @@ const MemorySuiteHealthRecovery = (() => {
   const recordNeedsEmbeddingRefresh = (record = {}, settings = DEFAULTS) => {
     const expectedProvider = normalizeProvider(settings.embeddingProvider);
     const expectedModel = expectedRecordModel(settings);
-    const vector = Array.isArray(record.vector) ? record.vector : [];
+    const vector = isVectorArray(record.vector) ? record.vector : [];
     const dimensions = settings.embeddingDimensions || vector.length;
     const compatible = recordEmbeddingCompatibility(record, settings, {
       provider: expectedProvider,
@@ -47518,12 +48422,12 @@ ${cleanedText}`, 80),
       const providerMismatch = !recordEmbeddingCompatibility(record, settings, {
         provider: expectedProvider,
         model: expectedModel,
-        dimensions: settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0),
-        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
+        dimensions: settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0),
+        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
       }).comparable;
-      const vectorMissing = !Array.isArray(record.vector) || !record.vector.length;
-      const dimMismatch = Number(record.dim || 0) !== (Array.isArray(record.vector) ? record.vector.length : 0)
-        || (settings.embeddingProvider === 'hash' && Array.isArray(record.vector) && record.vector.length !== settings.hashDimensions);
+      const vectorMissing = !isVectorArray(record.vector) || !record.vector.length;
+      const dimMismatch = Number(record.dim || 0) !== (isVectorArray(record.vector) ? record.vector.length : 0)
+        || (settings.embeddingProvider === 'hash' && isVectorArray(record.vector) && record.vector.length !== settings.hashDimensions);
       // Dense vectors are derived from visible record.text only. Metadata,
       // structured facts, and entity-anchor updates must not
       // trigger a needless remote re-embedding when visible U+A is unchanged.
@@ -47591,7 +48495,7 @@ ${cleanedText}`, 80),
       let embeddedCount = 0;
       for (let i = 0; i < batch.length; i += 1) {
         const produced = Array.isArray(vectors[i]) && vectors[i].length ? vectors[i] : null;
-        const existing = Array.isArray(batch[i].vector) && batch[i].vector.length ? batch[i].vector : null;
+        const existing = isVectorArray(batch[i].vector) && batch[i].vector.length ? batch[i].vector : null;
         if (!produced) {
           // An empty vector is never committed. The record keeps whatever valid
           // vector it already had; its text and metadata are untouched, so the
@@ -47700,6 +48604,94 @@ ${cleanedText}`, 80),
     };
     refreshEmbeddingCostPanel().catch(error => warn('embedding cost panel refresh failed', error));
     return Runtime.lastImport;
+  };
+
+  // Phase 4: Rebind records whose underlying raw turn identity (pairIndex + native IDs + sourceRawDigest)
+  // matches without calling any embedding API — preserves vectors, receipts, and shard hashes in place.
+  const rebindCleanRecordsInPlace = async (scopeOverride = null, options = {}) => {
+    if (scopeOverride && typeof scopeOverride === 'object' && !scopeOverride.scopeKey) {
+      options = scopeOverride;
+      scopeOverride = null;
+    }
+    const opts = { dryRun: false, ...options };
+    const scope = scopeOverride?.scopeKey
+      ? scopeOverride
+      : (opts.scope?.scopeKey ? opts.scope : (scopeOverride ? { scopeKey: scopeOverride } : await resolveCurrentScope(false)));
+    if (!scope?.scopeKey) {
+      return { ok: false, reason: 'scope_unavailable', scanned: 0, reboundCount: 0, preservedVectorCount: 0, skippedChangedCount: 0, embeddingCalls: 0 };
+    }
+    const settings = opts.settings ? normalizeSettings(opts.settings) : await loadEffectiveSettingsForScope(scope.scopeKey);
+    const loadedRaw = await loadScopeRecordsRaw(scope.scopeKey);
+    assertCompleteScopeLoad(loadedRaw, 'in-place rebind');
+    let sourceList = Array.isArray(opts.sources) ? opts.sources : [];
+    if (!Array.isArray(opts.sources) && opts.matchLiveSources !== false) {
+      const snap = await loadRisuSnapshot(false).catch(() => null);
+      if (snap?.chat) {
+        try { sourceList = collectLiveChatTurnPairSourcesFromSnapshot(snap, settings) || []; } catch (_) { sourceList = []; }
+      }
+    }
+    const checkSourceMatch = sourceList.length > 0;
+    const baseRecords = Array.isArray(loadedRaw.records) ? loadedRaw.records : [];
+    let scanned = 0;
+    let reboundCount = 0;
+    let preservedVectorCount = 0;
+    let skippedChangedCount = 0;
+    const nextRecords = [];
+    for (const record of baseRecords) {
+      if (!isRetainedMemoryRecord(record) || record.autoEpisode || record.sourceType === 'episode_index') {
+        nextRecords.push(record);
+        continue;
+      }
+      scanned += 1;
+      if (checkSourceMatch) {
+        const probeGroup = [{
+          complete: true,
+          pairIndex: Math.max(0, Number(record?.pairIndex || record?.turnIndex || 0) || 0),
+          turnIndex: Math.max(0, Number(record?.turnIndex || record?.pairIndex || 0) || 0),
+          records: [record]
+        }];
+        const matched = sourceList.some(src => sameRawSourceTurnGroup(probeGroup, src));
+        if (!matched) {
+          skippedChangedCount += 1;
+          nextRecords.push(record);
+          continue;
+        }
+      }
+      const cleaned = cleanRecordForMemory(record, scope, opts);
+      const changed = cleaned.textChanged || cleaned.anchorsChanged || cleaned.metadataChanged || cleaned.record?.hash !== record.hash;
+      const hasVector = isVectorArray(record.vector) && record.vector.length > 0;
+      if (changed) {
+        reboundCount += 1;
+        if (hasVector) preservedVectorCount += 1;
+        nextRecords.push({
+          ...cleaned.record,
+          id: record.id,
+          vector: record.vector,
+          ...(record.vectorRef !== undefined ? { vectorRef: record.vectorRef } : {}),
+          ...(record.dim !== undefined ? { dim: record.dim } : {}),
+          ...(record.embeddingProfileId !== undefined ? { embeddingProfileId: record.embeddingProfileId } : {}),
+          ...(record.embeddingReceipt !== undefined ? { embeddingReceipt: record.embeddingReceipt } : {}),
+          ...(record.provider !== undefined ? { provider: record.provider } : {}),
+          ...(record.model !== undefined ? { model: record.model } : {})
+        });
+      } else {
+        nextRecords.push(record);
+      }
+    }
+    if (reboundCount > 0 && !opts.dryRun) {
+      await saveScopeRecords(scope, nextRecords, settings, scope);
+      invalidateRecallCache();
+    }
+    return {
+      ok: true,
+      dryRun: !!opts.dryRun,
+      scopeKey: scope.scopeKey,
+      scanned,
+      reboundCount,
+      preservedVectorCount,
+      skippedChangedCount,
+      embeddingCalls: 0
+    };
   };
 
   const maintenanceSourceEmbeddingEstimate = (sources = [], settings = Runtime.settings || DEFAULTS) => {
@@ -48453,8 +49445,8 @@ ${cleanedText}`, 80),
       group.sort((a,b)=>Number(a.chunkIndex)-Number(b.chunkIndex));
       if(group.some((row,i)=>!Number.isSafeInteger(row.chunkIndex)||row.chunkIndex!==i||!Number.isSafeInteger(row.chunkCount)||row.chunkCount!==group.length
         ||row.sourceId!==group[0].sourceId||row.sourceHash!==group[0].sourceHash||!text(row.text)))archiveFail('GROUP_CHUNKS_INVALID');
-      if(group.some(row=>row.embeddingWork||!Array.isArray(row.vector)||!row.vector.length||row.vectorPayloadMissing))archiveFail('GROUP_RAW_PENDING_UNSUPPORTED');
-      for(const row of group){try{MemorySuiteExecutionContract.vector(row.vector,{dimensions:row.dim});}catch(_){archiveFail('GROUP_VECTOR_INVALID');}}
+      if(group.some(row=>row.embeddingWork||!isVectorArray(row.vector)||!row.vector.length||row.vectorPayloadMissing))archiveFail('GROUP_RAW_PENDING_UNSUPPORTED');
+      for(const row of group){try{MemorySuiteExecutionContract.vector(toPlainVectorArray(row.vector),{dimensions:row.dim});}catch(_){archiveFail('GROUP_VECTOR_INVALID');}}
       if(group.some(row=>recordNeedsEmbeddingRefresh(row,settings)))eligible.push(group);
     }
     eligible.sort((a,b)=>finiteTurnIndex(a[0])-finiteTurnIndex(b[0])||a[0].sourceHash.localeCompare(b[0].sourceHash));
@@ -48840,12 +49832,12 @@ ${cleanedText}`, 80),
       const providerBad = !recordEmbeddingCompatibility(record, settings, {
         provider: expectedProvider,
         model: expectedModel,
-        dimensions: settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0),
-        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
+        dimensions: settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0),
+        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
       }).comparable;
-      const vectorMissing = !Array.isArray(record.vector) || !record.vector.length;
-      const dimBad = Number(record.dim || 0) !== (Array.isArray(record.vector) ? record.vector.length : 0)
-        || (settings.embeddingProvider === 'hash' && Array.isArray(record.vector) && record.vector.length !== settings.hashDimensions);
+      const vectorMissing = !isVectorArray(record.vector) || !record.vector.length;
+      const dimBad = Number(record.dim || 0) !== (isVectorArray(record.vector) ? record.vector.length : 0)
+        || (settings.embeddingProvider === 'hash' && isVectorArray(record.vector) && record.vector.length !== settings.hashDimensions);
       if ((providerBad || vectorMissing || dimBad) && !(isValidatedEmbeddingWorkRecord(record)
         && ['pending', 'running', 'failed', 'uncertain'].includes(record.embeddingWork.status)
         && record.embeddingWork.targetProfile?.profileFingerprint === embeddingProfileSettingsFingerprint(settings))) unqueuedVectorRepairRecords++;
@@ -48885,7 +49877,7 @@ ${cleanedText}`, 80),
     let archiveDimensionMismatch = 0;
     let archiveRecordsNeedingEmbedding = 0;
     for (const record of archiveEmbeddingRecords) {
-      const vector = Array.isArray(record.vector) ? record.vector : [];
+      const vector = isVectorArray(record.vector) ? record.vector : [];
       const providerBad = !recordEmbeddingCompatibility(record, settings, {
         provider: expectedProvider,
         model: expectedModel,
@@ -49381,7 +50373,7 @@ ${cleanedText}`, 80),
       if(record.embeddingProfileId===targetProfileId)continue;
       const proof=MemorySuiteExecutionContract.verifiedSameSpace(record.embeddingDescriptor,target);
       if(!proof){unknown.push(recordCommitIdentity(record));continue;}
-      MemorySuiteExecutionContract.vector(record.vector,{dimensions:target.resolvedDimensions});
+      MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector),{dimensions:target.resolvedDimensions});
       rows.push({id:recordCommitIdentity(record),revision:recordEmbeddingInputRevision(record),target,targetProfileId,proof});
     }
     const preview={schema:'flashback.verified_embedding_migration.v1',scopeKey:scope.scopeKey,source:MemorySuiteExecutionContract.hash(loaded.records),commitId:loaded.manifest.commitId,
@@ -50549,7 +51541,7 @@ ${cleanedText}`, 80),
   const TURN_VECTOR_COVERAGE_TTL_MS = 15000;
   // The stored payload is the fact the user asked about, so sidecar/inline vectors both count.
   const turnVectorRecordHasVector = record => {
-    if (Array.isArray(record?.vector) && record.vector.length > 0) return true;
+    if (isVectorArray(record?.vector) && record.vector.length > 0) return true;
     if (record?.vectorPayloadLocal === true && record.vectorPayloadMissing !== true) return true;
     if (record?.vectorRef && record.vectorPayloadMissing !== true) return true;
     return record?.embeddingWork?.status === 'ready';
@@ -51552,9 +52544,10 @@ ${cleanedText}`, 80),
       turnIndex: resolvedTurn,
       chunkIndex: Number(record.chunkIndex || 0) || 0,
       chunkCount: Number(record.chunkCount || 0) || 0,
-      dim: Number(record.dim || (Array.isArray(record.vector) ? record.vector.length : 0)) || 0,
+      dim: Number(record.dim || (isVectorArray(record.vector) ? record.vector.length : 0)) || 0,
       provider: compact(record.provider || '', 40),
       model: compact(record.model || '', 80),
+      pinned: record.pinned === true,
       permanentSessionHistory: isPermanentSessionHistoryRecord(record),
       deletionProtected: isPermanentSessionHistoryRecord(record),
       permanentHistoryId: compact(record.permanentHistoryId || '', 96),
@@ -51837,6 +52830,41 @@ ${cleanedText}`, 80),
     return { ...result, requested: keySet.size, scopeKey: scope.scopeKey };
   };
 
+  const toggleFlashbackRecordPinned = async (scopeOverride = null, recordKeyOrId = '', nextPinned = undefined) => {
+    const target = text(recordKeyOrId || '').trim();
+    const scope = scopeOverride?.scopeKey ? scopeOverride : (scopeOverride ? { scopeKey: scopeOverride } : await resolveCurrentScope(false));
+    if (!scope?.scopeKey || !target) return { ok: false, updated: 0, pinned: false, scopeKey: scope?.scopeKey || '' };
+    const settings = await loadSettings(true);
+    const outcome = await withScopeWriteLock(scope.scopeKey, async () => {
+      const loaded = await loadScopeRecords(scope.scopeKey);
+      assertCompleteScopeLoad(loaded, 'manual memory pin toggle');
+      let updated = 0;
+      let resolvedPinned = false;
+      const nextRecords = (loaded.records || []).map(record => {
+        const matches = manualRecordDeleteKey(record) === target
+          || text(record?.id || '').trim() === target
+          || text(record?.hash || '').trim() === target;
+        if (!matches) return record;
+        const targetPin = typeof nextPinned === 'boolean' ? nextPinned : !(record?.pinned === true);
+        resolvedPinned = targetPin;
+        updated += 1;
+        const copy = { ...record, updatedAt: nowIso() };
+        if (targetPin) copy.pinned = true;
+        else delete copy.pinned;
+        return copy;
+      });
+      if (!updated) return { ok: false, updated: 0, pinned: false, total: loaded.records.length };
+      const saved = await saveScopeRecords(scope, nextRecords, settings, scope, { metadataOnly: true });
+      return { ok: true, updated, pinned: resolvedPinned, total: saved.records.length };
+    });
+    if (outcome.updated > 0) {
+      invalidateRecallCache();
+      invalidateGuiDataCache('all');
+      Runtime.guiManualEditorDataCache = null;
+    }
+    return { ...outcome, scopeKey: scope.scopeKey };
+  };
+
   const flashbackStatsCoverageLabel = (stats = {}, manifest = {}) => {
     const partial = stats?.statsPartial === true || manifest?.statsPartial === true || text(stats?.statsCoverage || manifest?.statsCoverage || '') === 'partial';
     if (partial) return '부분 통계 · 아카이브 확인 필요';
@@ -52076,7 +53104,8 @@ ${cleanedText}`, 80),
       ].filter(Boolean).join(' · ');
       const time = record.createdAt ? formatGuiDateTime(record.createdAt) : '-';
       const recordTitle = record.displayTitle || record.title || (record.turnIndex ? `T${formatNumber(record.turnIndex)} · ${sourceTypeLabel(record.sourceType)}` : sourceTypeLabel(record.sourceType));
-      return `<article class="card card--tight" data-manual-record-key="${escapeHtml(record.key)}"><div class="split"><b>${escapeHtml(text(recordTitle || record.id || 'Untitled').replace(/^라이브챗 콜드스타트:/, '채팅 응답:'))}</b><span class="badge ${record.deletionProtected ? 'badge--ok' : selected ? 'badge--warn' : ''}">${escapeHtml(record.deletionProtected ? '영구 기록 보호' : `${record.status?.label || '상태 미확인'} · ${formatNumber(record.chars)}자`)}</span></div><p class="muted fb-turn-text">${escapeHtml(turnPairDisplayText(record.preview || ''))}</p><div class="cluster"><button class="btn btn--sm" type="button" data-manual-open-text="${escapeHtml(record.key)}" aria-expanded="false">원문 펼치기</button><button class="btn btn--sm ${record.deletionProtected ? '' : 'btn--danger'}" type="button" data-manual-toggle-delete="${escapeHtml(record.key)}" ${record.deletionProtected ? 'disabled' : ''}>${record.deletionProtected ? '영구 기록 보호' : selected ? '대기 취소' : '삭제 후보에 추가'}</button></div><pre data-full-record class="mono" hidden></pre><details class="fold"><summary>원문 메타데이터</summary><div class="fold__body hint">${escapeHtml([record.sourceLabel, record.title && record.title !== record.displayTitle ? `저장 제목 ${record.title}` : '', record.id || '', time, metaLine].filter(Boolean).join(' · '))}</div></details></article>`;
+      const pinBadge = record.pinned ? '<span class="badge badge--ok">★ 고정</span>' : '';
+      return `<article class="card card--tight" data-manual-record-key="${escapeHtml(record.key)}"><div class="split"><b>${escapeHtml(text(recordTitle || record.id || 'Untitled').replace(/^라이브챗 콜드스타트:/, '채팅 응답:'))}</b><div class="cluster">${pinBadge}<span class="badge ${record.deletionProtected ? 'badge--ok' : selected ? 'badge--warn' : ''}">${escapeHtml(record.deletionProtected ? '영구 기록 보호' : `${record.status?.label || '상태 미확인'} · ${formatNumber(record.chars)}자`)}</span></div></div><p class="muted fb-turn-text">${escapeHtml(turnPairDisplayText(record.preview || ''))}</p><div class="cluster"><button class="btn btn--sm" type="button" data-manual-open-text="${escapeHtml(record.key)}" aria-expanded="false">원문 펼치기</button><button class="btn btn--sm ${record.pinned ? 'btn--primary' : ''}" type="button" data-manual-toggle-pin="${escapeHtml(record.key)}" data-manual-record-id="${escapeHtml(record.id)}" aria-pressed="${record.pinned ? 'true' : 'false'}">${record.pinned ? '★ 고정됨' : '☆ 고정'}</button><button class="btn btn--sm ${record.deletionProtected ? '' : 'btn--danger'}" type="button" data-manual-toggle-delete="${escapeHtml(record.key)}" ${record.deletionProtected ? 'disabled' : ''}>${record.deletionProtected ? '영구 기록 보호' : selected ? '대기 취소' : '삭제 후보에 추가'}</button></div><pre data-full-record class="mono" hidden></pre><details class="fold"><summary>원문 메타데이터</summary><div class="fold__body hint">${escapeHtml([record.sourceLabel, record.title && record.title !== record.displayTitle ? `저장 제목 ${record.title}` : '', record.id || '', time, metaLine].filter(Boolean).join(' · '))}</div></details></article>`;
     }).join('');
     const more = data.hasMore === true
       ? `<button id="manualEditorMoreBtn" class="btn" type="button" data-manual-load-more="1">더 보기 ${formatNumber(visible)} / ${formatNumber(total)}</button>`
@@ -56025,6 +57054,26 @@ ${cleanedText}`, 80),
         refreshManualEditorPanel().catch(error => warn('manual editor load more failed', error));
         return;
       }
+      const pinBtn = event?.target?.closest?.('button[data-manual-toggle-pin]');
+      if (pinBtn && root.contains?.(pinBtn)) {
+        if (pinBtn.disabled) return;
+        const key = pinBtn.getAttribute('data-manual-toggle-pin') || pinBtn.getAttribute('data-manual-record-id') || '';
+        if (!key) return;
+        const displayed = getGuiNode('manualEditorPanel')?.__manualEditorData;
+        pinBtn.disabled = true;
+        try {
+          const identity = await resolveCurrentScopeForGui();
+          const scope = displayed?.scope?.scopeKey ? displayed.scope : identity;
+          if (!scope?.scopeKey || (identity?.scopeKey && identity.scopeKey !== scope.scopeKey)) return;
+          await toggleFlashbackRecordPinned(scope, key);
+          await refreshManualEditorPanel({ force: true });
+        } catch (error) {
+          warn('manual editor pin toggle failed', error);
+        } finally {
+          if (pinBtn.isConnected) pinBtn.disabled = false;
+        }
+        return;
+      }
       const toggleBtn = event?.target?.closest?.('button[data-manual-toggle-delete]');
       if (toggleBtn && root.contains?.(toggleBtn)) {
         const key = toggleBtn.getAttribute('data-manual-toggle-delete') || '';
@@ -58120,6 +59169,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const requestChannel = 'gradia_memory_read_request_v1', responseChannel = 'gradia_memory_read_response_v1';
   const readerId = 'serial_gradation_agents_for_rp';
   const ids = { libra: 'libra', hayaku: 'hayaku_locator_continuity', flashback: 'flashback_memory' };
+  const extraIds = options.extraIds && typeof options.extraIds === 'object'
+    ? Object.fromEntries(Object.entries(options.extraIds).filter(([k, v]) => typeof k === 'string' && k && typeof v === 'string' && v && !Object.hasOwn(ids, k)))
+    : {};
+  const allIds = { ...ids, ...extraIds };
   const { fingerprint, byteLength } = options.primitives;
   const fail = code => { throw Object.assign(new Error(code), { code }); };
   const api = () => typeof options.api === 'function' ? options.api() : options.api;
@@ -58128,6 +59181,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const native = scope => ({ characterId: scope?.characterId, chatId: scope?.chatId });
   const validScope = scope => ['scopeKey', 'characterId', 'chatId'].every(key => typeof scope?.[key] === 'string'
     && scope[key].length > 0 && scope[key].length <= 512 && !/[\0\r\n]/.test(scope[key]));
+  const validVisibleMessageIds = value => Array.isArray(value) && value.length <= 128
+    && value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 160 && !/[\0\r\n]/.test(item));
+  const isValidStructuredMemoryV2 = value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || value.schema !== 'memory-suite.structured-memory.v2'
+      || typeof value.owner !== 'string' || !value.owner) return false;
+    try { return byteLength(JSON.stringify(value)) <= 262144; } catch (_) { return false; }
+  };
   const budget = value => Number.isSafeInteger(value) && value >= 1 && value <= 33554432;
   let disposed = false, registered = false, sequence = 0;
   const instance = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -58170,11 +59231,11 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       else if (action === 'select') {
         // Server storage is read through the server, but only the owner decides what is relevant.
         if (typeof options.select !== 'function' || typeof message.queryText !== 'string' || byteLength(message.queryText) > 16384) fail('LIB_READ_REQUEST_INVALID');
-        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000))) fail('LIB_READ_REQUEST_INVALID');
+        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000)) || (message.protocolVersion !== undefined && message.protocolVersion !== 1 && message.protocolVersion !== 2) || (message.visibleMessageIds !== undefined && !validVisibleMessageIds(message.visibleMessageIds))) fail('LIB_READ_REQUEST_INVALID');
         const value = await options.boundary();
         if (!validScope(value?.scope) || value.transition || value.migrationRequired === true) fail('LIB_READ_BOUNDARY_CHANGED');
         if (!same(native(value.scope), message.native)) fail('LIB_READ_NATIVE_SCOPE_CHANGED');
-        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}) });
+        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}), ...(message.protocolVersion ? { protocolVersion: message.protocolVersion } : {}), ...(Array.isArray(message.visibleMessageIds) ? { visibleMessageIds: message.visibleMessageIds } : {}) });
         result = { ...(selection && typeof selection === 'object' ? selection : {}), owner: options.owner, source: 'plugin_ipc', readOnly: true, scope: value.scope, engine: { source: 'owner_selection' } };
       }
       else if (action === 'current') {
@@ -58228,12 +59289,12 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     issued.delete(receipt);
     // A release uses the capture ID and also cancels an owner operation that is
     // still running; it never releases an unrelated request's receipt.
-    return send(ids[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
+    return send(allIds[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
   };
   const readerHandler = (message, metadata = {}) => {
     if (disposed || message?.schema !== schema || message.kind !== 'response') return;
     const record = pending.get(message.id);
-    if (!record || metadata.sender !== ids[record.owner] || message.action !== record.action) return;
+    if (!record || metadata.sender !== allIds[record.owner] || message.action !== record.action) return;
     if (!message.error && record.action === 'capture' && message.result?.receipt !== message.id) {
       record.finish(Object.assign(new Error('LIB_READ_RESPONSE_INVALID'), { code: 'LIB_READ_RESPONSE_INVALID' })); return;
     }
@@ -58272,7 +59333,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         action === 'describe' ? (options.describeTimeoutMs || 3000) : (options.timeoutMs || 25000));
       pending.set(id, record); signal?.addEventListener('abort', record.abort, { once: true });
       if (signal?.aborted) { record.abort(); return; }
-      void send(ids[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
+      void send(allIds[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
         .catch(() => record.finish(Object.assign(new Error('LIB_READ_IPC_UNAVAILABLE'), { code: 'LIB_READ_IPC_UNAVAILABLE' })));
     });
   };
@@ -58288,7 +59349,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }));
     if (disposed) fail('LIB_READ_CANCELED');
     // Stable owner order is part of binding identity, independent of RPC order.
-    const ordered = Object.fromEntries(Object.keys(ids).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
+    const ordered = Object.fromEntries(Object.keys(allIds).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
     // Keep each owner's refusal (scope unavailable, boundary changed, IPC unavailable)
     // so diagnostics can tell why an owner is missing. Storage mode is not a reason.
     if (!Object.keys(ordered).length) throw Object.assign(new Error('LIB_READ_PLUGIN_OWNERS_UNAVAILABLE'), { code: 'LIB_READ_PLUGIN_OWNERS_UNAVAILABLE', unavailable });
@@ -58305,7 +59366,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       if (result?.owner !== owner || result.source !== 'plugin_ipc' || result.readOnly !== true || typeof result.content !== 'string'
         || !result.scope || typeof result.scope !== 'object'
         || result.scope.characterId !== scope?.characterId || result.scope.chatId !== scope?.chatId) fail('LIB_READ_RESPONSE_INVALID');
-      return { owner, content: result.content, scope: result.scope, engine: result.engine || null };
+      return {
+        owner,
+        content: result.content,
+        scope: result.scope,
+        engine: result.engine || null,
+        ...(result.storyClock && typeof result.storyClock === 'object' ? { storyClock: result.storyClock } : {}),
+        ...(isValidStructuredMemoryV2(result.structured) ? { structured: result.structured } : {})
+      };
     } catch (error) {
       if (signal?.aborted || /CANCELED/.test(error?.code || '')) throw error;
       if (/IPC_UNAVAILABLE|TIMEOUT|SCOPE_UNAVAILABLE|BOUNDARY_CHANGED|NATIVE_SCOPE_CHANGED|OWNER_UNAVAILABLE|UNIFIED_UNAVAILABLE/.test(error?.code || '')) return { absent: true, code: error.code || 'LIB_READ_OWNER_UNAVAILABLE' };
@@ -58484,6 +59552,15 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }),
     loadSettings,
     saveSettings,
+    getScopeSettingsOverride: loadScopeSettingsOverride,
+    loadEffectiveSettingsForScope,
+    saveScopeSettingsOverride,
+    clearScopeSettingsOverride,
+    rebindCleanRecordsInPlace,
+    pruneTurnWorldlineRetiredRecords,
+    getEmbeddingQueueCircuitState,
+    isEmbeddingQueueCircuitOpen,
+    resetEmbeddingQueueCircuitBreaker,
     saveEmbeddingCredential,
     inspectEmbeddingKeyPersistence,
     discoverOllamaModels,
@@ -58518,6 +59595,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     cleanAndReembedAllRecords,
     listManualEditorRecords,
     deleteManualEditorRecords,
+    setRecordPinned: toggleFlashbackRecordPinned,
     clearRecords,
     retireExternalSources: (scopeOverride = null) => (async () => {
       const scope = scopeOverride?.scopeKey ? scopeOverride : (scopeOverride ? { scopeKey: scopeOverride } : await resolveCurrentScope(false));
@@ -58547,7 +59625,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   publicApi._test.renderFlashbackWorldlineView = renderFlashbackWorldlineView;
   publicApi._test.renderFlashbackSourceEditStatus = renderFlashbackSourceEditStatus;
   publicApi._test.flashbackSourceEditSnapshot = flashbackSourceEditSnapshot;
-  Object.assign(publicApi._test,{flashbackSourceEditDigest,flashbackSourceEditUnits,stripIllustrationOnlyCarriers,confirmFlashbackInitialCaptures,preserveFlashbackCanonicalPairs,flashbackSourceDiff});
+  Object.assign(publicApi._test,{flashbackSourceEditDigest,flashbackSourceEditUnits,stripIllustrationOnlyCarriers,confirmFlashbackInitialCaptures,preserveFlashbackCanonicalPairs,flashbackSourceDiff,quantizeVectorInt8,dequantizeVectorInt8,cosineSimilarityInt8,decodedFlashbackVectorShard,isVectorArray,toPlainVectorArray,toggleRecordPinned:toggleFlashbackRecordPinned});
   publicApi._test.getManualEditorRecordText = getManualEditorRecordText;
   publicApi._test.manualEditorRecordStatus = manualEditorRecordStatus;
   publicApi._test.renderLastRecallPanel = renderLastRecallPanel;
@@ -58684,6 +59762,26 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   publicApi._test.refreshFlashbackAttention = refreshFlashbackAttention;
   publicApi._test.scheduleFlashbackAttentionRefresh = scheduleFlashbackAttentionRefresh;
   publicApi._test.openFlashbackAttention = openFlashbackAttention;
+  publicApi._test.evalLightCbs = evalLightCbs;
+  publicApi._test.runEditProcessRegexScripts = runEditProcessRegexScripts;
+  publicApi._test.collectEditProcessScripts = collectFlashbackEditProcessScripts;
+  publicApi._test.preprocessFlashbackText = preprocessFlashbackText;
+  Object.assign(publicApi._test, {
+    loadScopeSettingsOverride,
+    loadEffectiveSettingsForScope,
+    saveScopeSettingsOverride,
+    clearScopeSettingsOverride,
+    computeFlashbackSparseSettingsDiff,
+    rebindCleanRecordsInPlace,
+    pruneTurnWorldlineRetiredRecords,
+    lightweightRetiredRecordMetadata,
+    prepareFlashbackDirtyShardReuse,
+    dirtyShardRecordsMatch,
+    getEmbeddingQueueCircuitState,
+    isEmbeddingQueueCircuitOpen,
+    recordEmbeddingQueueCircuitFailure,
+    resetEmbeddingQueueCircuitBreaker
+  });
   globalThis.__FlashbackMemory = publicApi;
   globalThis.__VectorRagMemory = publicApi;
 
@@ -59600,7 +60698,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     const portableVectorPayloadDetails = (storageKey, rawPayload, refs = []) => {
       const parsed = typeof rawPayload === 'string' ? tryJsonParse(rawPayload, null) : rawPayload;
       const decoded = decodedFlashbackVectorShard(parsed);
-      if (!parsed || parsed.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || !decoded) {
+      if (!parsed || !FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema) || !decoded) {
         throw new Error(`portable_backup_vector_sidecar_invalid:${storageKey}`);
       }
       const expectedDigest = memorySuiteFlashbackVectorShardDigest(parsed);
@@ -60199,7 +61297,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       }
       let missingVectors = 0;
       const hydrated = (Array.isArray(records) ? records : []).map(record => {
-        const inline = Array.isArray(record?.vector) ? record.vector.map(Number).filter(Number.isFinite) : [];
+        const inline = isVectorArray(record?.vector) ? toPlainVectorArray(record.vector).map(Number).filter(Number.isFinite) : [];
         if (inline.length) {
           return { ...record, vector: inline, vectorRef: null, vectorPayloadMissing: false, vectorPayloadLocal: false, dim: inline.length };
         }

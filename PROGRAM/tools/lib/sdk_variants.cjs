@@ -7,33 +7,35 @@ const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypt
 // 2026-11-12: setServerAccessKey/getServerAccessKeyStatus, so RE:TRACE can reach a remote-access (Docker) server.
 // 2026-11-13: https:// tunnel addresses for other devices, and one re-bootstrap after a server restart in remote mode.
 const managerOnlyConsumerSha256='580c9b547269f536e64912327844c135c68678b0d4856d108dd62e3fd7c75eba';
-// Explicit GRADIA-only read extension; other preserved consumers keep their prior pin.
-// 2026-11-12: /bootstrap sends the saved access key of a remote-access (Docker) server.
-// 2026-11-13: https:// tunnel addresses for other devices, and one re-bootstrap after a server restart in remote mode.
-const gradiaReadOnlyConsumerSha256='30573b9c86174fdf57087ac9f91d9213c7f7ee987c1f47de37b4ddd1563dd86c';
 const STORAGE_VARIANTS=Object.freeze({
  'Flashback_Memory.js':Object.freeze({variant:'core3-standard-flashback',source:'sdk/MemorySuiteStorageClient.flashback.source.js',embedsCompute:false}),
  'HAYAKU_Locator_Continuity.js':Object.freeze({variant:'core3-standard-hayaku',source:'sdk/MemorySuiteStorageClient.source.js',embedsCompute:false}),
  'LIBRA.js':Object.freeze({variant:'libra-control-plane-preroute',source:'sdk/MemorySuiteStorageClient.libra.source.js',embedsCompute:false}),
  'RETRACE.js':Object.freeze({variant:'preserved-manager-only',embeddedSha256:managerOnlyConsumerSha256,embedsCompute:false}),
- 'GRADIA.js':Object.freeze({variant:'preserved-readonly-three-owner',embeddedSha256:gradiaReadOnlyConsumerSha256,embedsCompute:false})
+ 'GRADIA.js':Object.freeze({variant:'plugin-ipc-only',embedsStorageSdk:false,embedsCompute:false})
 });
 const storagePattern=()=>/\/\* LIBRARIAN SYSTEM STORAGE SDK v[^\r\n]+[\s\S]*?\r?\n  return bridge;\r?\n\r?\n};/g;
 const sha=bytes=>crypto.createHash('sha256').update(String(bytes).replace(/\r\n/g,'\n')).digest('hex');
 function extractStorageSdk(text,name){
+ const spec=STORAGE_VARIANTS[name];
  const blocks=[...text.matchAll(storagePattern())];
  const markers=(text.match(/\/\* LIBRARIAN SYSTEM STORAGE SDK v/g)||[]).length;
+ if(spec&&spec.embedsStorageSdk===false){
+  if(blocks.length!==0||markers!==0)throw Error('storage_sdk_unexpected:'+name);
+  return '';
+ }
  if(blocks.length!==1||markers!==1)throw Error('storage_sdk_embed_ambiguous:'+name);
  return blocks[0][0];
 }
 function expectedStorageSdk(programDir,name,text){
  const spec=STORAGE_VARIANTS[name];if(!spec)throw Error('storage_sdk_variant_unknown:'+name);
+ if(spec.embedsStorageSdk===false)return '';
  if(spec.source)return fs.readFileSync(path.join(programDir,spec.source),'utf8').trimEnd();
  const embedded=extractStorageSdk(text,name);
  if(sha(embedded)!==spec.embeddedSha256)throw Error('preserved_storage_sdk_changed:'+name);
  return embedded;
 }
 function storageVariantMetadata(programDir){
- return Object.fromEntries(Object.entries(STORAGE_VARIANTS).map(([name,spec])=>[name,{variant:spec.variant,source:spec.source||null,sha256:spec.source?sha(fs.readFileSync(path.join(programDir,spec.source),'utf8').trimEnd()):spec.embeddedSha256,synchronization:spec.source?'canonical-variant':'verify-preserved-only'}]));
+ return Object.fromEntries(Object.entries(STORAGE_VARIANTS).map(([name,spec])=>[name,{variant:spec.variant,source:spec.source||null,embedsStorageSdk:spec.embedsStorageSdk!==false,sha256:spec.embedsStorageSdk===false?null:spec.source?sha(fs.readFileSync(path.join(programDir,spec.source),'utf8').trimEnd()):spec.embeddedSha256,synchronization:spec.embedsStorageSdk===false?'not-embedded':spec.source?'canonical-variant':'verify-preserved-only'}]));
 }
 module.exports={STORAGE_VARIANTS,extractStorageSdk,expectedStorageSdk,storageVariantMetadata};

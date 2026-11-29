@@ -247,16 +247,16 @@ function unifiedProvider(options = {}) {
 
   await test('N03: source selection never comes from the client schema', () => {
     const plugin = fs.readFileSync(path.join(__dirname, '..', 'plugins', 'GRADIA.js'), 'utf8');
-    assert.ok(plugin.includes("options.readSource === undefined ? 'plugin_ipc' : String(options.readSource)"),
-      'an omitted source defaults to plugin IPC');
+    assert.ok(plugin.includes("readSource = 'plugin_ipc'"),
+      'connection state defaults to plugin IPC');
     assert.ok(plugin.includes("String(binding.readSource || 'plugin_ipc')"),
       'the response consumer defaults to plugin IPC');
     assert.ok(!plugin.includes("client.schema)\n            ? 'unified_engine'"),
       'the client schema must not select the response architecture');
     const binding = plugin.slice(plugin.indexOf('libReadBinding = Object.freeze({ client, scope'));
     assert.ok(binding.slice(0, 200).includes('readSource'), 'the binding records the effective source, not the requested one');
-    assert.ok(plugin.includes("String(read?.source || 'server_logical_read') !== readSource"),
-      'the answered source is still compared with the required one');
+    assert.ok(plugin.includes("if (readSource !== 'plugin_ipc') fail('LIB_READ_SOURCE_UNSUPPORTED')"),
+      'the response consumer enforces plugin_ipc exclusively');
   });
 
   console.log(JSON.stringify({ suite: 'libra_gradia_unified_read_source', passed: results.length, tests: results }));

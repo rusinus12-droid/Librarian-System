@@ -354,9 +354,43 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
   const axisFor = domain => ({ character: 'characters', characters: 'characters', relationship: 'relationships', relationships: 'relationships',
     world: 'world', narrative: 'narrative', event: 'narrative', chronology: 'narrative' })[domain] || 'narrative';
 
-  const stateRows = head => {
+  const TRANSIENT_HOOK_RE = /(?:잠시|잠깐|대기|기다림|기다리|신호|따라가|따라오|선택지|직후|곧바로|방금|wait(?:ing)?\s+for|signal|follow\s+(?:him|her|them)|immediate\s+choice)/i;
+  const DURABLE_HOOK_RE = /(?:약속|계약|맹세|비밀|단서|마감|시험|임무|퀘스트|복수|수사|의뢰|목표|위협|저주|promise|contract|vow|secret|clue|deadline|exam|quest|mission|oath)/i;
+
+  const isStaleTransientHook = (entity, head) => {
+    const label = [entity?.title, entity?.summary, entity?.description, entity?.text].filter(Boolean).join(' ');
+    if (!label || !TRANSIENT_HOOK_RE.test(label) || DURABLE_HOOK_RE.test(label)) return false;
+    const throughTurn = Number(head?.throughTurn || 0);
+    const refTurn = Number(entity?.lastTurn || entity?.firstTurn || entity?.evidence?.turn || 0);
+    return throughTurn > 0 && refTurn > 0 && (throughTurn - refTurn) >= 3;
+  };
+
+  const computeStoryClockDecay = (rowTurn, storyClock) => {
+    if (!storyClock || typeof storyClock !== 'object') return 0;
+    const curTurn = Number(storyClock.currentTurn);
+    if (!Number.isFinite(curTurn)) return 0;
+    const t = Number(rowTurn || 0);
+    const turnGap = Math.max(0, curTurn - (Number.isFinite(t) ? t : 0));
+    const orderScore = 1 / Math.sqrt(1 + turnGap / 120);
+    const curDay = Number(storyClock.currentStoryDay);
+    const mapObj = storyClock.daysByTurn;
+    const rowDayRaw = mapObj instanceof Map ? mapObj.get(t) : (mapObj && typeof mapObj === 'object' ? mapObj[t] : undefined);
+    const rowDay = Number(rowDayRaw);
+    if (Number.isFinite(curDay) && Number.isFinite(rowDay)) {
+      const dayGap = Math.max(0, curDay - rowDay);
+      const storyScore = 1 / Math.sqrt(1 + dayGap / 15);
+      return 0.8 * storyScore + 0.2 * orderScore;
+    }
+    return orderScore;
+  };
+
+  const stateRows = (head, options = {}) => {
     const rows = [];
     if (!head) return rows;
+    const includeClosed = options?.includeClosed === true;
+    const closedLifecycleIds = includeClosed
+      ? new Set()
+      : new Set(array(head.narrative?.closedThreads).map(t => t?.lifecycleId || t?.id).filter(Boolean));
     const names = new Map(axes.slice(0, 3).flatMap(axis => array(head[axis])).filter(row => row.id && row.name).map(row => [row.id, row.name]));
     const display = value => Array.isArray(value) ? value.map(display) : value && typeof value === 'object'
       ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, display(item)])) : names.get(value) || value;
@@ -379,6 +413,18 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
       : Array.isArray(value) ? value.some(unresolved) : value && typeof value === 'object' ? Object.values(value).some(unresolved) : false;
     const add = (axis, entity, index, parentGroup = '') => {
       if (!entity || typeof entity !== 'object') return;
+      if (!includeClosed && axis === 'narrative') {
+        const entityStatus = String(entity.status || '').toLowerCase();
+        if (parentGroup === 'locks' && (entityStatus === 'released' || entityStatus === 'resolved' || entityStatus === 'closed')) return;
+        if (parentGroup === 'threads') {
+          if (entity.lifecycleId && closedLifecycleIds.has(entity.lifecycleId)) return;
+          if ((entityStatus === 'resolved' || entityStatus === 'closed')
+            && (options?.pruneResolvedHooks === true || (Number(head.throughTurn || 0) > 0 && Number(entity.resolvedTurn || 0) > 0 && (Number(head.throughTurn) - Number(entity.resolvedTurn)) >= 3))) {
+            return;
+          }
+          if (isStaleTransientHook(entity, head)) return;
+        }
+      }
       const name = String(entity.name || entity.label || entity.title || names.get(entity.subjectId) || labels[axis])
         + (axis === 'relationships' && entity.targetId ? ' → ' + (names.get(entity.targetId) || '대상') : '');
       const values = entity.state && typeof entity.state === 'object' ? entity.state : entity;
@@ -411,6 +457,7 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
     if (head.narrative) {
       for (const [field, value] of Object.entries(head.narrative)) {
         if (metadata.has(field)) continue;
+        if (!includeClosed && (field === 'closedThreads' || field === 'resolvedArcs')) continue;
         if (Array.isArray(value)) value.forEach((entity, index) => add('narrative', typeof entity === 'object' ? entity : { [field]: entity }, field + index, field));
         else if (typeof value === 'string' && !/^(schema|status|updatedAt|worldlineId)$/.test(field)) add('narrative', { [field]: value }, field, field);
       }
@@ -421,10 +468,11 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
   // `scene` is an optional second, weighted query ({ query, weight, semanticScores }). The two
   // queries' matching refs are fused by weighted reciprocal rank; refs that match neither keep
   // the current query's order after them. Without a scene the ranking is the single-query one.
-  const rankCatalog = (refs, query, state = [], limit = 16, { entities = [], semanticScores = new Map(), scene = null } = {}) => {
+  const rankCatalog = (refs, query, state = [], limit = 16, { entities = [], semanticScores = new Map(), scene = null, storyClock = null } = {}) => {
     const evidenceIds = new Set(state.map(row => row.evidence?.memoryId).filter(Boolean));
     const refList = array(refs);
     if (!refList.length) return [];
+    const decayWeight = storyClock ? Math.min(0.25, Math.max(0, Number(storyClock.weight ?? 0.08))) : 0;
     const rankRows = (queryValue, semanticMap) => {
       const q = normalize(queryValue).trim();
       const qWords = q ? tokens(q) : [];
@@ -448,11 +496,12 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
         const anchorVal = isAnchor ? (!q || hasQueryMatch ? 1.0 : 0.25) : 0;
         const anchorBonus = isAnchor ? (!q || hasQueryMatch ? 1.2 : 0.35) : 0;
         const base = anchorBonus + (q ? scorePrecomputed(doc, refGrams, q, qWords, qGrams) : 0) + identityVal + 4 * semanticVal;
+        const decaySignal = (storyClock && base > 0) ? computeStoryClockDecay(ref.turnRange?.end || ref.turnRange?.start, storyClock) : 0;
         return {
           ref,
           ordinal,
-          score: base,
-          signals: { anchor: anchorVal, exact: exactVal, charNgram: ngramVal, bm25: bm25Val, identity: identityVal, semantic: semanticVal }
+          score: base + decayWeight * decaySignal,
+          signals: { anchor: anchorVal, exact: exactVal, charNgram: ngramVal, bm25: bm25Val, identity: identityVal, semantic: semanticVal, ...(storyClock ? { storyClockDecay: decaySignal } : {}) }
         };
       });
       const fused = q ? sparseRrfFusion(scored, ['anchor', 'exact', 'charNgram', 'bm25', 'identity', 'semantic'], 60, 0.25) : scored;
@@ -505,10 +554,11 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
       peerStateActive: peerActive,
       stateShareOfEvidence };
   };
-  const select = ({ rows = [], query = '', maxCharacters = 8000, maxItems = 24, minimumPerAxis = 2, plan = null, entities = [], scene = null } = {}) => {
+  const select = ({ rows = [], query = '', maxCharacters = 8000, maxItems = 24, minimumPerAxis = 2, plan = null, entities = [], scene = null, storyClock = null } = {}) => {
     if (!Number.isSafeInteger(maxCharacters) || maxCharacters < 32 || maxCharacters > 100000
       || !Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > 256
       || !Number.isSafeInteger(minimumPerAxis) || minimumPerAxis < 0 || minimumPerAxis > 16) throw Error('LIBRA_STATE_POLICY_INVALID');
+    const selectDecayWeight = storyClock ? Math.min(0.25, Math.max(0, Number(storyClock.weight ?? 0.08))) : 0;
 
     const validRows = array(rows).filter(row => row?.id && row.text && axes.includes(row.axis)
       && ['lens','canonical','micro','state'].includes(row.family));
@@ -580,11 +630,12 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
       const relevant = !q || (!entityMismatch && (identityVal > 0 || linkedVal > 0 || semanticVal > 0 || strongLexical || sceneStrong));
       const anchorVal = relevant ? (row.family === 'state' ? (directQueryMatch ? 1.0 : 0.45) : ((array(row.evidenceKeys).length || row.evidence) ? 0.75 : 0.4)) : 0;
       const baseScore = (q ? scorePrecomputed(doc, dGrams, q, qWords, qScoreGrams) : 0) + (row.family === 'state' && relevant && directQueryMatch ? 0.35 : 0) + 0.5 * identityVal + 0.5 * linkedVal + 0.5 * linkedCausal + sceneBonus + 4 * semanticVal;
-      const rawScore = entityMismatch ? baseScore * 0.15 : baseScore;
+      const decaySignal = (storyClock && relevant && !entityMismatch && (baseScore > 0 || !q)) ? computeStoryClockDecay(row.turn, storyClock) : 0;
+      const rawScore = entityMismatch ? baseScore * 0.15 : (baseScore + selectDecayWeight * decaySignal);
       return {
         ...row,
         score: rawScore,
-        signals: { bm25: bm25Val, charNgram: ngramVal, exact: exactVal, anchor: anchorVal, identity: identityVal, linked: linkedVal, linkedCausal, scene: sceneBonus, semantic: semanticVal, directQueryMatch, relevant, entityMismatch }
+        signals: { bm25: bm25Val, charNgram: ngramVal, exact: exactVal, anchor: anchorVal, identity: identityVal, linked: linkedVal, linkedCausal, scene: sceneBonus, semantic: semanticVal, ...(storyClock ? { storyClockDecay: decaySignal } : {}), directQueryMatch, relevant, entityMismatch }
       };
     });
 
@@ -773,6 +824,6 @@ module.exports = function createLibraStateMemoryEngine({ fingerprint, tokenizer 
     axes, labels, allocationPlan, tokens, charNgrams, exactSignal, charNgramSignal, bm25Score, score,
     termFrequency, queryTerms, buildCorpus, bm25fScore, entityTable, mentionedEntities, identitySignal, classifyAxis, rankMicroTurns,
     sparseRrfFusion, extractCanonicalSearchMetadata, upgradeCanonicalManifestSearchMetadata,
-    axisFor, stateRows, rankCatalog, select, fuseRankedLists
+    axisFor, stateRows, rankCatalog, select, fuseRankedLists, computeStoryClockDecay, isStaleTransientHook
   });
 };

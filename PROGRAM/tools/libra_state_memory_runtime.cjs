@@ -86,8 +86,9 @@ module.exports = function createLibraStateMemoryRuntime({ engine, capture, finge
     const relevantAnchors = queryText
       ? anchors.items.filter(row => row.signals?.relevant !== false && row.signals?.entityMismatch !== true)
       : anchors.items;
+    const storyClock = options.storyClock || frame.storyClock || null;
     const refs = engine.rankCatalog(eligibleRefs, queryText, relevantAnchors,
-      plan.canonicalCandidates, { entities, semanticScores: semantic.scores,
+      plan.canonicalCandidates, { entities, semanticScores: semantic.scores, storyClock,
         scene: scene ? { query: scene.text, weight: scene.weight, semanticScores: semantic.sceneScores || new Map() } : null });
     const evidenceTurns = relevantAnchors.map(row => Number(row.evidence?.turn || row.evidence?.turnRange?.end || 0)).filter(Boolean);
     const loaded = [], failures = []; let payloadBytes = 0, payloadLimited = false;
@@ -127,7 +128,7 @@ module.exports = function createLibraStateMemoryRuntime({ engine, capture, finge
     }
     const rows = [...stateRows, ...loaded.flatMap(item => item.rows)];
     const selected = engine.select({ rows, query: queryText, scene, maxCharacters, maxItems, entities,
-      minimumPerAxis: frame.settings.stateMinimumPerAxis ?? 2, plan });
+      minimumPerAxis: frame.settings.stateMinimumPerAxis ?? 2, plan, storyClock });
     const latestTurn = frame.turns.at(-1) || 0;
     const turnLag = stateAsOfTurn != null ? Math.max(0, latestTurn - Number(stateAsOfTurn)) : null;
     const toPublic = item => ({ id: item.id, nodeId: item.id, axis: item.axis, family: item.family,
@@ -321,7 +322,7 @@ module.exports = function createLibraStateMemoryRuntime({ engine, capture, finge
             .map(row => row.reason).filter(Boolean))] } : {}) }])) },
       guiSearch: { sourceKeys: loaded.filter(item => item.rows.some(row => engine.score(row.text, queryText) > 0 || row.semanticScore > 0)).map(item => item.key), complete,
         stopReason: complete ? '' : 'candidate_budget' } };
-    authorityStore.set(result, { validatePacket, release, displayRows: publicItems.map(item => {
+    authorityStore.set(result, { validatePacket, release, macroArcSource: { head: frame.head || null, refs: frame.refs || [] }, displayRows: publicItems.map(item => {
       const raw = rawById.get(item.id);
       return {
         ...item,
