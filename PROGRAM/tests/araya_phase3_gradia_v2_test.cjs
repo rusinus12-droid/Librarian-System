@@ -257,6 +257,9 @@ test('Phase 3 Test 2: Real LIBRA, HAYAKU, and Flashback emit valid structured-me
   assert.equal(fbRes.structured.owner, 'flashback');
   assert.ok(fbRes.structured.rawEpisodes.some(ep => ep.pinned === true && ep.text.includes('FLASHBACK_STRUCTURED_PINNED')), 'Flashback preserves pinned flag in structured rawEpisodes');
   assert.ok(fbRes.content.includes('FLASHBACK_STRUCTURED_PINNED'), 'Flashback keeps legacy content');
+  assert.ok(Array.isArray(libRes.structured.interpretationRules) && libRes.structured.interpretationRules.some(r => /directional/i.test(r)), 'LIBRA emits interpretationRules');
+  assert.ok(Array.isArray(hayRes.structured.interpretationRules) && hayRes.structured.interpretationRules.some(r => /automatically known/i.test(r)), 'HAYAKU emits interpretationRules');
+  assert.ok(Array.isArray(fbRes.structured.interpretationRules) && fbRes.structured.interpretationRules.some(r => /quotation or excerpt/i.test(r)), 'Flashback emits interpretationRules');
 });
 
 test('Phase 3 Test 3: Plaintext <EXTERNAL_MEMORY> merger, token savings, tag safety, visible dedup, key supersedence, progressive packing, and clock/arc recovery', async () => {

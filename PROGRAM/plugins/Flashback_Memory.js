@@ -46861,7 +46861,13 @@ const MemorySuiteHealthRecovery = (() => {
           storyArcs: [],
           axisItems,
           rawEpisodes,
-          lensNotes: []
+          lensNotes: [],
+          ...((axisItems.length || rawEpisodes.length) ? {
+            interpretationRules: [
+              'A quotation or excerpt establishes what was said or occurred at its own time, not necessarily its truth or present state; questions, requests, and plans are expressions, not completed outcomes.',
+              'Historical truth alone establishes neither present relevance nor shared character knowledge; preserve established boundaries, refusals, and consequences without inferring consent.'
+            ]
+          } : {})
         };
       }
       return { content, ...(structured ? { structured } : {}) };

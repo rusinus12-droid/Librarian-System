@@ -1,7 +1,7 @@
 {
   "schema": "memory-suite.program-package.v1",
   "packageVersion": "1.6.0",
-  "generatedAt": "2026-11-30T09:39:53.605Z",
+  "generatedAt": "2026-11-30T13:33:39.171Z",
   "server": {
     "version": "1.6.0",
     "protocol": {
@@ -4340,24 +4340,24 @@
       "bytes": 4851
     },
     "plugins/Flashback_Memory.js": {
-      "sha256": "f5e361164bc8c8750ed95de93f15e04becbd60a4c837c96180930d6f0792a3ec",
-      "bytes": 4162336
+      "sha256": "5f7c0075a88fab3f73b453300b9566565dcac37b1b20c2a8eeb96a66d3972aea",
+      "bytes": 4162870
     },
     "plugins/GRADIA.js": {
-      "sha256": "77127afcabe239d5aef5288f1bd13ca2192abdeefeff8338b19eaa4005f04d8c",
-      "bytes": 4175702
+      "sha256": "bf7e5a40d4fe49d491e9ef8d6e61faaabcae63dfa9e8a8989d0d496850230a7d",
+      "bytes": 4178698
     },
     "plugins/HAYAKU_Locator_Continuity.js": {
-      "sha256": "6844a5ae008d45b83d9a1c1c40c278756f0b2c07ff75def80e03b3b47e8ba30c",
-      "bytes": 4600231
+      "sha256": "359008791c00efb20c10667fcf59f31e6d819766c2cb7697849b0323f2e31c1f",
+      "bytes": 4587726
     },
     "plugins/LIA_Persona_Linker.js": {
       "sha256": "b2873e0f7133b5323d2077418109d6c0832ae13003f17233dcb482f2ddaa25c7",
       "bytes": 831612
     },
     "plugins/LIBRA.js": {
-      "sha256": "a80cdf9a92be819022e4491e363d1cd67a43ff985fe0bde3d73bdf2aefeea418",
-      "bytes": 7195122
+      "sha256": "8240203768753224e2d6f45a387705cb7cd2717667837599a20b3d9071bf3c78",
+      "bytes": 7196793
     },
     "plugins/RETRACE.js": {
       "sha256": "874361964a29d177fc3b78f4557a5c11019e6c9932533793974cb6c5bcba11e2",
@@ -4736,8 +4736,8 @@
       "bytes": 22136
     },
     "tests/araya_phase3_gradia_v2_test.cjs": {
-      "sha256": "214d4e176350f9084589fcc0995884e141f9b8530b6312463d5f06040e9d4a1f",
-      "bytes": 34876
+      "sha256": "35d0e2ba2563e444393e5340fa15002eee9eee59c8c1c1d14d6e739d4ec5d054",
+      "bytes": 35427
     },
     "tests/araya_phase4_gui_controls_test.cjs": {
       "sha256": "f55f7b9e7babae7eb0585cfe6a1eed9e7ad7bc18dbf0e45469276934a0384eb1",
@@ -6972,8 +6972,8 @@
       "bytes": 8345
     },
     "tests/gradia_risuai_three_owner_read_session_acceptance_test.cjs": {
-      "sha256": "e9cc4e35af8fb5600bece01dea6bc9c007b129c00b2c9f1e2c7fbd38fdc9c440",
-      "bytes": 42412
+      "sha256": "25d7d25949e2ddd319a641861a319676f4b1d785e2c377d00a0f3862333339fd",
+      "bytes": 43563
     },
     "tests/gradia_route_memory_owner_toggle_test.cjs": {
       "sha256": "01317966a96b33500b3606d5e7f0acef4903eb460f0c9ba13d1d86cab3aba397",
@@ -7400,8 +7400,8 @@
       "bytes": 16333
     },
     "tests/hayaku_araya_pull_autosync_and_llm_mode_test.cjs": {
-      "sha256": "fb782655486a03f15d54de563924fc0f80bbcf5bfec1d9d83bcb6debdda92617",
-      "bytes": 11080
+      "sha256": "a2fca08044e597f9c798fb0b190fe5734897cd4d6eb332abebbe2ef14e1b63aa",
+      "bytes": 13236
     },
     "tests/hayaku_archive_coverage_runtime_test.cjs": {
       "sha256": "021f53d8f8282ab89cadc2a5aa25a179d04549a22017f5ddfb8fbbd7bd3a1deb",
@@ -7416,8 +7416,8 @@
       "bytes": 4966
     },
     "tests/hayaku_bare_packet_conceal_test.cjs": {
-      "sha256": "b1a9bc9bf6635f36f51020c5eb9c6cd5cf4e3e1f11d33908dc9e76c3367bcf8a",
-      "bytes": 1794
+      "sha256": "dc5960e27053f1984ecb83fdf423578fff37d2e5943fd3a4aa01959d518f7dc7",
+      "bytes": 1823
     },
     "tests/hayaku_before_request_source_preservation_runtime_test.cjs": {
       "sha256": "31ab71ed4a79ac6a627153bf8ad436439e0381d8f407fedb125fe9fb5bf231b2",
@@ -7476,8 +7476,8 @@
       "bytes": 2759
     },
     "tests/hayaku_continuity_and_recovery_improvements_test.cjs": {
-      "sha256": "c15b8455608f68c5bc35e80dd07d2c7582f2ae86ce2d95135ec988701f08b4b7",
-      "bytes": 20157
+      "sha256": "ff2341bf34a8d9c100e9ab3ce1189ef9f872ba3a4174e87d282d9f91f9f733c4",
+      "bytes": 23428
     },
     "tests/hayaku_control_desk_runtime_test.cjs": {
       "sha256": "080cece77f3fc8facf23ebe6bb68991fabbe38f874c9c117148313435d4d3f76",
@@ -7568,8 +7568,8 @@
       "bytes": 3909
     },
     "tests/hayaku_fast_flat_analysis_pipeline_test.cjs": {
-      "sha256": "0f1e6649dc317ee216f2dec8bdba9a53a757c767973855a1d3f1b584d0b3130d",
-      "bytes": 13942
+      "sha256": "eacebfc1c56f142832cbb8465bb6fbe1efb73872773f4ca4c66c6114ba3591e2",
+      "bytes": 15802
     },
     "tests/hayaku_feature_parity_test.cjs": {
       "sha256": "3dd8ec10a33c858647f71732e9a93cd83b5b97cfdfd4c20b7631c185524f6fa2",
@@ -7700,8 +7700,8 @@
       "bytes": 2694
     },
     "tests/hayaku_missed_after_request_canonical_packet_test.cjs": {
-      "sha256": "4c32e72ea04acb47a6a096c8617e4e32fa0101c5fec9d91d378a577e6081482b",
-      "bytes": 6260
+      "sha256": "68e4448cff8707244f73d62815277a8d3392289e988aa671f0a74c8ff89be5ec",
+      "bytes": 6376
     },
     "tests/hayaku_mobile_gui_fit_browser_test.cjs": {
       "sha256": "aa9f5add68f646789bc3a092cc8a29971b908259383103d845f702ceef4f8174",
@@ -7924,8 +7924,8 @@
       "bytes": 3975
     },
     "tests/hayaku_recovery_worldline_binding_and_schema_test.cjs": {
-      "sha256": "61b41c482366019414c145e4c8c2dd306d9c9664905da6cfa70eb2f1fd5e25fc",
-      "bytes": 20407
+      "sha256": "b7aff06f5af41b7e95ceb772147849ead66d57de5583129909902d3ee3769817",
+      "bytes": 20456
     },
     "tests/hayaku_registered_search_frontier_runtime_test.cjs": {
       "sha256": "4f034c8b2c8579ebae960f3aac25e15cb1948ca153f261c8c12645294e0fc28b",

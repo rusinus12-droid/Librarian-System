@@ -9,6 +9,37 @@ const {
   waitFor
 } = require('./fixtures/hayaku_runtime_harness.cjs');
 
+const canonicalEnvelope = ({ packetType = 'current_snapshot', summary }) => {
+  const packet = createValidPacket({ turn: 2, subject: 'Alice', summary });
+  packet.meta.packet_type = packetType;
+  packet.meta.turn_anchor = summary;
+  packet.meta.summary_memory = {
+    summary,
+    recallAnchors: ['Alice', 'Conservatory'],
+    recallAliases: { en: [summary] },
+    canonicalAnchors: ['person:Alice'],
+    mentionedEntityNames: ['Alice'],
+    directEvidenceSnippets: [summary],
+    related_refs: [],
+    confidence: 0.85
+  };
+  packet.entity = { characters: [{ name: 'Alice', current_state: summary }], relations: [], pov_memories: [], secrets: [] };
+  packet.world = { location: 'Conservatory', time: 'Evening', scene: 'conservatory', weather: '', active_events: [{ summary }], historical_events: [], world_rules: [], offscreen_threads: [], factions: [], regions: [] };
+  packet.narrative = { scene_phase: 'active', current_arc: '', pacing: 'steady', conflict_traces: [], scene_deltas: [{ summary }], theme_motifs: [], critical_dialogue: [] };
+  packet.planner = { continuity_locks: [], do_not_resolve_yet: [], consequence_ledger: [], payoff_tracker: [], open_invitations: [] };
+  packet.importance = { overall: 0.72, reason: [summary] };
+  return JSON.stringify({
+    schema: 'hayaku.native_repair_output.v1',
+    packet,
+    grounding: [
+      { path: 'meta.summary_memory.summary', source: 'target', evidence: [summary] },
+      { path: 'entity.characters[0]', source: 'target', evidence: [summary] },
+      { path: 'world.active_events[0]', source: 'target', evidence: [summary] },
+      { path: 'narrative.scene_deltas[0]', source: 'target', evidence: [summary] }
+    ]
+  });
+};
+
 const user = (id, data) => ({ role: 'user', chatId: id, id, data, time: Date.now() });
 const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time: Date.now() });
 
@@ -132,7 +163,10 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
   // --------------------------------------------------------------------------
   {
     const store = createStore();
+    // Turn 1 already holds a packet, so the chat is initialized: AutoSync may fill the turns after it.
     const msgs = [
+      user('p3-u0', 'Open the conservatory.'),
+      assistant('p3-a0', hiddenPacketMessage('Alice opened the conservatory door.', createValidPacket({ turn: 1, subject: 'Alice', summary: 'Alice opened the conservatory door.' }))),
       user('p3-u1', 'Light the lamp.'),
       assistant('p3-a1', 'Alice lit the brass lamp in the conservatory.'),
       user('p3-u2', 'Check the desk.'),
@@ -180,24 +214,26 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
       }
       assert.deepEqual(observedModes, ['translate', 'memory', 'emotion', 'model', 'my_custom_aux', 'otherAx']);
 
-      // Run AutoSync in 'memory' mode -> analyzes both pending turns asynchronously into V2 ready records
+      // Run AutoSync in 'memory' mode -> analyzes both pending turns after the first memory into V2 ready records
       await h.hayaku.settingsControl.apply({ hayaku_llm_mode: 'memory' });
       const callModes = [];
+      let syncCallIndex = 0;
+      const syncSummaries = [
+        'Alice found a sealed letter signed V.',
+        'Alice lit the brass lamp in the conservatory.'
+      ];
       h.setLlmResponder(async req => {
         callModes.push(req?.mode);
+        const idx = syncCallIndex++;
+        const summary = syncSummaries[idx] || syncSummaries[0];
         return {
           type: 'success',
-          result: [
-            'S: Alice investigated the conservatory.',
-            'LOC: Conservatory | TIME: Evening',
-            'CHAR: Alice | Conservatory | checked the brass lamp and sealed letter',
-            'EVENT: Sealed letter signed V discovered'
-          ].join('\n')
+          result: canonicalEnvelope({ packetType: idx === 0 ? 'current_snapshot' : 'recovery_snapshot', summary })
         };
       });
       const autoRes = await h.hayaku.syncNow({ skipLiveRecheck: true });
       assert.equal(autoRes.ok, true);
-      assert.equal(autoRes.readyCount, 2, 'AutoSync backfills both pending turns up to autoSyncMaxTurns');
+      assert.equal(autoRes.readyCount, 3, 'AutoSync keeps turn 1 and backfills both pending turns after it up to autoSyncMaxTurns');
       assert.equal(autoRes.pendingCount, 0);
       assert.deepEqual(callModes, ['memory', 'memory']);
 

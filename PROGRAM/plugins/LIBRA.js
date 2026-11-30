@@ -75784,6 +75784,13 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
                 const rawEpisodes = [];
                 const lensNotes = [];
                 const lensInjected = asArray(selection.lensRecall?.injectedItems);
+                // Same section rule as the classic block: with State selected, canonical and
+                // Micro rows newer than stateAsOfTurn are RECENT CHANGES; the rest are earlier moments.
+                const stateAsOfTurn = selection.bundle?.pointInTime?.stateAsOfTurn;
+                const hasStateItems = bundleItems.some(item => item?.family === 'state');
+                const newerThanState = item => hasStateItems && stateAsOfTurn != null && Number(item?.turn || 0) > Number(stateAsOfTurn);
+                const evidenceSection = item => item.family === 'state' ? 'current_state'
+                  : newerThanState(item) ? 'recent_change' : item.family === 'micro' || item.semanticRole === 'source_only' ? 'scene_detail' : 'history';
                 for (const item of bundleItems) {
                   if (!item) continue;
                   const itemText = cleanClassicEvidencePrompt(string(item.text || '')).trim();
@@ -75805,11 +75812,15 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
                       turn: Number(item.turn || 0) || 0,
                       score: Number(item.score || 0) || 0,
                       sourceKey: string(item.sourceKey || ''),
+                      section: evidenceSection(item),
                       owner: 'libra'
                     });
                   } else {
                     const axis = axisMap[item.axis] || 'W';
-                    const keyRaw = itemText.split(' — ')[0] || item.nodeId || item.id || '';
+                    // GRADIA keeps one line per axis+key. LIBRA already resolved each State slot,
+                    // so the key is the node id: an entity name would merge its other attributes
+                    // (location and knowledge, owner and holder) into one line.
+                    const keyRaw = item.id || item.nodeId || itemText;
                     axisItems.push({
                       id: string(item.id || item.nodeId || ''),
                       axis,
@@ -75817,6 +75828,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
                       text: itemText,
                       turn: Number(item.turn || 0) || 0,
                       score: Number(item.score || 0) || 0,
+                      section: evidenceSection(item),
                       ...(item.stateStatus ? { stateStatus: string(item.stateStatus) } : {}),
                       ...(item.family ? { family: string(item.family) } : {}),
                       ...(item.semanticRole ? { semanticRole: string(item.semanticRole) } : {}),
@@ -75859,7 +75871,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
                   axisItems,
                   rawEpisodes,
                   lensNotes,
-                  ...(lensNotes.length ? { lensPrecedenceNotice: 'Lens notes are non-canonical reference memos; they never override CURRENT STATE or recorded facts.' } : {})
+                  ...(lensNotes.length ? { lensPrecedenceNotice: 'Lens notes are non-canonical reference memos; they never override CURRENT STATE or recorded facts.' } : {}),
+                  ...((axisItems.length || rawEpisodes.length || storyArcs.length) ? {
+                    interpretationRules: [
+                      'Relationships are directional (A→B never proves B→A); knowledge, emotions, and goals belong only to the named character.',
+                      'Later lines within a section supersede earlier ones; last_known is unconfirmed while pending.',
+                      'Current user input and visible dialogue take priority; leave silent details open.'
+                    ]
+                  } : {})
                 };
               }
               return { content: block, ...(block && storyClock ? { storyClock } : {}), ...(structured ? { structured } : {}) };

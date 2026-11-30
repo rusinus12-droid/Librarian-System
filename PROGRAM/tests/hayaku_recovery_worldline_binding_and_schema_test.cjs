@@ -79,14 +79,14 @@ const canonicalEnvelope = ({ packetType = 'current_snapshot', summary, targetQuo
     }
   }
 
-  // 2. runHayakuAutoSync binds recovered turns, emits recovery_snapshot for historical turns, uses canonical JSON prompt, and admits full recallAliases/canonicalAnchors
+  // 2. runHayakuAutoSync binds recovered turns, emits recovery_snapshot for historical turns after the first memory, uses canonical JSON prompt, and admits full recallAliases/canonicalAnchors
   {
     const store = createStore();
     const msgs = [
-      user('as-u1', 'Enter the hall.'),
-      assistant('as-a1', 'Alice stepped into the lantern hall.'),
-      user('as-u2', 'Read the scroll.'),
-      assistant('as-a2', hiddenPacketMessage('Alice read the wax-sealed scroll.', createValidPacket({ turn: 2, subject: 'Alice', summary: 'Alice read the wax-sealed scroll.' }))),
+      user('as-u1', 'Read the scroll.'),
+      assistant('as-a1', hiddenPacketMessage('Alice read the wax-sealed scroll.', createValidPacket({ turn: 1, subject: 'Alice', summary: 'Alice read the wax-sealed scroll.' }))),
+      user('as-u2', 'Enter the hall.'),
+      assistant('as-a2', 'Alice stepped into the lantern hall.'),
       user('as-u3', 'Ring the bell.'),
       assistant('as-a3', 'Alice rang the silver bell in the tower.')
     ];
@@ -133,17 +133,17 @@ const canonicalEnvelope = ({ packetType = 'current_snapshot', summary, targetQuo
       assert.equal(syncRes.ok, true);
       assert.equal(syncRes.readyCount, 3);
       assert.equal(syncRes.pendingCount, 0);
-      assert.equal(seenRequests.length, 2, 'T1 (historical missing) and T3 (latest missing) analyzed');
+      assert.equal(seenRequests.length, 2, 'T2 (historical missing after the first memory T1) and T3 (latest missing) analyzed');
       for (const req of seenRequests) {
         assert.match(req.messages[0].content, /\[HAYAKU CANONICAL PACKET AUTHORING CONTRACT\]/);
         assert.match(req.messages[0].content, /recallAliases/);
       }
 
       const ledger = await t.loadStorageLedger(await t.currentChatScope(), { force: true });
-      const rec1 = ledger.records.find(r => Number(r.targetPairIndex) === 1 && r.recordState === 'active');
+      const rec1 = ledger.records.find(r => Number(r.targetPairIndex) === 2 && r.recordState === 'active');
       const rec3 = ledger.records.find(r => Number(r.targetPairIndex) === 3 && r.recordState === 'active');
       assert.ok(rec1 && rec3);
-      assert.equal(rec1.packetType, 'recovery_snapshot', 'historical missing T1 must be recovery_snapshot, not current_snapshot');
+      assert.equal(rec1.packetType, 'recovery_snapshot', 'historical missing T2 must be recovery_snapshot, not current_snapshot');
       assert.equal(rec3.packetType, 'current_snapshot', 'latest T3 must be current_snapshot');
       assert.ok(rec1.ownerTurnNodeId && rec3.ownerTurnNodeId, 'both recovered records are bound to active worldline nodes');
       assert.ok(rec1.boundAt > 0 && rec3.boundAt > 0, 'both have boundAt');
@@ -155,12 +155,12 @@ const canonicalEnvelope = ({ packetType = 'current_snapshot', summary, targetQuo
       assert.notEqual(parsed1.meta?.analysis_wire_format, 'hayaku_fast_flat_v1');
 
       const auditVis = t.viewerAuditCopyVisibility(ledger.records, ledger);
-      assert.equal(auditVis.hiddenIds.has(rec1.recordId), false, 'T1 must not be hidden in audit');
+      assert.equal(auditVis.hiddenIds.has(rec1.recordId), false, 'T2 must not be hidden in audit');
       assert.equal(auditVis.hiddenIds.has(rec3.recordId), false, 'T3 must not be hidden in audit');
 
       const snapshot = t.authoritativeChatSnapshot(msgs, await t.currentChatScope());
       const reqPkts = t.storagePacketsForRequest(ledger.records, snapshot, null, ledger.scopeKey);
-      const pkt1 = reqPkts.find(p => Number(p.targetPairIndex) === 1);
+      const pkt1 = reqPkts.find(p => Number(p.targetPairIndex) === 2);
       assert.equal(pkt1?.recoveryTargetBound, true, 'pull_auto_sync recovery_snapshot is recognized as recoveryTargetBound');
     } finally {
       await h.dispose();

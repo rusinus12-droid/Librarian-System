@@ -48,79 +48,48 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
     }
   }
 
-  // 2. Korean & English flat-line single-turn parsing, local quote & name verification
+  // 2. Fast-flat parser & constants removed; flat non-JSON output is rejected
   {
-    const runtime = await createHayakuRuntime({ messages: [] });
+    const runtime = await createHayakuRuntime({
+      autoRepair: false,
+      messages: [
+        user('ff-u0', 'Step in.'),
+        assistant('ff-a0', hiddenPacketMessage('Alice stepped in.', createValidPacket({ turn: 1 }))),
+        user('ff-u0b', 'Look around.'),
+        assistant('ff-a0b', 'Alice picked up a brass key.')
+      ],
+      llmResponder: async () => ({
+        type: 'success',
+        result: 'S: Alice picked up a brass key.\nLOC: Study\nCHAR: Alice | Study | holding brass key'
+      })
+    });
     try {
       const t = runtime.hayaku._test;
-      const chunk = {
-        turn: 4,
-        kind: 'completed_turn',
-        text: 'User: 금고 안쪽을 살펴본다.\nAssistant: 아리스가 녹슨 쇠열쇠를 집어 들며 "절대 뒤를 돌아보지 마"라고 속삭였다. 밖에서는 비가 세차게 내렸다.',
-        assistantText: '아리스가 녹슨 쇠열쇠를 집어 들며 "절대 뒤를 돌아보지 마"라고 속삭였다. 밖에서는 비가 세차게 내렸다.',
-        requiredLineage: {
-          parent_turn_node_id: 'p-3',
-          logical_turn_id: 'lt-4',
-          request_nonce: 'rn-4',
-          identity_version: 2,
-          lineage_schema: 'hayaku.lineage.v2',
-          turn_owner_key: 'owner-4',
-          generation_attempt_id: 'gen-4'
-        }
-      };
-      const flatResponse = [
-        'S: 아리스가 금고에서 쇠열쇠를 회수하고 뒤돌아보지 말라고 경고했다.',
-        'LOC: 지하 금고 | TIME: 폭우 내리는 밤 | SCENE: 금고 탐색',
-        'CHAR: 아리스 | 지하 금고 | 녹슨 쇠열쇠를 집어 들며 경고함',
-        'CHAR: Bob | 지하 금고 | 컨텍스트에만 있는 인물은 걸러져야 함',
-        'REL: 아리스 -> 플레이어 | 경계하며 지시를 내림',
-        'EVENT: 아리스가 녹슨 쇠열쇠를 확보함',
-        'RULE: 금고 밖은 밤사이 폭우가 쏟아지는 중임',
-        'SECRET: 아리스 | 뒤를 돌아보면 안 되는 이유를 알고 있음',
-        'LOCK: 절대 뒤를 돌아보지 말아야 함',
-        'OPEN: 쇠열쇠로 열 수 있는 다음 문을 찾을지 결정 필요',
-        'QUOTE: 아리스 | "절대 뒤를 돌아보지 마"',
-        'QUOTE: 아리스 | "원문에 존재하지 않는 가짜 대사"',
-        'IMP: 0.85 | 핵심 열쇠 획득 및 경고'
-      ].join('\n');
-
-      const pkt = t.parseHayakuFastFlatPacket(flatResponse, 'after_request_recovery', chunk);
-      assert.ok(pkt, 'flat response must parse cleanly');
-      assert.equal(pkt.meta.schema, 'hayaku_packet_v1');
-      assert.equal(pkt.meta.packet_schema_rev, 2);
-      assert.equal(pkt.meta.packet_type, 'current_snapshot');
-      assert.equal(pkt.meta.analysis_wire_format, 'hayaku_fast_flat_v1');
-      assert.deepEqual(JSON.parse(JSON.stringify(pkt.meta.lineage)), chunk.requiredLineage);
-      assert.equal(pkt.entity.characters.length, 1, 'Korean particle-inflected 아리스가 matches 아리스, CONTEXT-only Bob dropped');
-      assert.equal(pkt.entity.characters[0].name, '아리스');
-      assert.equal(pkt.entity.relations.length, 1);
-      assert.equal(pkt.world.location, '지하 금고');
-      assert.equal(pkt.world.time, '폭우 내리는 밤');
-      assert.equal(pkt.world.active_events.length, 1);
-      assert.equal(pkt.world.world_rules.length, 1);
-      assert.equal(pkt.entity.secrets.length, 1);
-      assert.equal(pkt.planner.continuity_locks.length, 1);
-      assert.equal(pkt.planner.open_invitations.length, 1);
-      assert.equal(pkt.narrative.critical_dialogue.length, 1, 'ungrounded fake quote dropped, exact quote kept');
-      assert.equal(pkt.narrative.critical_dialogue[0].text, '절대 뒤를 돌아보지 마');
-      assert.equal(pkt.importance.overall, 0.85);
-
-      // Quiet turn (only S + LOC) still receives a scene_delta so stateAuthority stays true
-      const quietPkt = t.parseHayakuFastFlatPacket('S: Quiet walk down the corridor.\nLOC: Stone Hall', 'after_request_recovery', {
-        turn: 5,
-        text: 'Alice walked quietly down the stone hall.',
-        assistantText: 'Alice walked quietly down the stone hall.',
-        requiredLineage: chunk.requiredLineage
-      });
-      const admitted = t.admitHayakuPacketRecords(quietPkt, 'after_request_recovery', { text: 'Alice walked quietly down the stone hall.' }, {}, null);
-      assert.equal(admitted.meta.record_admission.status, 'complete');
-      assert.equal(admitted.meta.stateAuthority, true);
+      assert.equal(t.parseHayakuFastFlatPacket, undefined, 'parseHayakuFastFlatPacket removed');
+      assert.equal(t.parseHayakuFastFlatBatch, undefined, 'parseHayakuFastFlatBatch removed');
+      const scope = await t.currentChatScope();
+      let rejected = null;
+      try {
+        await t.executeNativeAnalysisAttempt('incremental_recovery', {
+          turn: 2,
+          startTurn: 2,
+          endTurn: 2,
+          targetPairIndex: 2,
+          kind: 'completed_turn',
+          text: 'Alice picked up a brass key.',
+          assistantText: 'Alice picked up a brass key.',
+          chunkHash: 'flat-rejected-chunk'
+        }, { scopeKey: scope.key, preserveFailure: false });
+      } catch (err) {
+        rejected = err;
+      }
+      assert.ok(rejected, 'non-JSON flat output is rejected by executeNativeAnalysisAttempt');
     } finally {
       await runtime.dispose();
     }
   }
 
-  // 3. Full after_request_recovery (otherAX canonical mode) E2E with fast flat LLM output
+  // 3. Full after_request_recovery (otherAX canonical mode) E2E with canonical JSON envelope
   {
     const assistantText = 'Alice unlocked the cedar box and found a silver compass.';
     const rows = [user('ff-u1', 'I open the cedar box.')];
@@ -136,17 +105,51 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
     try {
       h.hayaku._test.stopWorldlineTopologyObserver();
       await h.callBeforeRequest([{ role: 'user', chatId: 'ff-u1', id: 'ff-u1', content: 'I open the cedar box.' }], 'model');
+      const scope = await h.hayaku._test.currentChatScope();
+      const pending = h.hayaku._test.selectPendingCapture([], scope, 'model');
+      const l = pending.lineage;
+      const canonicalPkt = createValidPacket({ turn: 1, subject: 'Alice', summary: assistantText });
+      canonicalPkt.meta.packet_type = 'current_snapshot';
+      canonicalPkt.meta.turn_anchor = assistantText;
+      canonicalPkt.meta.lineage = {
+        parent_turn_node_id: l.parentTurnNodeId || '',
+        logical_turn_id: l.logicalTurnId,
+        request_nonce: l.requestNonce,
+        identity_version: 2,
+        lineage_schema: l.lineageSchema,
+        turn_owner_key: l.turnOwnerKey,
+        generation_attempt_id: l.generationAttemptId
+      };
+      canonicalPkt.meta.summary_memory = {
+        summary: assistantText,
+        recallAnchors: ['Alice', 'Cedar Study', 'silver compass'],
+        recallAliases: { en: ['Alice found a silver compass.'] },
+        canonicalAnchors: ['person:Alice'],
+        mentionedEntityNames: ['Alice'],
+        directEvidenceSnippets: [assistantText],
+        related_refs: [],
+        confidence: 0.9
+      };
+      canonicalPkt.entity = { characters: [{ name: 'Alice', current_state: 'unlocked the cedar box' }], relations: [], pov_memories: [], secrets: [] };
+      canonicalPkt.world = { location: 'Cedar Study', time: 'Evening', scene: 'study', weather: '', active_events: [{ summary: assistantText }], historical_events: [], world_rules: [], offscreen_threads: [], factions: [], regions: [] };
+      canonicalPkt.narrative = { scene_phase: 'active', current_arc: '', pacing: 'steady', conflict_traces: [], scene_deltas: [{ summary: assistantText }], theme_motifs: [], critical_dialogue: [] };
+      canonicalPkt.planner = { continuity_locks: [], do_not_resolve_yet: [], consequence_ledger: [], payoff_tracker: [], open_invitations: [] };
+      canonicalPkt.importance = { overall: 0.8, reason: [assistantText] };
       let capturedMessages = null;
       h.setLlmResponder(async req => {
         capturedMessages = req?.messages || [];
         return {
           type: 'success',
-          result: [
-            'S: Alice unlocked the cedar box and found a silver compass.',
-            'LOC: Cedar Study | TIME: Evening | SCENE: study',
-            'CHAR: Alice | Cedar Study | unlocked the cedar box and took the silver compass',
-            'EVENT: Alice found a silver compass inside the cedar box'
-          ].join('\n')
+          result: JSON.stringify({
+            schema: 'hayaku.native_repair_output.v1',
+            packet: canonicalPkt,
+            grounding: [
+              { path: 'meta.summary_memory.summary', source: 'target', evidence: [assistantText] },
+              { path: 'entity.characters[0]', source: 'target', evidence: [assistantText] },
+              { path: 'world.active_events[0]', source: 'target', evidence: [assistantText] },
+              { path: 'narrative.scene_deltas[0]', source: 'target', evidence: [assistantText] }
+            ]
+          })
         };
       });
       const response = await h.callAfterRequest(assistantText, 'model');
@@ -160,7 +163,7 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
         captured = Array.from((await h.hayaku.ledger.inspect({ includeRecords: true })).records || [])
           .find(r => r.recordState === 'active' && r.analysisState !== 'pending' && Number(r.targetPairIndex) === 1) || null;
       }
-      assert.ok(captured, 'V2 packet converted from fast flat fallback output is durably captured');
+      assert.ok(captured, 'V2 packet from canonical JSON envelope is durably captured');
       assert.equal(captured.packetAuthor, 'otherax_canonical');
       assert.ok(captured.ownerTurnNodeId, 'captured record is bound to active worldline node');
     } finally {
@@ -168,7 +171,7 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
     }
   }
 
-  // 4. Cold-start multi-unit flat batch parsing & execution + duplicate ordinal detection
+  // 4. Cold-start multi-unit canonical JSON batch execution & duplicate ordinal detection
   {
     const runtime = await createHayakuRuntime({
       autoRepair: false,
@@ -185,23 +188,48 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
         { ordinal: 1, turn: 1, startTurn: 1, endTurn: 1, kind: 'completed_turn', messageIndexes: [0, 1], text: 'Alice stepped into the lantern hall.', chunkHash: 'ch-1' },
         { ordinal: 2, turn: 2, startTurn: 2, endTurn: 2, kind: 'completed_turn', messageIndexes: [2, 3], text: 'Alice unrolled the sea chart on the oak table.', chunkHash: 'ch-2' }
       ];
+      const unitEntry = (unitOrdinal, turn, summary, eventText) => {
+        const pkt = createValidPacket({ turn, subject: 'Alice', summary });
+        pkt.meta.packet_type = 'cold_start_snapshot';
+        pkt.meta.turn_anchor = summary;
+        pkt.meta.summary_memory = {
+          summary,
+          recallAnchors: ['Alice', 'Lantern Hall'],
+          recallAliases: {},
+          canonicalAnchors: ['person:Alice'],
+          mentionedEntityNames: ['Alice'],
+          directEvidenceSnippets: [summary],
+          related_refs: [],
+          confidence: 0.88
+        };
+        pkt.entity = { characters: [{ name: 'Alice', current_state: summary }], relations: [], pov_memories: [], secrets: [] };
+        pkt.world = { location: 'Lantern Hall', time: 'Night', scene: 'hall', weather: '', active_events: [{ summary: eventText }], historical_events: [], world_rules: [], offscreen_threads: [], factions: [], regions: [] };
+        pkt.narrative = { scene_phase: 'active', current_arc: '', pacing: 'steady', conflict_traces: [], scene_deltas: [{ summary }], theme_motifs: [], critical_dialogue: [] };
+        pkt.planner = { continuity_locks: [], do_not_resolve_yet: [], consequence_ledger: [], payoff_tracker: [], open_invitations: [] };
+        pkt.importance = { overall: 0.7, reason: [summary] };
+        return {
+          unitOrdinal,
+          packet: pkt,
+          grounding: [
+            { path: 'meta.summary_memory.summary', source: 'target', evidence: [summary] },
+            { path: 'entity.characters[0]', source: 'target', evidence: [summary] },
+            { path: 'world.active_events[0]', source: 'target', evidence: [summary] },
+            { path: 'narrative.scene_deltas[0]', source: 'target', evidence: [summary] }
+          ]
+        };
+      };
       runtime.setLlmResponder(async () => ({
         type: 'success',
-        result: [
-          '=== UNIT 2 ===',
-          'S: Alice unrolled the sea chart on the oak table.',
-          'LOC: Lantern Hall | TIME: Night',
-          'CHAR: Alice | Lantern Hall | reading the sea chart',
-          'EVENT: Sea chart laid out on the oak table',
-          '',
-          '=== UNIT 1 ===',
-          'S: Alice entered the lantern hall.',
-          'LOC: Lantern Hall',
-          'CHAR: Alice | Lantern Hall | stepped inside'
-        ].join('\n')
+        result: JSON.stringify({
+          schema: 'hayaku.native_cold_start_batch.v1',
+          units: [
+            unitEntry(2, 2, 'Alice unrolled the sea chart on the oak table.', 'Alice unrolled the sea chart on the oak table.'),
+            unitEntry(1, 1, 'Alice stepped into the lantern hall.', 'Alice stepped into the lantern hall.')
+          ]
+        })
       }));
       const batchRes = await t.executeNativeColdStartBatchAttempt(units, { scopeKey: runtime.scopeKey || (await t.currentChatScope()).key });
-      assert.equal(batchRes.ok, true, `flat batch must succeed: ${JSON.stringify(batchRes.failures)}`);
+      assert.equal(batchRes.ok, true, `canonical batch must succeed: ${JSON.stringify(batchRes.failures)}`);
       assert.equal(batchRes.results.length, 2);
       const u1 = batchRes.results.find(r => r.unit.ordinal === 1);
       const u2 = batchRes.results.find(r => r.unit.ordinal === 2);
@@ -209,8 +237,19 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
       assert.equal(u1.analyzed.packet.entity.characters[0].name, 'Alice');
       assert.equal(u2.analyzed.packet.world.active_events.length, 1);
 
-      const dupBatch = t.parseHayakuFastFlatBatch('=== UNIT 1 ===\nS: One\n=== UNIT 1 ===\nS: Dup');
-      assert.ok(dupBatch && dupBatch.duplicateOrdinals.has(1), 'duplicate flat batch ordinal must be flagged');
+      runtime.setLlmResponder(async () => ({
+        type: 'success',
+        result: JSON.stringify({
+          schema: 'hayaku.native_cold_start_batch.v1',
+          units: [
+            unitEntry(1, 1, 'Alice stepped into the lantern hall.', 'Alice stepped into the lantern hall.'),
+            unitEntry(1, 1, 'Alice stepped into the lantern hall.', 'Alice stepped into the lantern hall.')
+          ]
+        })
+      }));
+      const dupRes = await t.executeNativeColdStartBatchAttempt(units, { scopeKey: runtime.scopeKey || (await t.currentChatScope()).key });
+      assert.equal(dupRes.ok, false, 'duplicate JSON batch ordinal must fail');
+      assert.ok(dupRes.failures.some(f => /duplicate_ordinal/i.test(f?.failure?.message || f?.failure?.code || f?.error?.message || f?.error?.code || '')), 'duplicate ordinal error recorded: ' + JSON.stringify(dupRes.failures));
     } finally {
       await runtime.dispose();
     }

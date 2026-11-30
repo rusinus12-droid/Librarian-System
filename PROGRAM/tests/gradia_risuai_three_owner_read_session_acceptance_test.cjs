@@ -959,11 +959,23 @@ test('Scenario 5: Live LIBRA.js kernel + live HAYAKU.js + live Flashback.js + li
   assert.equal(prompts.length, 4);
   for (const prompt of prompts) {
     const serialized = JSON.stringify(prompt);
-    assert.ok(serialized.includes('\\"owner\\":\\"libra\\"'), 'missing LIBRA owner evidence');
+    assert.ok(serialized.includes('owners=\\"libra,'), 'missing LIBRA owner evidence');
     assert.ok(serialized.includes(QUOTE), 'missing live LIBRA Micro evidence QUOTE');
     assert.ok(serialized.includes('HAYAKU_LIVE_KERNEL_SENTINEL'), 'missing live HAYAKU evidence');
     assert.ok(serialized.includes('FLASHBACK_LIVE_KERNEL_SENTINEL'), 'missing live Flashback evidence');
   }
+  // The structured merge keeps every LIBRA State slot, including two attributes of one
+  // entity, and keeps LIBRA's time sections as labels.
+  const draftText = (prompts[0].messages || []).map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
+  for (const fact of ['민아 — 위치: 서재', '민아 — 알고 있는 내용: 상자의 암호', '민아 → 지호 — 내용: 신뢰한다고 명시적으로 말했다',
+    '은빛 열쇠 — 소유자: 민아', '은빛 열쇠 — 소지자: 민아', '서재 — 상위 장소: 도서관']) {
+    assert.ok(draftText.includes(fact), `LIBRA current-state fact dropped: ${fact}`);
+  }
+  assert.match(draftText, /\[TIME LABELS\]/);
+  assert.match(draftText, /\[INTERPRETATION RULES\]/);
+  assert.match(draftText, /Relationships are directional \(A→B never proves B→A\); knowledge, emotions, and goals belong only to the named character\./);
+  assert.match(draftText, /\[LIBRA · T6 · recent change\]\n민아가 은빛 열쇠를 준호에게 잠시 건넸다\./);
+  assert.match(draftText, /\[T\d+ · history\] 지호가 민아의 은빛 열쇠를 빌렸다\./);
   assert.equal(serverRoutes.filter(r => /read-session\/(capture|current)/.test(r)).length, 0, 'response path uses owner select IPC, never server capture/current');
   assert.ok(bus.messages.some(m => m.body?.action === 'select'), 'uses owner select IPC');
   assert.equal(bus.messages.filter(m => m.body?.action === 'capture' || m.body?.action === 'current').length, 0, 'no capture/current over IPC');

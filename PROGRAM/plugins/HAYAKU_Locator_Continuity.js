@@ -40458,6 +40458,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
             || bridgeColdStartImport.changed
             || bridgeIncrementalRecoveryImport.changed
             || storageMigration.changed
+            || ensureArray(storageLedger.records).some(record => !record?.sourceEvidenceRef && record?.analysisState !== 'pending' && Boolean(record?.raw) && !record?.inheritedSessionHistory && !isPermanentHistoricalStorageRecord(record) && ['active', 'unbound'].includes(record?.recordState))
             || finalizedBindingCompletionCandidates.length > 0;
           if (!recallOnly && mustPersistBeforeRequest) {
             const reconcileReason = bridgeColdStartImport.changed
@@ -41197,7 +41198,12 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
             storyArcs: [],
             axisItems,
             rawEpisodes,
-            lensNotes: []
+            lensNotes: [],
+            ...((activeScene || axisItems.length || rawEpisodes.length) ? {
+              interpretationRules: [
+                'Text appearing in a past record is not automatically known by every character: private thoughts, secrets, and narrator-only information require an observed or communicated acquisition path.'
+              ]
+            } : {})
           };
         }
         Memory.lastInjectedPrompt = recallPrompt;
@@ -47411,19 +47417,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   // Other Ax call; durable Recovery Journal debt and explicit Cold Start use the
   // separately controlled native path. Provider keys, provider-specific request
   // bodies, and model selection stay owned by RisuAI.
-  const HAYAKU_FAST_FLAT_SPEC_LINES = Object.freeze([
-    'S: 1-2 sentence factual summary of what happened in TARGET TURN',
-    'LOC: current location | TIME: in-story time or change | SCENE: short scene tag',
-    'CHAR: name | location | current state or action (0-4 lines; only names appearing in TARGET TURN)',
-    'REL: from -> to | relationship or attitude change (0-2 lines)',
-    'EVENT: established event or outcome (0-3 lines)',
-    'RULE: established world rule or fact (0-2 lines)',
-    'SECRET: who knows | hidden fact or knowledge boundary (0-2 lines)',
-    'LOCK: durable promise, obligation, or continuity constraint (0-2 lines)',
-    'OPEN: unresolved choice, invitation, or open question (0-2 lines)',
-    'QUOTE: speaker | short verbatim quote from TARGET TURN assistant text (0-2 lines)',
-    'IMP: 0.1-1.0 | short importance reason (optional)'
-  ]);
   const HAYAKU_NATIVE_COLD_START_PROMPT = [
     'You build one HAYAKU first-use continuity packet from one historical evidence unit.',
     'The unit is normally one completed user+assistant turn, but it may be an Assistant-only opening/continuation that is already narrated in the chat.',
@@ -50484,348 +50477,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if(Memory.unloaded||!ownsRuntime()||!scope?.confident||scope.chatMessagesAvailable!==true)throw Error('SOURCE_EDIT_SCOPE_UNAVAILABLE');
     if(scopeKey&&scope.key!==scopeKey)throw Error('SOURCE_EDIT_SCOPE_CHANGED');
   };
-  const parseHayakuFastFlatPacket = (rawContent, kind, chunk = {}, _context = {}) => {
-    const cleaned = stripNativeModelMetadata(rawContent)
-      .trim()
-      .replace(/^```[a-z0-9_-]*\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-    if (!cleaned || /^[\[{]/.test(cleaned)) return null;
-
-    const isPlaceholder = val => {
-      const s = text(val).trim();
-      return !s || /^(?:-|—|none|null|n\/a|na|없음|해당\s*없음|해당없음|불명|유지|\(none\))$/i.test(s);
-    };
-    const stripOuterQuotes = val => {
-      let s = text(val).trim();
-      for (let i = 0; i < 2; i += 1) {
-        if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))
-          || (s.startsWith('“') && s.endsWith('”')) || (s.startsWith('‘') && s.endsWith('’'))
-          || (s.startsWith('「') && s.endsWith('」')) || (s.startsWith('『') && s.endsWith('』'))) {
-          s = s.slice(1, -1).trim();
-        }
-      }
-      return s;
-    };
-
-    const targetText = normalizeNativeGroundingText(stripNativeModelMetadata(chunk?.text || ''));
-    const targetLower = targetText.toLowerCase();
-    const nameInTarget = name => {
-      const n = text(name).trim().toLowerCase();
-      if (!n) return false;
-      if (!targetLower) return true;
-      if (targetLower.includes(n)) return true;
-      const tokens = n.split(/[\s,·()\[\]'"-]+/).map(tok => tok.trim()).filter(tok => tok.length >= 2);
-      return tokens.some(tok => targetLower.includes(tok));
-    };
-    const assistantTarget = normalizeNativeGroundingText(
-      stripNativeModelMetadata(chunk?.assistantText || chunk?.text || '')
-    );
-
-    let recognizedLines = 0;
-    const summaryParts = [];
-    let location = '';
-    let time = '';
-    let scene = '';
-    const castNames = [];
-    const characters = [];
-    const relations = [];
-    const activeEvents = [];
-    const sceneDeltas = [];
-    const worldRules = [];
-    const secrets = [];
-    const continuityLocks = [];
-    const openInvitations = [];
-    const consequenceLedger = [];
-    const doNotResolveYet = [];
-    const criticalDialogue = [];
-    let importanceScore = null;
-    const importanceReasons = [];
-
-    const parseLocSegments = rawVal => {
-      const segments = text(rawVal).split('|').map(s => s.trim()).filter(Boolean);
-      segments.forEach((seg, idx) => {
-        const sub = /^(LOC|LOCATION|TIME|SCENE|CAST)\s*:\s*(.*)$/i.exec(seg);
-        if (sub) {
-          const sk = sub[1].toUpperCase();
-          const sv = sub[2].trim();
-          if (isPlaceholder(sv)) return;
-          if (sk === 'LOC' || sk === 'LOCATION') location = sv;
-          else if (sk === 'TIME') time = sv;
-          else if (sk === 'SCENE') scene = sv;
-          else if (sk === 'CAST') sv.split(/[,、]/).map(x => x.trim()).filter(x => !isPlaceholder(x)).forEach(x => castNames.push(x));
-        } else if (idx === 0 && !isPlaceholder(seg) && !location) {
-          location = seg;
-        }
-      });
-    };
-
-    const rawLines = cleaned.split(/\r?\n/);
-    for (const rawLine of rawLines) {
-      let line = rawLine.trim();
-      if (!line || /^#{1,6}\s+/.test(line)) continue;
-      line = line.replace(/^[-*]\s+/, '').trim();
-      const match = /^([A-Za-z_]+)\s*:\s*(.*)$/.exec(line);
-      if (!match) continue;
-      const key = match[1].toUpperCase();
-      const val = match[2].trim();
-      if (!key) continue;
-
-      if (key === 'S' || key === 'SUMMARY') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) summaryParts.push(val);
-      } else if (key === 'LOC' || key === 'LOCATION') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) parseLocSegments(val);
-      } else if (key === 'TIME') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) time = val;
-      } else if (key === 'SCENE') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) scene = val;
-      } else if (key === 'CAST') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) val.split(/[,、]/).map(x => x.trim()).filter(x => !isPlaceholder(x)).forEach(x => castNames.push(x));
-      } else if (key === 'CHAR' || key === 'CHARACTER' || key === 'E') {
-        recognizedLines += 1;
-        if (isPlaceholder(val)) continue;
-        const parts = val.split('|').map(p => p.trim());
-        const name = parts[0] || '';
-        if (isPlaceholder(name) || !nameInTarget(name)) continue;
-        const charObj = { name };
-        if (parts.length >= 3) {
-          if (!isPlaceholder(parts[1])) charObj.location = parts[1];
-          const st = parts.slice(2).join(' | ').trim();
-          if (!isPlaceholder(st)) charObj.current_state = st;
-        } else if (parts.length === 2) {
-          if (!isPlaceholder(parts[1])) charObj.current_state = parts[1];
-        }
-        characters.push(charObj);
-      } else if (key === 'REL' || key === 'RELATION') {
-        recognizedLines += 1;
-        if (isPlaceholder(val)) continue;
-        const parts = val.split('|').map(p => p.trim());
-        let from = '';
-        let to = '';
-        let relSummary = '';
-        const arrowMatch = /^(.*?)\s*(?:<->|↔|->|→)\s*(.+)$/.exec(parts[0] || '');
-        if (arrowMatch) {
-          from = arrowMatch[1].trim();
-          to = arrowMatch[2].trim();
-          relSummary = parts.slice(1).join(' | ').trim();
-        } else if (parts.length >= 3) {
-          from = parts[0] || '';
-          to = parts[1] || '';
-          relSummary = parts.slice(2).join(' | ').trim();
-        }
-        if (!isPlaceholder(from) && !isPlaceholder(to)) {
-          relations.push({
-            from,
-            to,
-            summary: relSummary || `${from} -> ${to}`
-          });
-        }
-      } else if (key === 'EVENT' || key === 'N' || key === 'W') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) activeEvents.push({ summary: val });
-      } else if (key === 'DELTA' || key === 'SCENE_DELTA') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) sceneDeltas.push({ summary: val });
-      } else if (key === 'RULE') {
-        recognizedLines += 1;
-        if (isPlaceholder(val)) continue;
-        const parts = val.split('|').map(p => p.trim()).filter(Boolean);
-        if (parts.length >= 2) worldRules.push({ rule: parts[0], summary: parts.slice(1).join(' | ') });
-        else worldRules.push({ rule: val, summary: val });
-      } else if (key === 'SECRET') {
-        recognizedLines += 1;
-        if (isPlaceholder(val)) continue;
-        const parts = val.split('|').map(p => p.trim());
-        if (parts.length >= 2 && !isPlaceholder(parts.slice(1).join(' | '))) {
-          const fact = parts.slice(1).join(' | ').trim();
-          secrets.push({ summary: fact, ...(!isPlaceholder(parts[0]) ? { known_by: parts[0] } : {}) });
-        } else if (!isPlaceholder(parts[0])) {
-          secrets.push({ summary: val });
-        }
-      } else if (key === 'LOCK' || key === 'P') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) continuityLocks.push({ lock: val, summary: val });
-      } else if (key === 'OPEN') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) openInvitations.push({ invitation: val, summary: val });
-      } else if (key === 'CONSEQ') {
-        recognizedLines += 1;
-        if (isPlaceholder(val)) continue;
-        const parts = val.split('|').map(p => p.trim()).filter(Boolean);
-        if (parts.length >= 2) consequenceLedger.push({ action: parts[0], consequence: parts.slice(1).join(' | ') });
-        else consequenceLedger.push({ action: val, consequence: val });
-      } else if (key === 'AVOID') {
-        recognizedLines += 1;
-        if (!isPlaceholder(val)) doNotResolveYet.push({ summary: val });
-      } else if (key === 'QUOTE') {
-        recognizedLines += 1;
-        if (isPlaceholder(val)) continue;
-        const parts = val.split('|').map(p => p.trim());
-        let speaker = '';
-        let quoteRaw = '';
-        if (parts.length >= 2) {
-          speaker = parts[0] || '';
-          quoteRaw = parts.slice(1).join(' | ').trim();
-        } else {
-          quoteRaw = val;
-        }
-        const quoteText = stripOuterQuotes(quoteRaw);
-        if (quoteText.length >= 2 && (!assistantTarget || nativeTargetIncludesQuote(assistantTarget, quoteText))) {
-          criticalDialogue.push({
-            ...(!isPlaceholder(speaker) ? { speaker } : {}),
-            text: quoteText
-          });
-        }
-      } else if (key === 'IMP' || key === 'IMPORTANCE') {
-        recognizedLines += 1;
-        if (isPlaceholder(val)) continue;
-        const parts = val.split('|').map(p => p.trim());
-        const num = Number(parts[0]);
-        if (Number.isFinite(num)) importanceScore = Math.max(0, Math.min(1, num));
-        const reasonText = parts.slice(1).join(' | ').trim() || (Number.isFinite(num) ? '' : val);
-        if (reasonText && !isPlaceholder(reasonText)) importanceReasons.push(reasonText);
-      }
-    }
-
-    let summary = summaryParts.join(' ').trim();
-    const semanticItemCount = characters.length + relations.length + activeEvents.length
-      + sceneDeltas.length + worldRules.length + secrets.length
-      + continuityLocks.length + openInvitations.length + consequenceLedger.length
-      + doNotResolveYet.length + criticalDialogue.length;
-    if (recognizedLines < 1 || (!summary && semanticItemCount === 0)) return null;
-
-    if (!summary) {
-      summary = activeEvents[0]?.summary
-        || sceneDeltas[0]?.summary
-        || (characters[0] ? `${characters[0].name}${characters[0].current_state ? ': ' + characters[0].current_state : ''}` : '')
-        || continuityLocks[0]?.summary
-        || worldRules[0]?.summary
-        || secrets[0]?.summary
-        || openInvitations[0]?.summary
-        || criticalDialogue[0]?.text
-        || '';
-    }
-    if (!summary) return null;
-
-    if (semanticItemCount === 0) {
-      sceneDeltas.push({ summary });
-    }
-
-    const afterRequest = kind === 'after_request_recovery';
-    const incremental = kind === 'incremental_recovery';
-    const packetType = afterRequest ? 'current_snapshot' : incremental ? 'recovery_snapshot' : 'cold_start_snapshot';
-    const mentionedEntityNames = uniq([
-      ...characters.map(c => c.name),
-      ...relations.flatMap(r => [r.from, r.to]),
-      ...criticalDialogue.map(q => q.speaker).filter(Boolean),
-      ...castNames.filter(nameInTarget)
-    ].map(s => text(s).trim()).filter(Boolean), 32);
-    const canonicalAnchors = uniq([
-      ...mentionedEntityNames.map(n => `entity:${n}`),
-      ...(location ? [`location:${location}`] : []),
-      ...(time ? [`time:${time}`] : [])
-    ], 32);
-    const recallAnchors = uniq([
-      location,
-      time,
-      scene,
-      ...mentionedEntityNames,
-      ...activeEvents.map(e => compact(e.summary, 64)),
-      ...continuityLocks.map(l => compact(l.lock, 64))
-    ].map(s => text(s).trim()).filter(Boolean), 32);
-    const directEvidenceSnippets = uniq(criticalDialogue.map(q => q.text).filter(Boolean), 16);
-    const overallImportance = importanceScore != null
-      ? importanceScore
-      : Math.min(0.95, 0.45 + Math.min(0.45, (semanticItemCount * 0.08)));
-
-    return {
-      meta: {
-        schema: HAYAKU_PACKET_SCHEMA_V2.schema,
-        packet_schema_rev: HAYAKU_PACKET_SCHEMA_V2.revision,
-        packet_type: packetType,
-        analysis_wire_format: 'hayaku_fast_flat_v1',
-        turn_anchor: compact(summary, 240),
-        confidence: 0.85,
-        ...(afterRequest && objectish(chunk?.requiredLineage) ? { lineage: clone(chunk.requiredLineage, {}) } : {}),
-        summary_memory: {
-          summary,
-          recallAnchors,
-          recallAliases: {},
-          canonicalAnchors,
-          mentionedEntityNames,
-          directEvidenceSnippets,
-          related_refs: [],
-          confidence: 0.85
-        }
-      },
-      entity: {
-        characters,
-        relations,
-        pov_memories: [],
-        secrets
-      },
-      world: {
-        location,
-        time,
-        scene,
-        active_events: activeEvents,
-        historical_events: [],
-        world_rules: worldRules,
-        offscreen_threads: [],
-        factions: [],
-        regions: []
-      },
-      narrative: {
-        conflict_traces: [],
-        scene_deltas: sceneDeltas,
-        theme_motifs: [],
-        critical_dialogue: criticalDialogue
-      },
-      planner: {
-        continuity_locks: continuityLocks,
-        do_not_resolve_yet: doNotResolveYet,
-        consequence_ledger: consequenceLedger,
-        payoff_tracker: [],
-        open_invitations: openInvitations
-      },
-      importance: {
-        overall: Number(overallImportance.toFixed(2)),
-        reason: importanceReasons.length ? importanceReasons : [compact(summary, 160)]
-      }
-    };
-  };
-  const parseHayakuFastFlatBatch = rawContent => {
-    const cleaned = stripNativeModelMetadata(rawContent)
-      .trim()
-      .replace(/^```[a-z0-9_-]*\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
-    if (!cleaned || /^[\[{]/.test(cleaned)) return null;
-    const headerRe = /^\s*(?:={2,}\s*UNIT\s+(\d+)\s*={2,}|\[UNIT(?:\s+ORDINAL)?\s+(\d+)[^\]]*\]|UNIT\s+(\d+)\s*:)\s*$/gmi;
-    const matches = [];
-    let m;
-    while ((m = headerRe.exec(cleaned)) !== null) {
-      const ordinal = Number(m[1] || m[2] || m[3]);
-      if (!Number.isInteger(ordinal)) continue;
-      matches.push({ ordinal, start: m.index, bodyStart: m.index + m[0].length });
-    }
-    if (!matches.length) return null;
-    const entriesByOrdinal = new Map();
-    const duplicateOrdinals = new Set();
-    for (let i = 0; i < matches.length; i += 1) {
-      const cur = matches[i];
-      const next = matches[i + 1];
-      const rawBlock = cleaned.slice(cur.bodyStart, next ? next.start : cleaned.length).trim();
-      if (entriesByOrdinal.has(cur.ordinal)) duplicateOrdinals.add(cur.ordinal);
-      else entriesByOrdinal.set(cur.ordinal, rawBlock);
-    }
-    return { entriesByOrdinal, duplicateOrdinals };
-  };
   const executeNativeAnalysisAttempt = async (kind, chunk, context = {}) => {
     await assertHayakuSourceScope(context.scopeKey||context.repairTarget?.scopeKey||'',Number(chunk.startTurn||chunk.turn||context.repairTarget?.pairIndex||0),Number(chunk.endTurn||chunk.turn||context.repairTarget?.pairIndex||0));
     const extraCalls=(context.extraCalls ?? (await loadSettings()).recoveryExtraCalls)===1 ? 1 : 0;
@@ -50863,49 +50514,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       try {
         await assertHayakuSourceScope(context.scopeKey||context.repairTarget?.scopeKey||'',Number(chunk.startTurn||chunk.turn||context.repairTarget?.pairIndex||0),Number(chunk.endTurn||chunk.turn||context.repairTarget?.pairIndex||0));
         llm = await runNativeOtherAx(requestMessages,{taskKind:kind==='cold_start'?'hayaku_cold_start':'hayaku_packet_recovery',extraCalls,operationLedger,signal:context.signal,deadlineAt:context.deadlineAt,isCurrent:context.isCurrent});
-        let fastFlatPacket = null;
-        let jsonParseError = null;
-        try {
-          candidate = parseNativeResponseForAdmission(llm.content);
-        } catch (parseErr) {
-          jsonParseError = parseErr;
-          candidate = null;
-        }
-        if (!candidate) {
-          fastFlatPacket = parseHayakuFastFlatPacket(llm.content, kind, chunk, context);
-          if (!fastFlatPacket) {
-            if (jsonParseError) throw jsonParseError;
-            throw new Error('native_analysis_json_not_found');
-          }
-        }
-        let packetCandidate = null;
+        candidate = parseNativeResponseForAdmission(llm.content);
+        let packetCandidate = candidate;
         let groundingReceipt = null;
         let envelopeHash = '';
-        if (fastFlatPacket) {
-          candidate = fastFlatPacket;
-          packetCandidate = prepareNativePacketRecords(fastFlatPacket, kind, chunk, context, null);
-          envelopeHash = stableHash64(JSON.stringify(fastFlatPacket));
-          groundingReceipt = {
-            ok: true,
-            reason: 'fast_flat_local_admitted',
-            classification: packetCandidate.meta?.record_admission?.authoritative ? 'direct_grounded' : 'source_bound_derived',
-            admission: clone(packetCandidate.meta?.record_admission || {}, {}),
-            targetEvidenceHash: stableHash64(normalizeNativeGroundingText(stripNativeModelMetadata(chunk.text || ''))),
-            envelopeHash
-          };
-        } else {
-          packetCandidate = candidate;
-          if (groundedRepair) {
-            candidate = normalizeNativeRepairEnvelope(candidate);
-            const shape = validateNativeRepairEnvelopeShape(candidate);
-            if(shape.ok!==true)throw Object.assign(new Error('native_repair_envelope_invalid:'+shape.reason),{validation:shape});
-            packetCandidate=prepareNativePacketRecords(shape.packet,kind,chunk,context,candidate);
-            const grounding={ok:true,reason:'retained_records_grounded',classification:packetCandidate.meta.record_admission.authoritative?'direct_grounded':'source_bound_derived',admission:clone(packetCandidate.meta.record_admission,{}),targetEvidenceHash:stableHash64(normalizeNativeGroundingText(stripNativeModelMetadata(chunk.text||'')))};
-            envelopeHash = stableHash64(JSON.stringify(candidate));
-            groundingReceipt = { ...grounding, envelopeHash };
-          }
+        if (groundedRepair) {
+          candidate = normalizeNativeRepairEnvelope(candidate);
+          const shape = validateNativeRepairEnvelopeShape(candidate);
+          if(shape.ok!==true)throw Object.assign(new Error('native_repair_envelope_invalid:'+shape.reason),{validation:shape});
+          packetCandidate=prepareNativePacketRecords(shape.packet,kind,chunk,context,candidate);
+          const grounding={ok:true,reason:'retained_records_grounded',classification:packetCandidate.meta.record_admission.authoritative?'direct_grounded':'source_bound_derived',admission:clone(packetCandidate.meta.record_admission,{}),targetEvidenceHash:stableHash64(normalizeNativeGroundingText(stripNativeModelMetadata(chunk.text||'')))};
+          envelopeHash = stableHash64(JSON.stringify(candidate));
+          groundingReceipt = { ...grounding, envelopeHash };
         }
-        const normalized = normalizeNativeAnalysisPacket(packetCandidate, kind, chunk, {...context,recordAdmissionPrepared:Boolean(fastFlatPacket)||groundedRepair});
+        const normalized = normalizeNativeAnalysisPacket(packetCandidate, kind, chunk, {...context,recordAdmissionPrepared:groundedRepair});
         if (groundedRepair) {
           const coverage = validateNativeRepairCoverage(normalized.packet, { targetText: chunk?.text || '' });
           if (coverage.ok !== true) {
@@ -51175,18 +50797,10 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
             else entriesByOrdinal.set(ordinal, {schema:HAYAKU_NATIVE_REPAIR_OUTPUT_SCHEMA,packet:row.packet,grounding:ensureArray(row.grounding)});
           }
         } else {
-          const flatBatch = parseHayakuFastFlatBatch(llm.content);
-          if (flatBatch) {
-            for (const dup of flatBatch.duplicateOrdinals) duplicateOrdinals.add(dup);
-            for (const [ordinal, rawBlock] of flatBatch.entriesByOrdinal.entries()) {
-              entriesByOrdinal.set(ordinal, { __hayakuFastFlat: true, rawBlock });
-            }
-          } else {
-            if (jsonBatchError) throw jsonBatchError;
-            const error = new Error('native_cold_start_batch_envelope_invalid');
-            error.code = 'HAYAKU_NATIVE_BATCH_ENVELOPE_INVALID';
-            throw error;
-          }
+          if (jsonBatchError) throw jsonBatchError;
+          const error = new Error('native_cold_start_batch_envelope_invalid');
+          error.code = 'HAYAKU_NATIVE_BATCH_ENVELOPE_INVALID';
+          throw error;
         }
       } catch (error) {
         envelopeError = error;
@@ -51209,52 +50823,30 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
             error.code = 'HAYAKU_NATIVE_BATCH_MISSING_ORDINAL';
           } else {
             const rawEntry = entriesByOrdinal.get(ordinal);
-            if (rawEntry?.__hayakuFastFlat === true) {
-              try {
-                const flatPacket = parseHayakuFastFlatPacket(rawEntry.rawBlock, 'cold_start', unit, context);
-                if (!flatPacket) {
-                  const flatErr = new Error('native_cold_start_unit_flat_invalid');
-                  flatErr.code = 'HAYAKU_NATIVE_UNIT_FLAT_INVALID';
-                  throw flatErr;
-                }
-                candidate = flatPacket;
-                const admitted = prepareNativePacketRecords(flatPacket, 'cold_start', unit, context, null);
-                normalized = normalizeNativeAnalysisPacket(admitted, 'cold_start', unit, {
-                  ...context,
-                  recordAdmissionPrepared: true,
-                  sourceEvidenceHash: unit.chunkHash
-                });
-                const coverage = validateNativeRepairCoverage(normalized.packet, { targetText: unit.text || '' });
-                if (coverage.ok !== true) throw Object.assign(new Error('native_repair_coverage_failed:' + coverage.reason), { validation: coverage, canonicalPreview: normalized.packet });
-              } catch (normalizationError) {
-                error = normalizationError;
+            // Same packaging normalization as the single-unit path (executeNativeAnalysisAttempt).
+            candidate = normalizeNativeRepairEnvelope(rawEntry);
+            try {
+              const shape=validateNativeRepairEnvelopeShape(candidate);
+              if(shape.ok!==true)throw Object.assign(new Error('native_cold_start_unit_envelope_invalid:'+shape.reason),{validation:shape});
+              const admitted=prepareNativePacketRecords(shape.packet,'cold_start',unit,context,candidate);
+              normalized = normalizeNativeAnalysisPacket(admitted, 'cold_start', unit, {
+                ...context,
+                recordAdmissionPrepared:true,
+                sourceEvidenceHash: unit.chunkHash
+              });
+              const coverage=validateNativeRepairCoverage(normalized.packet,{targetText:unit.text||''});
+              if(coverage.ok!==true)throw Object.assign(new Error('native_repair_coverage_failed:'+coverage.reason),{validation:coverage,canonicalPreview:normalized.packet});
+            } catch (normalizationError) {
+              if(normalizationError?.validation?.kind!=='record_admission'){
+                // Keep the reason the unit was refused (shape/coverage/...) next to the salvage result,
+                // as the single-unit path does; otherwise every refusal reads only "partial".
+                const salvage=salvageNativeResponseRecords(candidate,'cold_start',unit,context);
+                normalizationError.originalValidation=clone(normalizationError.validation||null,null);
+                normalizationError.originalMessage=text(normalizationError.message||'');
+                salvage.admission.normalized.push({path:'response',reason:'original_validation',message:normalizationError.originalMessage,detail:normalizationError.originalValidation});
+                normalizationError.canonicalPreview=salvage.packet;normalizationError.validation={kind:'record_admission',...salvage.admission};normalizationError.message=salvage.admission.acceptedPaths.length?'native_record_admission_partial':'no_storable_memory';
               }
-            } else {
-              // Same packaging normalization as the single-unit path (executeNativeAnalysisAttempt).
-              candidate = normalizeNativeRepairEnvelope(rawEntry);
-              try {
-                const shape=validateNativeRepairEnvelopeShape(candidate);
-                if(shape.ok!==true)throw Object.assign(new Error('native_cold_start_unit_envelope_invalid:'+shape.reason),{validation:shape});
-                const admitted=prepareNativePacketRecords(shape.packet,'cold_start',unit,context,candidate);
-                normalized = normalizeNativeAnalysisPacket(admitted, 'cold_start', unit, {
-                  ...context,
-                  recordAdmissionPrepared:true,
-                  sourceEvidenceHash: unit.chunkHash
-                });
-                const coverage=validateNativeRepairCoverage(normalized.packet,{targetText:unit.text||''});
-                if(coverage.ok!==true)throw Object.assign(new Error('native_repair_coverage_failed:'+coverage.reason),{validation:coverage,canonicalPreview:normalized.packet});
-              } catch (normalizationError) {
-                if(normalizationError?.validation?.kind!=='record_admission'){
-                  // Keep the reason the unit was refused (shape/coverage/...) next to the salvage result,
-                  // as the single-unit path does; otherwise every refusal reads only "partial".
-                  const salvage=salvageNativeResponseRecords(candidate,'cold_start',unit,context);
-                  normalizationError.originalValidation=clone(normalizationError.validation||null,null);
-                  normalizationError.originalMessage=text(normalizationError.message||'');
-                  salvage.admission.normalized.push({path:'response',reason:'original_validation',message:normalizationError.originalMessage,detail:normalizationError.originalValidation});
-                  normalizationError.canonicalPreview=salvage.packet;normalizationError.validation={kind:'record_admission',...salvage.admission};normalizationError.message=salvage.admission.acceptedPaths.length?'native_record_admission_partial':'no_storable_memory';
-                }
-                error = normalizationError;
-              }
+              error = normalizationError;
             }
           }
         }
@@ -52698,9 +52290,14 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const worldline = reconcileTurnWorldline(ledger?.worldline, snapshot, scope);
     const binding = bindStorageLedgerToSnapshot({ ...ledger, worldline }, snapshot, worldline);
     const coverage = exactHayakuTurnCoverage(snapshot, binding.ledger, scope?.key || '');
+    // Pull sync records every unanalyzed turn as a pending raw placeholder. Those hold no
+    // memory, so they must not make Cold Start refuse a chat that HAYAKU never analyzed.
+    const isPendingPlaceholder = record => (record?.analysisState === 'pending' || record?.packetType === 'pending_raw')
+      && !text(record?.raw || '').trim();
+    const pendingPlaceholders = ensureArray(ledger?.records).filter(isPendingPlaceholder).length;
     const localLogicalRecords = Math.max(
-      logicalHayakuRecordCount(ledger),
-      Math.max(0, Number(ledger?.logicalRecordCount || 0) || 0)
+      logicalHayakuRecordCount({ ...(ledger || {}), records: ensureArray(ledger?.records).filter(record => !isPendingPlaceholder(record)) }),
+      Math.max(0, (Number(ledger?.logicalRecordCount || 0) || 0) - pendingPlaceholders)
     );
     const archivedRecords = Math.max(
       0,
@@ -55602,7 +55199,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     };
   };
   const afterRequestCaptureSourceCurrent = (scope,pending) => afterRequestCaptureSourceDetail(scope,pending).ok;
-  const repairCurrentPacketInsideAfterRequest = async (content = '', requestType = '') => {
+  const repairCurrentPacketInsideAfterRequest = async (content = '', requestType = '', options = {}) => {
     let source = text(content);
     const normalizedType = text(requestType || 'model').trim().toLowerCase();
     if (normalizedType !== 'model' || Memory.unloaded || !ownsRuntime()) return source;
@@ -55664,6 +55261,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     // otherAX canonical-packet mode: Other Ax is the packet writer, so the
     // afterRequest auto-repair switch does not gate it.
     const otherAxCanonicalPacket = pending.otherAxCanonicalPacket === true;
+    // The afterRequest hook keeps otherAX turns non-blocking: every such turn needs an Other AX
+    // call, so the response returns at once and the chat_output AutoSync writes the canonical
+    // packet to the ledger (afterRequestRepair stays unattempted, which is what lets it run).
+    if (otherAxCanonicalPacket && options.deferOtherAxCanonical === true) return source;
     // Outside otherAX turns the saved switch decides, and otherAX mode pauses it: the two never run together.
     if (!otherAxCanonicalPacket && !afterRequestAutoRepairActive()) {
       pending.afterRequestRepair = { attempted: false, enabled: false, outcome: Memory.settings?.otherAxCanonicalPacket === true ? 'otherax_canonical_mode' : 'disabled_journal_only', attemptedAt: now() };
@@ -55955,8 +55556,23 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         map.set(k, rec);
       }
     };
+    // A multi-turn record (a legacy range packet or a range recovery) is one memory for all
+    // of its turns. It is never rebound to a single pair; its turns count as remembered.
+    const rangeCoverByTurn = new Map();
+    const multiTurnRange = rec => {
+      const range = storageRecordTurnRange(rec);
+      const start = Number(range?.turnStart || 0), end = Number(range?.turnEnd || 0);
+      return start > 0 && end > start ? { start, end } : null;
+    };
     for (const rec of existingRecords) {
       if (!isActiveMatchCandidate(rec)) continue;
+      const range = multiTurnRange(rec);
+      if (range) {
+        if (rec.analysisState !== 'pending' && Boolean(rec.raw)) {
+          for (let turn = range.start; turn <= range.end; turn += 1) rangeCoverByTurn.set(turn, rec);
+        }
+        continue;
+      }
       if (rec.chainKey) putBest(byChainKey, rec.chainKey, rec);
       if (rec.targetPairIndex && rec.assistantVisibleHash) {
         if (rec.userHash) putBest(byExactTurn, `${rec.targetPairIndex}:${rec.userHash}:${rec.assistantVisibleHash}`, rec);
@@ -55977,6 +55593,40 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     const additions = [];
     const pendingTurns = [];
     let readyCount = 0;
+    // Cold Start stores its packets as historical group records that carry no live pair
+    // index, so the matching above never sees them. A turn they cover is memory already:
+    // it gets no pending placeholder (and no automatic re-analysis), and an old placeholder
+    // is dropped by the cleanup below. Computed only when such records exist.
+    let storedMemoryCoveredTurns = null;
+    const coveredByStoredMemory = pairIndex => {
+      if (!storedMemoryCoveredTurns) {
+        storedMemoryCoveredTurns = new Set();
+        if (existingRecords.some(rec => rec?.captureSource === 'bridge_cold_start' || rec?.captureSource === 'shared_archive_layer')) {
+          const coverageLedger = bindStorageLedgerToSnapshot({ ...ledger, worldline }, snapshot, worldline).ledger;
+          for (const turn of ensureArray(exactHayakuTurnCoverage(snapshot, coverageLedger, targetScope.key).coveredTurns)) {
+            storedMemoryCoveredTurns.add(Number(turn));
+          }
+        }
+      }
+      return storedMemoryCoveredTurns.has(Number(pairIndex));
+    };
+    // A packet the current request wrote (by the response model or the afterRequest repair)
+    // belongs to its pending capture, which records it with the request lineage and author.
+    // A pull that runs first must not adopt it as an anonymous pull record; once the capture
+    // is consumed (or superseded by the next request) the pull binds that capture normally.
+    let pendingCapturePairs = null;
+    const ownedByPendingCapture = pair => {
+      if (!pendingCapturePairs) {
+        pendingCapturePairs = new Set();
+        for (const pending of ensureArray(prunePendingCaptures())) {
+          if (pending?.scope?.key !== targetScope.key) continue;
+          const pairIndex = Math.max(1, Number(pending?.lineage?.targetPairIndex || 1) || 1);
+          const candidate = pairs.find(row => Number(row?.pairIndex || 0) === pairIndex);
+          if (candidate && pendingPairIdentityMatch(pending, candidate, snapshot).matched) pendingCapturePairs.add(pairIndex);
+        }
+      }
+      return pendingCapturePairs.has(Number(pair?.pairIndex || 0));
+    };
 
     for (const { pair, chainKey, userHash, assistantVisibleHash } of pairInfos) {
       const assistantMsg = ensureArray(targetScope.chatMessages)[pair.assistantMessageIndex];
@@ -55994,8 +55644,20 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           .sort((a, b) => scoreRec(b) - scoreRec(a) || Number(b.updatedAt || b.capturedAt || 0) - Number(a.updatedAt || a.capturedAt || 0));
         if (pairReadyCandidates.length) matched = pairReadyCandidates[0];
       }
+      const rangeCover = rangeCoverByTurn.get(Number(pair.pairIndex));
+      if (rangeCover) activeIds.add(rangeCover.recordId);
+      if (rangeCover && (!matched || matched.analysisState === 'pending')) {
+        // An old placeholder for this turn is dropped by the cleanup below.
+        readyPairIndexes.add(Number(pair.pairIndex));
+        readyCount += 1;
+        continue;
+      }
 
       let inlinePacketRecord = null;
+      if ((!matched || matched.analysisState === 'pending') && assistantRawText.includes(PACKET_START) && ownedByPendingCapture(pair)) {
+        if (matched) activeIds.add(matched.recordId);
+        continue;
+      }
       if ((!matched || matched.analysisState === 'pending') && assistantRawText.includes(PACKET_START)) {
         const inlineInsp = packetCaptureInspectionFromText(assistantRawText);
         const candidate = ensureArray(inlineInsp.packets).at(-1) || ensureArray(inlineInsp.repairablePackets).at(-1) || null;
@@ -56109,6 +55771,12 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           changed = true;
         }
         activeIds.add(matched.recordId);
+        readyPairIndexes.add(Number(pair.pairIndex));
+        readyCount += 1;
+        continue;
+      }
+
+      if (coveredByStoredMemory(pair.pairIndex)) {
         readyPairIndexes.add(Number(pair.pairIndex));
         readyCount += 1;
         continue;
@@ -56264,8 +55932,13 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }
 
     // Untouched chats (0 settled HAYAKU records and 0 inline packets) must not
-    // persist pending_raw or invoke background LLM automatically on chat_switch.
-    if (reason === 'chat_switch' && options.force !== true) {
+    // persist pending_raw or invoke background LLM automatically, on any automatic
+    // trigger (chat switch, chat output, afterRequest, failover). Their history waits
+    // for a manual Cold Start, as in LIBRA. A live request HAYAKU took part in is not
+    // history: in otherAX mode its turn gets the chat's first packet from this pass.
+    const hasLivePendingCapture = Boolean(options.pending)
+      || ensureArray(prunePendingCaptures()).some(pending => pending?.scope?.key === scope.key);
+    if (options.force !== true && !hasLivePendingCapture) {
       const existingLedger = await loadStorageLedger(scope).catch(() => null);
       const hasSettledRecord = ensureArray(existingLedger?.records).some(rec =>
         rec && rec.packetType !== 'pending_raw' && text(rec.analysisState || 'ready') !== 'pending'
@@ -56321,9 +55994,24 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         const activePending = options.pending || prunePendingCaptures().filter(p => p?.scope?.key === scope.key).at(-1) || null;
 
         if ((allowLatest || allowBackfill) && syncResult.pendingTurns.length && !paused && nativeLlmApi()) {
-          const pendingAsc = [...syncResult.pendingTurns].sort((a, b) => Number(a.targetPairIndex || 0) - Number(b.targetPairIndex || 0));
+          // Automatic analysis fills gaps only after the first turn HAYAKU already remembers
+          // (LIBRA's bounded catch-up rule). Earlier history is Cold Start's job, which asks
+          // the user first; a background pass must not cold-start it a few turns at a time.
+          const memoryTurnStarts = ensureArray(syncResult.ledger?.records)
+            .filter(rec => rec && text(rec.raw || '').trim() && text(rec.analysisState || 'ready') !== 'pending' && rec.packetType !== 'pending_raw'
+              && !['tombstoned', 'quarantined', 'superseded'].includes(text(rec.recordState || '').toLowerCase()))
+            .map(rec => Number(storageRecordTurnRange(rec)?.turnStart || rec.targetPairIndex || 0))
+            .filter(turn => Number.isFinite(turn) && turn > 0);
+          const firstMemoryTurn = memoryTurnStarts.length ? Math.min(...memoryTurnStarts) : Infinity;
+          const pendingAll = [...syncResult.pendingTurns]
+            .sort((a, b) => Number(a.targetPairIndex || 0) - Number(b.targetPairIndex || 0));
+          const pendingAsc = pendingAll.filter(rec => Number(rec.targetPairIndex || 0) > firstMemoryTurn);
           const chatLatestPairIndex = Math.max(0, Number(ensureArray(syncResult.pairs).at(-1)?.pair?.pairIndex || 0) || 0);
-          const latestTurn = pendingAsc.find(rec => Number(rec.targetPairIndex || 0) === chatLatestPairIndex) || null;
+          // The live request's own turn is not history, so it is analyzed even before the
+          // chat's first memory (otherAX mode, or a reply whose packet went missing).
+          const livePendingPairIndex = Number(activePending?.lineage?.targetPairIndex || 0) || 0;
+          const latestTurn = pendingAll.find(rec => Number(rec.targetPairIndex || 0) === chatLatestPairIndex
+            && (chatLatestPairIndex > firstMemoryTurn || chatLatestPairIndex === livePendingPairIndex)) || null;
           const maxTurns = Math.max(1, Math.min(10, Number(settings.autoSyncMaxTurns ?? DEFAULT_SETTINGS.autoSyncMaxTurns) || DEFAULT_SETTINGS.autoSyncMaxTurns));
           const queue = [];
           if (allowLatest && latestTurn) queue.push(latestTurn);
@@ -56614,7 +56302,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       rawReceipts.set(pending,receipt);Memory.lastCaptureReceipt=receipt;
     }
 
-    return await enqueueCapturedRevision(liveScope.key,rawReceipts, async chatQueueTiming => {
+    const captureOutcome = await enqueueCapturedRevision(liveScope.key,rawReceipts, async chatQueueTiming => {
       let captured = 0;
       let duplicates = 0;
       let recoveryOnly = 0;
@@ -56743,6 +56431,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       }
       return { ok: true, captured, duplicates, recoveryOnly, scopeKey: liveScope.key };
     });
+    // A captured packet is saved unbound until the committed host pair confirms it. The
+    // retired finalized-binding monitor polled for that; the pull sync binds it now, on the
+    // same chat_output event, keeping the packet's lineage and authorship.
+    if (Number(captureOutcome?.captured || 0) > 0) {
+      const syncPromise = runHayakuAutoSync(liveScope, 'chat_output', { waitForCompletion: observation?.awaitSync === true }).catch(() => null);
+      if (observation?.awaitSync === true) await syncPromise;
+    }
+    return captureOutcome;
   };
 
   const captureHayakuOutput = async (content = '', captureSource = 'afterRequest', requestType = '') => {
@@ -56946,13 +56642,6 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       ? { matched: true, mode: 'append_target_time_affinity' }
       : { matched: false, mode: 'mismatch' };
   };
-  // otherAX canonical mode writes a turn's packet inside afterRequest, and nothing else does. When
-  // the host never calls afterRequest for a reply (live chat 2026-11-17, T12: the reply finished,
-  // but neither HAYAKU nor LIBRA saw afterRequest), the turn was left as 패킷 누락 until someone
-  // pressed repair. This runs that same single-turn repair once in its place: the one otherAX call
-  // the turn would have spent anyway. A slow afterRequest gets a grace period first, and a turn
-  // whose afterRequest ran (and failed) is left to the user as before.
-  const MISSED_AFTER_REQUEST_REPAIR_DELAY_MS = 15000;
   const AUTO_CATCHUP_BACKOFF_MS = 180000;
   const runCoalescedAutoCatchup = async (scopeKey, runner, options = {}) => {
     const key = text(scopeKey || '').trim();
@@ -57008,56 +56697,6 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   };
   const afterRequestAttemptedOrSettled = pending => pending?.afterRequestRepair?.attempted === true
     || ['in_progress', 'suspended', 'packet_already_usable', 'candidate_returned_pending_commit', 'committed_chat_output_verified'].includes(pending?.afterRequestRepair?.outcome);
-  const scheduleMissedAfterRequestCanonicalPacket = pending => {
-    const scopeKey = text(pending?.scope?.key);
-    const turn = Math.max(0, Number(pending?.lineage?.targetPairIndex || 0) || 0);
-    const requestNonce = text(pending?.lineage?.requestNonce);
-    if (!scopeKey || !turn) return false;
-    const state = Memory.nativeRecovery;
-    if (!(state.missedAfterRequestRepairs instanceof Set)) state.missedAfterRequestRepairs = new Set();
-    if (!(state.missedAfterRequestRetryCounts instanceof Map)) state.missedAfterRequestRetryCounts = new Map();
-    const key = `${scopeKey}|${turn}|${requestNonce}`;
-    if (state.missedAfterRequestRepairs.has(key)) return false;
-    state.missedAfterRequestRepairs.add(key);
-    const retryIfTransient = () => {
-      if (Memory.unloaded || !ownsRuntime()) return false;
-      const count = Number(state.missedAfterRequestRetryCounts.get(key) || 0);
-      if (count >= 2) return false;
-      state.missedAfterRequestRetryCounts.set(key, count + 1);
-      state.missedAfterRequestRepairs.delete(key);
-      return scheduleMissedAfterRequestCanonicalPacket(pending);
-    };
-    pushOperationLog('native_recovery:missed_after_request_repair_scheduled', { scopeKey, pairIndex: turn, requestNonce, delayMs: MISSED_AFTER_REQUEST_REPAIR_DELAY_MS }, 'info');
-    const timer = setTimeout(async () => {
-      const skip = reason => pushOperationLog('native_recovery:missed_after_request_repair_skipped', { scopeKey, pairIndex: turn, requestNonce, reason }, 'info');
-      try {
-        if (Memory.unloaded || !ownsRuntime()) return;
-        if (afterRequestAttemptedOrSettled(pending)) return skip('after_request_ran');
-        // The otherAX canonical switch (or Mode A afterRequest auto-repair when host skipped afterRequest) opts in cleanly once.
-        if (pending?.otherAxCanonicalPacket === true && Memory.settings?.otherAxCanonicalPacket !== true) return skip('otherax_canonical_off');
-        if (pending?.otherAxCanonicalPacket !== true && Memory.settings?.otherAxCanonicalPacket !== true && !afterRequestAutoRepairActive()) return skip('after_request_auto_repair_off');
-        if (Number(Memory.modelReqActiveUntil || 0) > now()) {
-          retryIfTransient();
-          return skip('model_request_lease_active');
-        }
-        const scope = await RisuCompat.currentChatScope().catch(() => null);
-        if (scope?.key !== scopeKey) {
-          retryIfTransient();
-          return skip('chat_changed');
-        }
-        pushOperationLog('native_recovery:missed_after_request_repair_started', { scopeKey, pairIndex: turn, requestNonce }, 'info');
-        const result = await runCoalescedAutoCatchup(scopeKey, () => runNativeMissingTurnBatch({ scopeKey, targetTurns: [turn], minimized: true }));
-        if (result?.ok !== true && result?.reason === 'native_recovery_busy') retryIfTransient();
-        pushOperationLog('native_recovery:missed_after_request_repair_finished', {
-          scopeKey, pairIndex: turn, requestNonce, ok: result?.ok === true, reason: text(result?.reason || ''), physicalCalls: Number(result?.physicalCalls || 0)
-        }, result?.ok === true ? 'success' : 'warn');
-      } catch (error) {
-        pushOperationLog('native_recovery:missed_after_request_repair_finished', { scopeKey, pairIndex: turn, requestNonce, ok: false, reason: text(error?.message || error) }, 'warn');
-      }
-    }, MISSED_AFTER_REQUEST_REPAIR_DELAY_MS);
-    try { timer?.unref?.(); } catch (_) {}
-    return true;
-  };
   const finalizedChatPacketCandidate = (pending, liveScope) => {
     if (!pending?.scope?.key || liveScope?.key !== pending.scope.key || liveScope?.chatMessagesAvailable !== true) return null;
     const snapshot = authoritativeChatSnapshot(liveScope.chatMessages, liveScope);
@@ -58179,6 +57818,31 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         const record = liveChatLedgerRecordFromPacket(packet, pair, scope);
         if (!record) continue;
         const previous = byId.get(record.recordId);
+        const sameVariant = !previous
+          ? [...byId.values()].find(candidate => storageRecordsDescribeSameVariant(candidate, record)) || null
+          : null;
+        if (sameVariant) {
+          const identityChanged = [
+            'userMessageIdHash',
+            'assistantMessageIdHash',
+            'userHash',
+            'assistantVisibleHash'
+          ].some(key => text(sameVariant?.[key] || '') !== text(record?.[key] || ''));
+          if (!identityChanged) continue;
+          byId.set(sameVariant.recordId, {
+            ...sameVariant,
+            userMessageIdHash: record.userMessageIdHash || sameVariant.userMessageIdHash,
+            assistantMessageIdHash: record.assistantMessageIdHash || sameVariant.assistantMessageIdHash,
+            userHash: record.userHash || sameVariant.userHash,
+            assistantVisibleHash: record.assistantVisibleHash || sameVariant.assistantVisibleHash,
+            userMessageIdentityStable: record.userMessageIdentityStable === true || sameVariant.userMessageIdentityStable === true,
+            capturedAt: Math.max(0, Number(sameVariant.capturedAt || record.capturedAt || 0) || 0),
+            boundAt: Number(sameVariant.boundAt || 0) > 0 ? sameVariant.boundAt : record.boundAt
+          });
+          updated += 1;
+          if (packet?.captureNormalized === true) normalizedUpdated += 1;
+          continue;
+        }
         if (previous?.hash === record.hash) {
           const identityChanged = [
             'userMessageIdHash',
@@ -58438,6 +58102,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         || Number(Boolean(b.ownerTurnNodeId)) - Number(Boolean(a.ownerTurnNodeId))
         || Number(b.sourcePriority || 0) - Number(a.sourcePriority || 0)
       ))[0];
+      const positiveBoundAts = group.map(record => Number(record.boundAt || 0) || 0).filter(value => value > 0);
       const result = normalizeStorageRecord({
         ...winner,
         userHash: authority.userHash || winner.userHash || '',
@@ -58451,7 +58116,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         memoryClass: stateSource.memoryClass || winner.memoryClass || 'live',
         sourcePriority: Math.max(...group.map(record => Number(record.sourcePriority || 0) || 0)),
         capturedAt: Math.min(...group.map(record => Number(record.capturedAt || 0) || now())),
-        boundAt: Math.max(...group.map(record => Number(record.boundAt || 0) || 0)),
+        boundAt: positiveBoundAts.length ? Math.min(...positiveBoundAts) : 0,
         // Preserve the original capture lineage instead of replacing it with the
         // later live-chat migration's synthetic legacy record id.
         recordId: winner.recordId,
@@ -68412,8 +68077,6 @@ function mountMemorySuiteReanalysisReview(container,config) {
         compactNativeWireContext,
         nativeAnalysisUserPrompt,
         nativeColdStartBatchUserPrompt,
-        parseHayakuFastFlatPacket,
-        parseHayakuFastFlatBatch,
         resolveHayakuLlmMode,
         syncLiveChatHayaku,
         runHayakuAutoSync,
@@ -68944,7 +68607,10 @@ function mountMemorySuiteReanalysisReview(container,config) {
         }
         Memory.captureBackendObservedRuns += 1;
         Memory.captureBackendLastEventAt = now();
-        const concealed = concealBarePacketMarkers(content);
+        // The in-band repair writes the missing current packet into this response with its
+        // request lineage (one bounded Other AX call). The pull sync only backs it up; it
+        // starts after the repair so both never analyze the same turn at once.
+        const concealed = concealBarePacketMarkers(await repairCurrentPacketInsideAfterRequest(content, requestType, { deferOtherAxCanonical: true }));
         Promise.resolve().then(() => runHayakuAutoSync(null, 'after_request')).catch(() => {});
         if (Memory.captureBackend === HAYAKU_CAPTURE_BACKENDS.AFTER_REQUEST_RECONCILE) {
           const captured = await captureHayakuOutput(concealed, 'afterRequest', requestType);

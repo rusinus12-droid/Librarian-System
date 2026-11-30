@@ -19,5 +19,5 @@ test('already hidden, incomplete, comment-breaking and packet-free content is un
    packet.replace('{"meta"','{"note":"-->","meta"'),'평범한 본문',42])assert.equal(conceal(value),value);
 });
 test('the afterRequest return path applies it after the in-band repair',()=>{
- assert.match(source,/const repairedContent = concealBarePacketMarkers\(await repairCurrentPacketInsideAfterRequest\(content, requestType\)\);/);
+ assert.match(source,/const concealed = concealBarePacketMarkers\(await repairCurrentPacketInsideAfterRequest\(content, requestType, \{ deferOtherAxCanonical: true \}\)\);/);
 });
