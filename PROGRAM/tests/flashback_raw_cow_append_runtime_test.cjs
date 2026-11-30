@@ -58,7 +58,9 @@ for(const damage of ['removed-raw','altered-raw','removed-vector'])test('reused 
    else if(damage==='removed-vector')fs.unlinkSync(x.safeLocalStorage.fileFor(vectorKey));
    else{const e=JSON.parse(fs.readFileSync(x.pluginStorage.fileFor(rawKey),'utf8')),page=JSON.parse(e.value);page.records[0].text+=' post-attestation-tamper';page.checksum=t.storageShardChecksum(page.records);e.value=JSON.stringify(page);fs.writeFileSync(x.pluginStorage.fileFor(rawKey),JSON.stringify(e),'utf8');}
   }return null;};
-  await assert.rejects(x.append(129),error=>error.code==='FLASHBACK_REBUILD_COMMIT_READBACK_FAILED');assert(mutated);x.pluginStorage.fault=null;
+  x.f.currentChat.message.push(...turnMessages(129,'A'));x.f.currentChat.messages=x.f.currentChat.message;
+  const source=x.currentSources().at(-1);
+  await assert.rejects(t.ingestSources([source],x.cfg,x.scope,{deferEmbedding:true,replaceTurnPair:true,skipEpisodeRebuild:true,verifyCommitReadbackBeforeManifestSwap:true}),error=>error.code==='FLASHBACK_REBUILD_COMMIT_READBACK_FAILED');assert(mutated);x.pluginStorage.fault=null;
   assert.equal(await x.pluginStorage.getItem(manifestKey),headRaw,'failed candidate never replaces owner head');assert.equal(x.providerCalls(),0);
  }finally{await x.dispose();}
 });
