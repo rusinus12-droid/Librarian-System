@@ -10,7 +10,7 @@ const ownerLine='    let latestRecallPublicationOwner = null;';
 const prefix=source.slice(Math.max(0,start-100),start).includes(ownerLine)?ownerLine+'\n':'';
 const plain=value=>JSON.parse(JSON.stringify(value));
 function fixture({oldPhase='before_branch_reconcile',sameScope=false,currentEarly=false,oldContextResolves=false,rawEarlyFailure=''}={}){
- let seq=0,enter,release;const entered=new Promise(r=>enter=r),blocked=new Promise(r=>release=r),Runtime={lastInjection:'prior'},state={captureBackend:'none',bootstrapReferenceCache:new Map(),pendingBoundaryRecoveryCheckedScopes:new Set(),lastRequestScope:{scope:{scopeKey:'unrelated-prior'}}};
+ let seq=0,enter,release;const entered=new Promise(r=>enter=r),blocked=new Promise(r=>release=r),Runtime={lastInjection:'prior'},state={captureBackend:'none',bootstrapReferenceCache:new Map(),liveRawSyncCursors:new Map(),lastRequestScope:{scope:{scopeKey:'unrelated-prior'}}};
  const scope=id=>({scopeKey:sameScope?'same-scope':'scope-'+id,chatId:'chat-'+id});
  const fail=message=>Object.assign(new Error(message),{code:'SYNTHETIC_DEPENDENCY_FAILURE'});
  const context={Runtime,state,DEFAULT_RESPONSE_INJECTION_MODE:'fixture-default',LIBRA_CAPTURE_BACKENDS:{CHAT_OUTPUT_V3:'capture'},RECALL_REQUEST_BUDGET_MS:1000,RECALL_TIMEOUT_EXTENSION_MS:10000,RECALL_STEP_BUDGET_MS:1000,
@@ -23,13 +23,14 @@ function fixture({oldPhase='before_branch_reconcile',sameScope=false,currentEarl
    if(phase==='before_settings')return{enabled:true,autoAnalyze:false};
    if(phase==='before_background_drain')return null;
    if(phase==='before_context')return{scope:scope(g.id),chat:{}};
+   if(phase==='before_scope_settings')return{enabled:true,autoAnalyze:false};
    if(phase==='before_branch_reconcile')throw fail('newer_failure');
    throw Error('unexpected test phase:'+phase);
-  },loadMemorySettings(){},resolveContext(){},buildPairs:()=>[],clearStaleMemoryInjectionDebug(){},
+  },loadMemorySettings(){},resolveContext(){},invalidateReceiptValidationCharacterId(){},hasLegacyResponseProvenance:()=>false,CurrentInputRequestKind:{isHardAuxiliaryPrompt:()=>false},currentTurnRole:item=>String(item?.role||''),resolveCurrentTurnEvidence:()=>({text:''}),parseLibrarianOocRequest:()=>({active:false,targets:{},queryText:''}),loadEffectiveMemorySettings:()=>({enabled:true,autoAnalyze:false}),messageIdentity:()=>({canonical:false,id:''}),buildPairs:()=>[],clearStaleMemoryInjectionDebug(){},
   rawChatMessages:()=>[],messageRole:()=>'',cleanMessageText:()=>'',digest:()=>'',sourceDigest:()=>'',
   normalizeRequestType:String,clone:plain,string:v=>String(v??''),compact:(v,n)=>String(v??'').slice(0,n),asObject:v=>v&&typeof v==='object'?v:{},
   liveTailDiagnosticSnapshot:v=>v??null,warn(){},scheduleGuiTraceRefresh(){}};
- const helpersStart=source.indexOf('    const memoryInjectionScopeMatches = (left, right) => {'),helpersEnd=source.indexOf('    const scheduleBeforeRequestRecovery = async ',helpersStart);
+ const helpersStart=source.indexOf('    const memoryInjectionScopeMatches = (left, right) => {'),helpersEnd=source.indexOf('    const scheduleBeforeRequestPullSync = async ',helpersStart);
  assert(helpersStart>0&&helpersEnd>helpersStart,'exact real diagnostic clear helper region');
  vm.createContext(context);vm.runInContext(source.slice(helpersStart,helpersEnd)+prefix+source.slice(start,end)+'\nglobalThis.hook=beforeRequest;',context,{filename:sourcePath});
  return{context,Runtime,state,entered,release,scope};
@@ -40,7 +41,7 @@ test('current failing recall still publishes fail-open diagnostics for its own s
  assert.equal(f.Runtime.lastMemoryRecallViewer.error,'newer_failure');assert.equal(f.Runtime.lastMemoryRecallViewer.scopeKey,'scope-1');assert.equal(f.Runtime.lastMemoryRecallViewer.failOpen,true);assert.equal(f.Runtime.lastInjection,'');
 });
 test('maintenance and graph quota failures retain a typed diagnostic instead of an empty error code',async()=>{
- for(const [message,code]of [['server_maintenance_in_progress','LIBRA_STORAGE_MAINTENANCE'],['LIBRA_GRAPH_RESOURCE_RETAINED_BYTE_BUDGET','LIBRA_GRAPH_RESOURCE_RETAINED_BYTE_BUDGET']]){
+ for(const [message,code]of [['server_maintenance_in_progress','LIBRA_STORAGE_MAINTENANCE'],['LIBRA_MEMORY_RESOURCE_RETAINED_BYTE_BUDGET','LIBRA_MEMORY_RESOURCE_RETAINED_BYTE_BUDGET']]){
   const f=fixture({currentEarly:true,rawEarlyFailure:message});
   await f.context.hook([{role:'user',content:'current request'}],'model');
   assert.equal(f.Runtime.lastMemoryRecallViewer.errorCode,code);

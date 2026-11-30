@@ -2677,7 +2677,11 @@ function __libraNarrativeStripPatch(value) {
     },
     hookStatus: { input: false, beforeRequest: false, afterRequest: false, output: false, retraceIpc: false, replacerPermission: 'unknown', unload: false, setting: false, button: false, chatButton: false },
     hostRuntimeInfo: null,
-    hostRuntimeInfoError: ''
+    hostRuntimeInfoError: '',
+    scopeMemoryCache: null,
+    lastAutoSync: null,
+    lastObservedDisplayChatKey: '',
+    displayChatSwitchCount: 0
   };
 
   const log = (...args) => {
@@ -31131,7 +31135,6 @@ section[data-plugin-chat-panel="${id}"]{padding:0!important;border:0!important;b
         }
     };
     const RisuCompat = (() => {
-        let localStorePromise = null;
         const candidates = () => {
             const values = [];
             const add = value => {
@@ -31178,7 +31181,6 @@ section[data-plugin-chat-panel="${id}"]{padding:0!important;border:0!important;b
         const api = () => candidates()[0] || null;
         const host = name => candidates().find(candidate => typeof candidate?.[name] === 'function') || api();
         const storageHost = () => candidates().find(candidate => candidate?.pluginStorage) || api();
-        const has = name => typeof host(name)?.[name] === 'function';
         const isLocalNetworkUrl = url => {
             try {
                 const hostname = new URL(String(url || '')).hostname.toLowerCase();
@@ -31426,141 +31428,14 @@ section[data-plugin-chat-panel="${id}"]{padding:0!important;border:0!important;b
             }
         });
         const pluginStorage = MemorySuiteStorageBridge.createPluginStorageProxy(legacyPluginStorage);
-        const getLocalStore = async () => {
-            if (!localStorePromise) {
-                localStorePromise = (async () => {
-                    for (const runtime of candidates()) {
-                        try {
-                            if (typeof runtime?.getLocalPluginStorage === 'function') {
-                                const store = await runtime.getLocalPluginStorage();
-                                if (store?.getItem && store?.setItem) return { kind: 'localPluginStorage', store, structured: true };
-                            }
-                        }
-                        catch (_) { }
-                    }
-                    for (const runtime of candidates()) {
-                        try {
-                            if (runtime?.safeLocalStorage?.getItem && runtime?.safeLocalStorage?.setItem) {
-                                return { kind: 'safeLocalStorage', store: runtime.safeLocalStorage, structured: false };
-                            }
-                        }
-                        catch (_) { }
-                    }
-                    return { kind: 'unavailable', store: null, structured: false };
-                })();
-            }
-            return await localStorePromise;
-        };
-        const localGetItem = async key => {
-            const holder = await getLocalStore();
-            const storage = MemorySuiteStorageBridge.createLocalStorageProxy(holder.store);
-            if (!storage?.getItem) return null;
-            const value = await storage.getItem(key);
-            if (holder.structured || value == null || typeof value !== 'string') return value;
-            try { return JSON.parse(value); }
-            catch (_) { return value; }
-        };
-        const localSetItem = async (key, value) => {
-            const holder = await getLocalStore();
-            const storage = MemorySuiteStorageBridge.createLocalStorageProxy(holder.store);
-            if (!storage?.setItem) return false;
-            await storage.setItem(key, holder.structured ? value : JSON.stringify(value));
-            return true;
-        };
-        const localRemoveItem = async key => {
-            const holder = await getLocalStore();
-            const storage = MemorySuiteStorageBridge.createLocalStorageProxy(holder.store);
-            if (!storage?.removeItem) return false;
-            await storage.removeItem(key);
-            return true;
-        };
-        const replacerWrappers = new Map();
-        const requestOptionalPermission = async (name) => {
-            const runtime = host('requestPluginPermission');
-            if (typeof runtime?.requestPluginPermission !== 'function')
-                return null;
-            try {
-                return !!(await runtime.requestPluginPermission(name));
-            }
-            catch (_) {
-                return false;
-            }
-        };
-        const addReplacer = async (type, handler) => {
-            const runtime = host('addRisuReplacer');
-            if (typeof runtime?.addRisuReplacer !== 'function' || typeof handler !== 'function')
-                return false;
-            if (await requestOptionalPermission('replacer') === false)
-                return false;
-            const wrapped = async (...args) => {
-                try {
-                    return await handler(...args);
-                }
-                catch (error) {
-                    recordRuntimeDebug('error', `[LIBRA] ${type} handler failed:`, error?.message || error);
-                    return args?.[0];
-                }
-            };
-            const registered = await runtime.addRisuReplacer(type, wrapped);
-            if (registered === false)
-                return false;
-            replacerWrappers.set(handler, wrapped);
-            return true;
-        };
-        const removeReplacer = async (type, handler) => {
-            const runtime = host('removeRisuReplacer');
-            if (typeof runtime?.removeRisuReplacer !== 'function')
-                return false;
-            const wrapped = replacerWrappers.get(handler) || handler;
-            const removed = await runtime.removeRisuReplacer(type, wrapped);
-            if (removed !== false)
-                replacerWrappers.delete(handler);
-            return removed !== false;
-        };
         const callHost = async (name, fallback, ...args) => {
             const runtime = host(name);
             return typeof runtime?.[name] === 'function' ? await runtime[name](...args) : fallback;
         };
         return Object.freeze({
-            api,
-            host,
-            has,
             request,
             pluginStorage,
-            localGetItem,
-            localSetItem,
-            localRemoveItem,
-            getArgument: name => callHost('getArgument', undefined, name),
-            getCharacter: () => callHost('getCharacter', null),
-            getCurrentCharacterIndex: () => callHost('getCurrentCharacterIndex', -1),
-            getCurrentChatIndex: () => callHost('getCurrentChatIndex', -1),
-            getChatFromIndex: (characterIndex, chatIndex) => callHost('getChatFromIndex', null, characterIndex, chatIndex),
-            addReplacer,
-            removeReplacer,
-            async addChatListener(mode, handler) {
-                try {
-                    return (await callHost('addRisuScriptHandler', false, mode, handler)) !== false;
-                }
-                catch (_) {
-                    return false;
-                }
-            },
-            async removeChatListener(mode, handler) {
-                try {
-                    return (await callHost('removeRisuScriptHandler', false, mode, handler)) !== false;
-                }
-                catch (_) {
-                    return false;
-                }
-            },
-            async onUnload(handler) {
-                try {
-                    return (await callHost('onUnload', false, handler)) !== false;
-                }
-                catch (_) {
-                    return false;
-                }
-            }
+            getArgument: name => callHost('getArgument', undefined, name)
         });
     })();
     const RuntimeDebug = (() => {
@@ -35967,6 +35842,8 @@ function createLibraReadonlySourceContext(owner) {
     // another in-plugin writer committing the same manifest between this document's
     // load and its save.
     const manifestWriteRevisions = new Map();
+    const manifestPersistedDigests = new Map();
+    const canonicalVariantIndexDigests = new Map();
     const unavailableManifestKeys = new Set();
     const manifestRevisionOf = storageKey => Number(manifestWriteRevisions.get(storageKey) || 0);
     const safeManifestBasis = manifest => {
@@ -36015,11 +35892,6 @@ function createLibraReadonlySourceContext(owner) {
     const CONTINUITY_STATE_MAX_PROMPT_CHARS = 18000;
     const RUN_SCHEMA = 'libra.execution_run.v1';
     const WORK_SCHEMA = 'libra.memory_work.v1';
-    const PENDING_LIVE_BOUNDARY_ENTRY_SCHEMA = 'libra.pending_live_boundary.v1';
-    const PENDING_LIVE_BOUNDARY_STORE_SCHEMA = 'libra.pending_live_boundary_store.v1';
-    const PENDING_LIVE_BOUNDARY_MAX_ENTRIES = 4;
-    const PENDING_LIVE_BOUNDARY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-    const PENDING_LIVE_BOUNDARY_AUTO_RECOVERY_MAX_ADVANCE = 1;
     const MEMORY_INJECTION_MARKER = '[LIBRA 장기기억 — 관련 기억만 시간순으로 제공됨]';
 
 
@@ -36147,6 +36019,10 @@ function createLibraReadonlySourceContext(owner) {
     const PAIR_REVISION_CACHE_MAX_ENTRIES_PER_SCOPE = 4096;
     const PAIR_REVISION_CACHE_MAX_RETAINED_CHARS = 24 * 1024 * 1024;
     const PAIR_REVISION_CACHE_MAX_TOTAL_RETAINED_CHARS = 24 * 1024 * 1024;
+    const SCOPE_MEMORY_CACHE_MAX_SCOPES = 8;
+    const SCOPE_MEMORY_CACHE_MAX_MEMORIES_PER_SCOPE = 96;
+    const SCOPE_MEMORY_CACHE_MAX_RECEIPTS_PER_SCOPE = 128;
+    const SCOPE_MEMORY_CACHE_TTL_MS = 60000;
     const LIBRA_RESIDENT_MEMORY_MAX_BYTES = 128 * 1024 * 1024;
     const MICRO_QUEUE_CAPACITY = 64;
     const LIVE_SCAN_EMBEDDING_RETRY_LIMIT = 2;
@@ -36482,11 +36358,6 @@ function createLibraReadonlySourceContext(owner) {
       lastScanSchedule: null,
       lastAfterRequest: null,
       lastRequestScope: null,
-      lastBeforeRequestRecovery: null,
-      lastPendingBoundaryArm: null,
-      lastPendingBoundaryRecovery: null,
-      pendingBoundaryRecoveryInFlight: new Set(),
-      pendingBoundaryRecoveryCheckedScopes: new Set(),
       memoryRunCount: 0,
       currentRun: null,
       nativeCopyChecks: new Map(),
@@ -36503,6 +36374,14 @@ function createLibraReadonlySourceContext(owner) {
         pruned: 0, evictions: 0, pairBuilds: 0, pairReuses: 0, retainedChars: 0,
         lastCacheKey: '', lastObservationHash: ''
       },
+      scopeMemoryCacheStats: {
+        hits: 0, misses: 0, writes: 0, invalidations: 0, evictions: 0, scopeCount: 0
+      },
+      liveRawSyncCursors: new Map(),
+      lastLiveRawSync: null,
+      autoSyncInFlight: new Map(),
+      lastAutoSyncByScope: new Map(),
+      lastAutoSync: null,
       branchAuditInFlight: new Map(),
       lastNativeCopy: null,
       lastNativeCopyCheck: null,
@@ -38317,6 +38196,7 @@ function createLibraReadonlySourceContext(owner) {
     const fencedMemoryStorageSet = async (storageKey, serialized, writeOptions) => {
       const lease = state.unifiedWriterLeases?.get(storageKey);
       if (lease !== undefined && !(Array.isArray(lease) ? lease.includes(serialized) : lease === serialized)) throw new Error('UNIFIED_WRITER_BUSY');
+      scopeMemoryCache?.invalidateKey?.(storageKey);
       const fence = state.storageWriteFence.get(storageKey) || { revision: 0, serialized: '', pending: 0 };
       fence.revision = Math.max(0, Number(fence.revision || 0)) + 1;
       fence.serialized = serialized;
@@ -38664,7 +38544,164 @@ function createLibraReadonlySourceContext(owner) {
       deleteVerifiedRead(String(storageKey || ''));
       deleteVerifiedRead('stored\u0000' + String(storageKey || ''));
     };
-    const invalidateAllVerifiedReads = () => { verifiedReadWriteSeq++; verifiedReadStats.clears++; verifiedReadCache.clear(); verifiedReadCacheBytes = 0; verifiedReadStats.bytes = 0; verifiedReadStats.entries = 0; };
+    const scopeMemoryCache = (() => {
+      const buckets = new Map();
+      const stats = state.scopeMemoryCacheStats;
+      const syncCount = () => { stats.scopeCount = buckets.size; };
+      const touchBucket = (scopeKey, bucket) => {
+        buckets.delete(scopeKey);
+        buckets.set(scopeKey, bucket);
+        bucket.at = Date.now();
+        return bucket;
+      };
+      const ensureBucket = (scopeKey, signature) => {
+        const keyStr = string(scopeKey);
+        if (!keyStr) return null;
+        const existing = buckets.get(keyStr);
+        if (existing && existing.signature === signature) return touchBucket(keyStr, existing);
+        if (existing) { buckets.delete(keyStr); stats.invalidations += 1; }
+        while (buckets.size >= SCOPE_MEMORY_CACHE_MAX_SCOPES) {
+          buckets.delete(buckets.keys().next().value);
+          stats.evictions += 1;
+        }
+        const created = {
+          scopeKey: keyStr,
+          signature: string(signature),
+          at: Date.now(),
+          memories: new Map(),
+          receipts: new Map(),
+          manifest: null
+        };
+        buckets.set(keyStr, created);
+        syncCount();
+        return created;
+      };
+      const lruGet = (map, itemKey, signature) => {
+        const row = map.get(itemKey);
+        if (!row) return null;
+        if (row.signature !== signature || Date.now() - row.at >= SCOPE_MEMORY_CACHE_TTL_MS) {
+          map.delete(itemKey);
+          return null;
+        }
+        map.delete(itemKey);
+        map.set(itemKey, row);
+        return row;
+      };
+      const lruSet = (map, itemKey, entry, maxEntries) => {
+        if (map.has(itemKey)) map.delete(itemKey);
+        while (map.size >= maxEntries) {
+          map.delete(map.keys().next().value);
+          stats.evictions += 1;
+        }
+        map.set(itemKey, entry);
+      };
+      return Object.freeze({
+        getScope(scopeKey, signature) {
+          const bucket = buckets.get(string(scopeKey));
+          if (!bucket) return null;
+          if (bucket.signature !== string(signature) || Date.now() - bucket.at >= SCOPE_MEMORY_CACHE_TTL_MS) {
+            buckets.delete(string(scopeKey));
+            syncCount();
+            return null;
+          }
+          return touchBucket(string(scopeKey), bucket);
+        },
+        getImmutableMemory(scopeKey, storageKey, signature) {
+          const bucket = this.getScope(scopeKey, signature);
+          const row = bucket ? lruGet(bucket.memories, string(storageKey), string(signature)) : null;
+          if (row) { stats.hits += 1; return row; }
+          stats.misses += 1;
+          return null;
+        },
+        setImmutableMemory(scopeKey, storageKey, signature, value, bodySnapshot) {
+          const bucket = ensureBucket(scopeKey, signature);
+          if (!bucket || !storageKey || !value) return;
+          lruSet(bucket.memories, string(storageKey), {
+            signature: string(signature),
+            at: Date.now(),
+            value: clone(value),
+            bodySnapshot: string(bodySnapshot)
+          }, SCOPE_MEMORY_CACHE_MAX_MEMORIES_PER_SCOPE);
+          stats.writes += 1;
+        },
+        getImmutableReceipt(scopeKey, storageKey, signature) {
+          const bucket = this.getScope(scopeKey, signature);
+          const row = bucket ? lruGet(bucket.receipts, string(storageKey), string(signature)) : null;
+          if (row) { stats.hits += 1; return clone(row.value); }
+          stats.misses += 1;
+          return null;
+        },
+        setImmutableReceipt(scopeKey, storageKey, signature, value) {
+          const bucket = ensureBucket(scopeKey, signature);
+          if (!bucket || !storageKey || !value) return;
+          lruSet(bucket.receipts, string(storageKey), {
+            signature: string(signature),
+            at: Date.now(),
+            value: clone(value)
+          }, SCOPE_MEMORY_CACHE_MAX_RECEIPTS_PER_SCOPE);
+          stats.writes += 1;
+        },
+        getManifest(scopeKey, signature, expectedRevision) {
+          const bucket = this.getScope(scopeKey, signature);
+          const row = bucket?.manifest;
+          if (!row || row.signature !== string(signature)
+            || Number(row.revision || 0) !== Number(expectedRevision || 0)
+            || Date.now() - row.at >= SCOPE_MEMORY_CACHE_TTL_MS) {
+            stats.misses += 1;
+            return null;
+          }
+          stats.hits += 1;
+          return clone(row.value);
+        },
+        setManifest(scopeKey, signature, revision, value) {
+          const bucket = ensureBucket(scopeKey, signature);
+          if (!bucket) return;
+          bucket.manifest = {
+            signature: string(signature),
+            revision: Number(revision || 0),
+            at: Date.now(),
+            value: value ? clone(value) : null
+          };
+          stats.writes += 1;
+        },
+        invalidateScope(scopeKey) {
+          const keyStr = string(scopeKey);
+          if (buckets.delete(keyStr)) {
+            stats.invalidations += 1;
+            syncCount();
+          }
+          manifestPersistedDigests.delete(`${PREFIX}:scope:${keyStr}:manifest`);
+          canonicalVariantIndexDigests.delete(`${PREFIX}:scope:${keyStr}:canonical-variants:v1`);
+        },
+        invalidateKey(storageKey) {
+          const k = string(storageKey);
+          if (!k) return;
+          manifestPersistedDigests.delete(k);
+          canonicalVariantIndexDigests.delete(k);
+          for (const [scopeKey, bucket] of buckets) {
+            if (!k.startsWith(`${PREFIX}:scope:${scopeKey}:`)) continue;
+            if (k === `${PREFIX}:scope:${scopeKey}:manifest`) {
+              bucket.manifest = null;
+              stats.invalidations += 1;
+            }
+            if (bucket.memories.delete(k)) stats.invalidations += 1;
+            if (bucket.receipts.delete(k)) stats.invalidations += 1;
+          }
+        },
+        clear() {
+          if (buckets.size) stats.invalidations += 1;
+          buckets.clear();
+          manifestPersistedDigests.clear();
+          canonicalVariantIndexDigests.clear();
+          syncCount();
+        },
+        stats() {
+          return { ...stats, scopeCount: buckets.size };
+        }
+      });
+    })();
+    Runtime.scopeMemoryCache = scopeMemoryCache;
+    const invalidateAllVerifiedReads = () => { verifiedReadWriteSeq++; verifiedReadStats.clears++; verifiedReadCache.clear(); verifiedReadCacheBytes = 0; verifiedReadStats.bytes = 0; verifiedReadStats.entries = 0; scopeMemoryCache.clear(); };
     const commitVerifiedConditionalBatch = async prepared => {
       await closeBackgroundReadFramesForWrite();
       invalidateAllVerifiedReads();
@@ -38846,13 +38883,17 @@ function createLibraReadonlySourceContext(owner) {
         if (resources) return await resources.withValue(localRaw,() => resources.withValue(serverRow?.value ?? null,decode));
         const decoded = decode(); remember(decoded,false,serverPin,localRaw,serverRow?.value??null); return decoded;
       },
-      async setVerifiedJson(storageKey, value, scope) {
+      async setVerifiedJsonWithReadback(storageKey, value, scope) {
         const frame=scope&&nativeReadFrames.get(scope);
         await closeBackgroundReadFramesForWrite(storageKey,scope);
         await fencedMemoryStorageSet(storageKey, JSON.stringify(value));
         const stored = await this.getVerifiedJson(storageKey, scope, null);
         if (digest(stored) !== digest(value)) throw new Error(`LIBRA_VERIFIED_STORAGE_READBACK_FAILED:${storageKey}`);
         if(frame?.background)frame.acceptOwnWrite(storageKey);
+        return stored;
+      },
+      async setVerifiedJson(storageKey, value, scope) {
+        await this.setVerifiedJsonWithReadback(storageKey, value, scope);
         return true;
       },
       async setJson(storageKey, value, writeOptions) {
@@ -38897,9 +38938,11 @@ function createLibraReadonlySourceContext(owner) {
           localKey = string(normalizeLocalVectorRef(stored?.localVectorRef)?.localKey || '');
         } catch (_) {}
         invalidateVerifiedRead(storageKey);
+        scopeMemoryCache.invalidateKey(storageKey);
         await closeBackgroundReadFramesForWrite(storageKey);
         const removed = await LibraProviderBridge.storage.removeItem(storageKey);
         invalidateVerifiedRead(storageKey);
+        scopeMemoryCache.invalidateKey(storageKey);
         if (removed !== false && localKey) {
           state.localVectorCache.delete(localKey);
           try { await RisuCompat.localRemoveItem(localKey); } catch (_) {}
@@ -42026,17 +42069,6 @@ function createLibraReadonlySourceContext(owner) {
       publicationGeneration:scope=>manifestRevisionOf(key.manifest(scope))
     });
 
-    const ownerReadonlySourceContext = createLibraReadonlySourceContext({
-      readHost: async () => {
-        const host=getLiveApi(['getCharacter']);
-        if(typeof host?.getCharacter!=='function')throw Object.assign(new Error('NATIVE_IDENTITY_UNAVAILABLE'),{code:'NATIVE_IDENTITY_UNAVAILABLE'});
-        return await host.getCharacter();
-      },
-      projectSource: cleanMessageText, lineage: MemorySuiteHostLineage,
-      storage: { ...MemorySuiteStorageBridge, observeReadonlyRoute: MemorySuiteStorageBridge.observeOwnerReadonlyRoute }, isDisposed:()=>state.disposed,
-      publicationGeneration:scope=>manifestRevisionOf(key.manifest(scope))
-    });
-
     const countCandidatePairsCooperative = async (chat, options = {}) => {
       const checkAbort = () => options.checkAbort?.();
       const checkpoint = async () => {
@@ -42466,9 +42498,11 @@ function createLibraReadonlySourceContext(owner) {
         throw error;
       }
       const source = captureSource === 'risu_chat_output' ? captureSource : 'completed_pair_reconcile';
+      const priorMatch = previous?.schema === 'libra.completed_turn_capture.v1' && previous?.receiptKey === head.receiptKey;
+      const preserveOfficialSource = priorMatch && previous?.captureSource === 'risu_chat_output' && source === 'completed_pair_reconcile';
       const sources = Array.from(new Set([
-        ...asArray(previous?.schema === 'libra.completed_turn_capture.v1' && previous?.receiptKey === head.receiptKey
-          ? previous.captureSources : []), source
+        ...asArray(priorMatch ? previous.captureSources : []),
+        ...(preserveOfficialSource ? [] : [source])
       ].filter(value => value === 'risu_chat_output' || value === 'completed_pair_reconcile'))).sort();
       const rawSourceVariants={...asObject(previous?.rawSourceVariants)};
       for(const [variant,packet] of Object.entries(asObject(rawAttachment?.rawSourceVariants))){
@@ -42694,8 +42728,10 @@ function createLibraReadonlySourceContext(owner) {
           if (!/^LIBRA_VERIFIED_STORAGE_COPY_MISMATCH:/.test(string(error?.message || ''))) throw error;
         }
         if (receiptMatchesSource(verifiedReceipt)) {
-          const active = await readActiveCompletedTurnReceipt(scope, worldlineId, sessionEpoch, turn);
-          if (active.status !== 'verified') throw new Error(`LIBRA_COMPLETED_TURN_${active.status.toUpperCase()}`);
+          if (!nativeReadBudgets.has(scope) && freshReadDepth === 0 && !state.disposed) {
+            const sigMode = string(scope?._cachedMode || (await MemorySuiteStorageBridge.getScopeMode(scope, false).catch(() => null))?.mode || 'plugin_only');
+            scopeMemoryCache.setImmutableReceipt(scope.scopeKey, receiptKey, verifiedReadSignature(sigMode), verifiedReceipt);
+          }
           const sourceChangedReanalysis = await reserveSourceChangedMicroWork(verifiedReceipt);
           let captureStatus = 'pending_reconciliation', captureError = '';
           let attachment;
@@ -42812,9 +42848,14 @@ function createLibraReadonlySourceContext(owner) {
         }
       }
       // A verified immutable receipt is sufficient: transport only its pointer.
-      if (!priorReceipt) {
+      let confirmedReceipt = priorReceipt;
+      if (!confirmedReceipt) {
         if (options.beforeWrite) await options.beforeWrite();
-        await storage.setVerifiedJson(receiptKey, receipt, scope);
+        confirmedReceipt = await storage.setVerifiedJsonWithReadback(receiptKey, receipt, scope);
+      }
+      if (!nativeReadBudgets.has(scope) && freshReadDepth === 0 && !state.disposed && receiptMatchesSource(confirmedReceipt)) {
+        const sigMode = string(scope?._cachedMode || (await MemorySuiteStorageBridge.getScopeMode(scope, false).catch(() => null))?.mode || 'plugin_only');
+        scopeMemoryCache.setImmutableReceipt(scope.scopeKey, receiptKey, verifiedReadSignature(sigMode), confirmedReceipt);
       }
       const current = await resolveReceiptValidationContext();
       const currentPair = string(current?.scope?.scopeKey || '') === string(scope.scopeKey)
@@ -42824,9 +42865,7 @@ function createLibraReadonlySourceContext(owner) {
         throw new Error('LIBRA_COMPLETED_TURN_SOURCE_CHANGED');
       }
       if (options.beforeWrite) await options.beforeWrite();
-      await storage.setVerifiedJson(headKey, head, scope);
-      const confirmedHead = await storage.getVerifiedJson(headKey, scope, null);
-      const confirmedReceipt = await storage.getVerifiedJson(receiptKey, scope, null);
+      const confirmedHead = await storage.setVerifiedJsonWithReadback(headKey, head, scope);
       if (confirmedHead?.revisionId !== revisionId || !receiptMatchesSource(confirmedReceipt)) {
         throw new Error('LIBRA_COMPLETED_TURN_COMMIT_READBACK_FAILED');
       }
@@ -43744,10 +43783,389 @@ function createLibraReadonlySourceContext(owner) {
       }
       Object.defineProperty(result, 'settledSnapshot', { value: { context: settledContext, pairs: settledPairs } });
       state.lastSourceReceiptReconcile = result;
+      if (!historical && result.pending === 0) {
+        setLiveRawSyncCursor(context.scope.scopeKey, hostWorldlineIdForScope(context.scope), settledPairs, 0);
+      }
       return result;
     };
     const reconcileCompletedTurnReceipts = (context,pairs,options={}) => withBackgroundReadJob(context.scope,
       scope=>reconcileCompletedTurnReceiptsImpl({...context,scope},pairs,options),{retryTornRead:true});
+    const liveRawTailFingerprint = (scopeKey, worldlineId, pairs = [], windowSize = BATCH_SIZE) => {
+      const list = asArray(pairs);
+      const tail = list.slice(-Math.max(BATCH_SIZE, Number(windowSize || BATCH_SIZE) || BATCH_SIZE));
+      return digest([
+        string(scopeKey),
+        string(worldlineId),
+        list.length,
+        tail.map(pair => `${Number(pair?.turn || 0)}:${completedTurnRevisionId(pair)}`)
+      ]);
+    };
+    const setLiveRawSyncCursor = (scopeKey, worldlineId, pairs = [], pending = 0, windowSize = BATCH_SIZE) => {
+      const keyStr = string(scopeKey);
+      if (!keyStr) return null;
+      const entry = {
+        scopeKey: keyStr,
+        worldlineId: string(worldlineId || 'main'),
+        observedTurns: asArray(pairs).length,
+        pending: Math.max(0, Number(pending || 0) || 0),
+        fingerprint: liveRawTailFingerprint(keyStr, worldlineId || 'main', pairs, windowSize),
+        at: Date.now()
+      };
+      if (state.liveRawSyncCursors.has(keyStr)) state.liveRawSyncCursors.delete(keyStr);
+      while (state.liveRawSyncCursors.size >= 32) {
+        state.liveRawSyncCursors.delete(state.liveRawSyncCursors.keys().next().value);
+      }
+      state.liveRawSyncCursors.set(keyStr, entry);
+      return entry;
+    };
+    const noteLiveRawSyncTurn = (context, pairs = [], pair = null) => {
+      const scopeKey = string(context?.scope?.scopeKey || '');
+      if (!scopeKey || !pair) return null;
+      const list = asArray(pairs);
+      return setLiveRawSyncCursor(scopeKey, hostWorldlineIdForScope(context.scope), list, 0, BATCH_SIZE);
+    };
+    const syncLiveChatRaw = async (contextValue = null, options = {}) => {
+      if (state.disposed) return { ok: true, skipped: true, reason: 'runtime_disposed', syncedTurns: [], duplicateTurns: [], changedTurns: [], pending: 0, rolledBack: false, gaps: [] };
+      const context = contextValue?.scope?.scopeKey ? contextValue : await resolveContext();
+      const scope = asObject(context?.scope);
+      const scopeKey = string(scope.scopeKey || '');
+      if (!scopeKey) return { ok: false, skipped: true, reason: 'scope_unavailable', retryable: true, syncedTurns: [], duplicateTurns: [], changedTurns: [], pending: 0, rolledBack: false, gaps: [] };
+      if (context?.transientUnstableChatIdentity === true) return { ok: true, skipped: true, reason: 'transient_missing_chat_id', scopeKey, syncedTurns: [], duplicateTurns: [], changedTurns: [], pending: 0, rolledBack: false, gaps: [] };
+      if (state.deletingScopes.has(scopeKey)) return { ok: true, skipped: true, reason: 'scope_deleting', scopeKey, syncedTurns: [], duplicateTurns: [], changedTurns: [], pending: 0, rolledBack: false, gaps: [] };
+      const pairs = Array.isArray(options.pairs) ? options.pairs : buildPairs(context.chat, scopeKey);
+      const worldlineId = hostWorldlineIdForScope(scope);
+      const windowSize = Math.max(BATCH_SIZE, Number(options.windowSize || (options.full ? 32 : BATCH_SIZE)) || BATCH_SIZE);
+      const tailFingerprint = liveRawTailFingerprint(scopeKey, worldlineId, pairs, windowSize);
+      const previousCursor = state.liveRawSyncCursors.get(scopeKey) || null;
+      const rollbackDetected = Boolean(previousCursor && pairs.length < Number(previousCursor.observedTurns || 0));
+      if (options.force !== true && !options.targetTurn && previousCursor?.fingerprint === tailFingerprint
+        && Number(previousCursor.pending || 0) === 0 && !rollbackDetected && options.reconcileBranch !== true) {
+        return {
+          ok: true, skipped: true, reason: 'already_synced', scopeKey, worldlineId,
+          observedTurns: pairs.length, syncedTurns: [], duplicateTurns: [], changedTurns: [],
+          pending: 0, rolledBack: false, gaps: []
+        };
+      }
+      const targetTurn = Math.max(0, Number(options.targetTurn || 0) || 0);
+      let candidates = targetTurn > 0
+        ? [pairs[targetTurn - 1]].filter(Boolean)
+        : pairs.slice(-windowSize);
+      const gapTurns = new Set();
+      if (!targetTurn && options.includeGaps === true && pairs.length > candidates.length) {
+        try {
+          const gapPairs = await findCompletedTurnGaps(context, pairs, pairs.slice(-1), { includeUnplanned: true });
+          const candidateTurns = new Set(candidates.map(item => Number(item.turn)));
+          for (const gp of gapPairs) {
+            gapTurns.add(Number(gp.turn));
+            if (!candidateTurns.has(Number(gp.turn))) candidates.unshift(gp);
+          }
+        } catch (_) {}
+      }
+      const syncedTurns = [], duplicateTurns = [], changedTurns = [], gaps = [], microTurns = [];
+      let pending = 0;
+      const captureSource = options.captureSource === 'risu_chat_output' ? 'risu_chat_output' : 'completed_pair_reconcile';
+      if (candidates.length) {
+        await enqueueReceipt(scopeKey, async () => {
+          await withBackgroundReadJob(scope, async jobScope => {
+            const jobContext = { ...context, scope: jobScope };
+            for (const pair of candidates) {
+              const turn = Number(pair?.turn || 0);
+              if (!turn) continue;
+              if (options.admitMicro !== true
+                && mainAfterRequestPairProof(jobContext, pair, state.mainAfterRequestHealth).ok
+                && !state.mainAfterRequestHealth?.microBoundary?.committedRevisionId) {
+                continue;
+              }
+              const expectedRevisionId = completedTurnRevisionId(pair);
+              if (options.force !== true) {
+                const activeExisting = await readActiveCompletedTurnReceipt(jobScope, worldlineId, 0, turn, {
+                  context: jobContext, pairs, skipFinalContextCheck: true
+                }).catch(() => null);
+                if (activeExisting?.status === 'verified' && activeExisting.receipt?.revisionId === expectedRevisionId) {
+                  const rawCheck = await readVerifiedCompletedTurnRawPacket(activeExisting.receipt, activeExisting.receiptKey, { jobContext }).catch(() => null);
+                  if (rawCheck?.status === 'verified') {
+                    syncedTurns.push(turn);
+                    duplicateTurns.push(turn);
+                    continue;
+                  }
+                }
+              }
+              let recoveryBoundary = null;
+              try {
+                await loadReceiptRecoveryJobs(jobScope);
+                const existingRecovery = state.receiptRecoveryJobs.get('receipt_' + digest(receiptRecoveryIdentity(jobContext, pair)));
+                if (existingRecovery && existingRecovery.status !== 'verified') {
+                  pending += 1;
+                  gaps.push({ turn, reason: existingRecovery.reason || existingRecovery.status });
+                  void runReceiptRecoveryJob({ jobId: existingRecovery.jobId }).catch(() => null);
+                  continue;
+                }
+                recoveryBoundary = await captureReceiptRecoveryBoundary(jobContext, pair);
+                const mainAfterRequestBoundary = options.mainAfterRequestBoundary || state.mainAfterRequestHealth;
+                const microPlanProof = options.admitMicro === true
+                  ? mainAfterRequestPairProof(jobContext, pair, mainAfterRequestBoundary)
+                  : { ok: false, reason: 'pull_sync_no_new_micro' };
+                if (microPlanProof.ok) mainAfterRequestBoundary.microBoundary.committedRevisionId = completedTurnRevisionId(pair);
+                const persisted = await persistCompletedTurnReceipt(jobContext, pair, captureSource, {
+                  deferInventory: true,
+                  admitMicroPlan: microPlanProof.ok,
+                  microPlanReason: microPlanProof.reason,
+                  microPlanBoundary: recoveryBoundary,
+                  mainAfterRequestBoundary,
+                  allowSourceChangeReanalysis: options.allowSourceChangeReanalysis !== false,
+                  suppressPlanRefusal: options.suppressPlanRefusal !== false || gapTurns.has(turn)
+                });
+                if (persisted?.status === 'verified') {
+                  syncedTurns.push(turn);
+                  if (persisted.duplicate) duplicateTurns.push(turn);
+                  if (!persisted.duplicate || persisted.sourceChangedReanalysis || persisted.rawVariantChanged) changedTurns.push(turn);
+                  if (options.admitMicro === true || persisted.sourceChangedReanalysis || gapTurns.has(turn)) {
+                    microTurns.push({ turn, revisionId: persisted.revisionId, sourceChangedReanalysis: persisted.sourceChangedReanalysis === true });
+                  }
+                }
+              } catch (error) {
+                if (error?.receiptPreparationRejected === true) throw error;
+                noteCompletedTurnReceiptFailure(jobContext, pair, recoveryBoundary, error);
+                pending += 1;
+                gaps.push({ turn, reason: compact(error?.message || error, 300) });
+              }
+            }
+          }, { retryTornRead: true });
+        });
+      }
+      if (microTurns.length && !state.disposed) {
+        for (const item of microTurns) {
+          void scheduleMicroForTurn(scope, worldlineId, 0, item.turn, item.revisionId,
+            gapTurns.has(item.turn) ? { manual: true, reason: 'receipt_gap_repair' } : { prepareInventory: true });
+        }
+      }
+      let branchReconcile = null;
+      let branchReconcileError = '';
+      if ((rollbackDetected || changedTurns.length > 0 || options.reconcileBranch === true) && options.reconcileBranch !== false) {
+        try {
+          branchReconcile = options.alreadyQueued === true
+            ? await reconcileCanonicalBranchBeforeRecallUnlocked(context, { pairs, reason: string(options.trigger || 'live_raw_sync_branch_reconcile') })
+            : await reconcileCanonicalBranchBeforeRecall(context, { pairs, reason: string(options.trigger || 'live_raw_sync_branch_reconcile') });
+        } catch (error) {
+          branchReconcileError = compact(error?.message || error, 300);
+        }
+      }
+      setLiveRawSyncCursor(scopeKey, worldlineId, pairs, pending, windowSize);
+      const summary = {
+        ok: pending === 0 && !branchReconcileError,
+        skipped: false,
+        trigger: string(options.trigger || 'manual'),
+        scopeKey,
+        worldlineId,
+        observedTurns: pairs.length,
+        syncedTurns,
+        duplicateTurns,
+        changedTurns,
+        pending,
+        rolledBack: rollbackDetected,
+        branchChanged: branchReconcile?.changed === true,
+        ...(branchReconcileError ? { branchReconcileError } : {}),
+        gaps,
+        at: Date.now()
+      };
+      state.lastLiveRawSync = clone(summary);
+      return summary;
+    };
+    const runLibraAutoSync = async (options = {}) => {
+      const trigger = string(options.trigger || 'manual');
+      if (state.disposed) return { ok: true, skipped: true, reason: 'runtime_disposed', trigger };
+      const context = options.context?.scope?.scopeKey ? options.context : await resolveContext();
+      const scope = asObject(context?.scope);
+      const scopeKey = string(scope.scopeKey || '');
+      if (!scopeKey) return { ok: false, skipped: true, reason: 'scope_unavailable', retryable: true, trigger };
+      if (context?.transientUnstableChatIdentity === true) {
+        return { ok: true, skipped: true, reason: 'transient_missing_chat_id', scopeKey, retryable: true, trigger };
+      }
+      if (state.deletingScopes.has(scopeKey)) {
+        return { ok: true, skipped: true, reason: 'scope_deleting', scopeKey, trigger };
+      }
+      if (options.force !== true && (trigger === 'startup' || trigger === 'startup_retry')
+        && (Runtime.inFlight || state.inFlight || state.timers.size > 0 || state.queues.size > 0
+          || state.receiptQueues.size > 0 || state.microQueues.size > 0 || state.nativeCopyInFlight.size > 0
+          || (state.mainAfterRequestHealth?.microBoundary && !state.mainAfterRequestHealth.microBoundary.committedRevisionId))) {
+        return { ok: true, skipped: true, retryable: true, reason: 'runtime_busy_defer_startup_sync', scopeKey, trigger };
+      }
+      if (state.autoSyncInFlight.has(scopeKey)) {
+        return await state.autoSyncInFlight.get(scopeKey);
+      }
+      const minIntervalMs = options.force === true ? 0 : Math.max(0, Number(options.minIntervalMs ?? 1500) || 0);
+      const previous = state.lastAutoSyncByScope.get(scopeKey) || null;
+      if (options.force !== true && previous && minIntervalMs > 0 && (Date.now() - Number(previous.at || 0)) < minIntervalMs) {
+        return { ...clone(previous), skipped: true, coalesced: true, reason: 'recent_auto_sync', trigger };
+      }
+
+      const task = (async () => {
+        const startedAt = Date.now();
+        const pairs = Array.isArray(options.pairs) ? options.pairs : buildPairs(context.chat, scopeKey);
+
+        // Step 1: Adopt native copied/branched chat lineage before raw/canonical checks.
+        const nativeCopy = await ensureNativeChatCopyAdopted(context, { force: options.force === true })
+          .catch(error => ({ ok: false, error: compact(error?.message || error, 300) }));
+
+        // Step 2: Pull-based raw completed-turn sync + branch/rollback check (zero LLM).
+        const rawSync = pairs.length === 0
+          ? { ok: true, skipped: true, reason: 'empty_chat', syncedTurns: [], duplicateTurns: [], changedTurns: [], pending: 0, rolledBack: false, gaps: [] }
+          : await syncLiveChatRaw(context, {
+            pairs,
+            trigger: `auto_sync:${trigger}`,
+            admitMicro: false,
+            reconcileBranch: options.force === true,
+            includeGaps: true,
+            force: options.force === true
+          }).catch(error => ({ ok: false, error: compact(error?.message || error, 300) }));
+
+        // Step 3: Self-check and zero-LLM repair (interrupted jobs, pending state journal, legacy keys).
+        let canonicalJob = null;
+        try {
+          canonicalJob = await recoverCanonicalJobAtStartup();
+          if (canonicalJob?.state === 'adopting') {
+            await resolveCanonicalCandidate({ jobId: canonicalJob.jobId, decision: 'adopt' });
+          }
+        } catch (error) {
+          canonicalJob = { error: compact(error?.message || error, 300) };
+        }
+        const stateTracking = await recoverPendingStateTrackingJournal(context, { force: options.force === true })
+          .catch(error => ({ ok: false, error: compact(error?.message || error, 300) }));
+        let legacyCleanup = null;
+        try {
+          const worldCleanup = await purgeLegacyWorldAdditionalData();
+          const pendingBoundaryCleanup = await cleanupLegacyPendingLiveBoundaries(context.scope);
+          legacyCleanup = { ok: true, worldCleanup, pendingBoundaryCleanup };
+        } catch (error) {
+          legacyCleanup = { ok: false, error: compact(error?.message || error, 300) };
+        }
+
+        const manifest = await loadManifest(context.scope, pairs.length);
+        const rawSettings = await loadMemorySettings();
+        const effectiveSettings = await loadEffectiveMemorySettings(scopeKey, { baseSettings: rawSettings });
+
+        // Step 4: Background embedding / vector maintenance (zero LLM).
+        let vectorMaintenance = { ok: true, skipped: true, reason: 'not_needed' };
+        if (options.skipVectorMaintenance !== true) {
+          await loadEmbeddingRebuildState().catch(() => null);
+          if (asArray(state.embeddingRebuild?.quarantine).some(item => !item.deletedAt && item.expiresAt && Date.parse(item.expiresAt) <= Date.now())) {
+            void cleanupQuarantinedVectors(false).catch(error => warn('LIBRA auto-sync quarantine cleanup failed', error));
+          }
+          const embeddingSettings = await loadEmbeddingSettings().catch(() => null);
+          if (!state.embeddingMigrationCheckedSignature) {
+            void runAutomaticLegacyVectorMigration({ force: false }).catch(() => null);
+          }
+          const rebuildBlocking = ['running', 'rebuild_required'].includes(string(state.embeddingRebuild?.status || ''));
+          if (!rebuildBlocking && embeddingSettings?.enabled !== false && !state.inFlight) {
+            const pendingVectorRefs = Object.values(asObject(manifest?.memories)).filter(ref => ref?.status === 'committed'
+              && (ref.embeddingStatus === 'pending' || (options.retryEmbeddings === true && ref.embeddingStatus === 'retry_pending')));
+            if (pendingVectorRefs.length > 0) {
+              vectorMaintenance = await flushUnifiedDerivedVectors(context, { retry: options.retryEmbeddings === true })
+                .catch(error => ({ ok: false, error: compact(error?.message || error, 300) }));
+            }
+          } else if (rebuildBlocking) {
+            vectorMaintenance = { ok: true, skipped: true, reason: 'embedding_rebuild_active_or_required' };
+          }
+        }
+
+        // Step 5: Bounded canonical catch-up ONLY for already-initialized chats.
+        // Untouched chats (0 current canonical memories) must NEVER run LLM cold-start automatically.
+        const committedCurrentRefs = Object.values(asObject(manifest?.memories))
+          .filter(ref => ref?.status === 'committed' && ref?.inheritedSessionHistory !== true && Number(ref?.sessionEpoch || 0) >= 0)
+          .sort((a, b) => Number(a?.turnRange?.start || 0) - Number(b?.turnRange?.start || 0));
+        const catchup = {
+          initialized: committedCurrentRefs.length > 0,
+          committedCurrentCount: committedCurrentRefs.length,
+          scheduled: false,
+          missingStartTurns: [],
+          reason: ''
+        };
+        if (committedCurrentRefs.length === 0) {
+          catchup.reason = 'untouched_chat_requires_manual_cold_start';
+        } else if (options.skipCatchUp === true) {
+          catchup.reason = 'catchup_skipped_by_option';
+        } else if (Runtime.settings?.enableLibrarian === false || rawSettings?.enableLibrarian === false || effectiveSettings?.enabled === false) {
+          catchup.reason = 'librarian_disabled';
+        } else if (effectiveSettings?.autoAnalyze === false || effectiveSettings?.autoCatchUpEnabled === false) {
+          catchup.reason = 'auto_catchup_disabled';
+        } else if (canonicalJobActive(state.canonicalJob) || state.inFlight || Runtime.inFlight) {
+          catchup.reason = 'analysis_already_active';
+        } else {
+          const completedWindows = Math.floor(pairs.length / BATCH_SIZE);
+          const committedStartSet = new Set(committedCurrentRefs.map(ref => Number(ref?.turnRange?.start || 0)));
+          const firstStart = Number(committedCurrentRefs[0]?.turnRange?.start || 1);
+          const missingStarts = [];
+          for (let startTurn = firstStart; startTurn <= Math.max(0, (completedWindows - 1) * BATCH_SIZE + 1); startTurn += BATCH_SIZE) {
+            if (committedStartSet.has(startTurn)) continue;
+            const ref = memoryRefForStart(manifest, startTurn);
+            if (ref?.status === 'committed') continue;
+            const failed = asObject(manifest?.failedBatches)[String(startTurn)];
+            if (failed && effectiveSettings?.autoRetry === false) continue;
+            missingStarts.push(startTurn);
+          }
+          catchup.missingStartTurns = missingStarts;
+          if (!missingStarts.length) {
+            catchup.reason = 'up_to_date';
+          } else if (state.timers.get('current')) {
+            catchup.reason = 'scan_already_scheduled';
+          } else {
+            catchup.scheduled = scheduleScan({
+              delay: 80,
+              reason: 'auto_sync_catchup',
+              expectedScope: clone(context.scope)
+            });
+            catchup.reason = catchup.scheduled ? 'bounded_catchup_scheduled' : 'catchup_schedule_rejected';
+          }
+        }
+
+        const summary = {
+          schema: 'libra.auto_sync.v1',
+          ok: rawSync?.ok !== false,
+          skipped: false,
+          trigger,
+          scopeKey,
+          characterId: string(scope.characterId || ''),
+          chatId: string(scope.chatId || ''),
+          worldlineId: hostWorldlineIdForScope(scope),
+          observedTurns: pairs.length,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          at: Date.now(),
+          nativeCopy: nativeCopy ? { ok: nativeCopy.ok !== false, adopted: nativeCopy.adopted === true, skipped: nativeCopy.skipped === true, reason: string(nativeCopy.reason || '') } : null,
+          rawSync,
+          canonicalJob: canonicalJob ? { state: string(canonicalJob.state || ''), jobId: string(canonicalJob.jobId || ''), error: string(canonicalJob.error || '') } : null,
+          stateTracking: stateTracking ? { ok: stateTracking.ok !== false, recovered: Number(stateTracking.recovered || 0), pending: Number(stateTracking.pending || 0) } : null,
+          legacyCleanup,
+          vectorMaintenance,
+          catchup
+        };
+        if (state.lastAutoSyncByScope.has(scopeKey)) state.lastAutoSyncByScope.delete(scopeKey);
+        while (state.lastAutoSyncByScope.size >= 16) {
+          state.lastAutoSyncByScope.delete(state.lastAutoSyncByScope.keys().next().value);
+        }
+        state.lastAutoSyncByScope.set(scopeKey, clone(summary));
+        state.lastAutoSync = clone(summary);
+        Runtime.lastAutoSync = clone(summary);
+        // Step 6: Refresh event-driven Attention button and open GUI diagnostics.
+        try { Runtime.onAutoSyncCompleted?.(clone(summary)); } catch (_) {}
+        return summary;
+      })();
+
+      state.autoSyncInFlight.set(scopeKey, task);
+      try {
+        return await task;
+      } finally {
+        if (state.autoSyncInFlight.get(scopeKey) === task) {
+          state.autoSyncInFlight.delete(scopeKey);
+        }
+      }
+    };
+    const getAutoSyncState = () => clone({
+      inFlightScopes: [...state.autoSyncInFlight.keys()],
+      lastAutoSync: state.lastAutoSync || null,
+      lastLiveRawSync: state.lastLiveRawSync || null,
+      liveRawCursorCount: state.liveRawSyncCursors.size,
+      scopeMemoryCacheStats: state.scopeMemoryCacheStats || null
+    });
     // The normal scan prepares only a bounded tail. An admitted older batch
     // needs its own five original receipts before the read-only canonical gate.
     const prepareSelectedCompletedTurnReceipts = async (context, pairs, startTurn, options = {}) => {
@@ -44019,22 +44437,50 @@ function createLibraReadonlySourceContext(owner) {
       return manifest;
     };
 
+    const manifestSemanticDigest = manifest => {
+      if (!manifest || typeof manifest !== 'object') return '';
+      const copy = { ...manifest };
+      delete copy.updatedAt;
+      return digest(stableReferenceJson(copy));
+    };
+
     const loadManifest = async (scope, observedTurn = 0, options = {}) => {
       const storageKey = key.manifest(scope);
-      let loaded;
-      if(unavailableManifestKeys.has(storageKey) || options.requireExisting===true){
-        // A normalized empty document cannot restore a lost durable basis.
-        // Only a physically verified existing owner manifest releases this fence.
-        loaded=await storage.getVerifiedJson(storageKey,scope,null);
-        if(!loaded || loaded.schema!==MANIFEST_SCHEMA || loaded.scopeKey!==scope.scopeKey
-          || loaded.characterId!==scope.characterId || loaded.chatId!==scope.chatId
-          || loaded.worldlineMeta?.scopeKey!==scope.scopeKey
-          || loaded.worldlineMeta?.worldlineId!==hostWorldlineIdForScope(scope)){
-          const error=new Error('manifest durable basis unavailable for required existing owner');
-          error.code='LIBRA_MANIFEST_DURABLE_RELOAD_UNAVAILABLE';throw error;
+      const scopeKey = string(scope?.scopeKey || '');
+      const canUseCache = !unavailableManifestKeys.has(storageKey)
+        && options.requireExisting !== true
+        && options.force !== true
+        && !nativeReadBudgets.has(scope)
+        && freshReadDepth === 0
+        && !state.disposed;
+      let cacheMode = string(scope?._cachedMode || '');
+      if (!cacheMode && canUseCache && typeof MemorySuiteStorageBridge?.getScopeMode === 'function') {
+        try { cacheMode = string((await MemorySuiteStorageBridge.getScopeMode(scope, false))?.mode || 'plugin_only'); }
+        catch (_) { cacheMode = 'plugin_only'; }
+      }
+      const cacheSig = canUseCache ? verifiedReadSignature(cacheMode || 'plugin_only') : '';
+      let loaded = null;
+      if (canUseCache && (cacheMode === 'plugin_only' || state.queues.has(scopeKey))) {
+        loaded = scopeMemoryCache.getManifest(scopeKey, cacheSig, manifestRevisionOf(storageKey));
+      }
+      if (loaded == null) {
+        if(unavailableManifestKeys.has(storageKey) || options.requireExisting===true){
+          // A normalized empty document cannot restore a lost durable basis.
+          // Only a physically verified existing owner manifest releases this fence.
+          loaded=await storage.getVerifiedJson(storageKey,scope,null);
+          if(!loaded || loaded.schema!==MANIFEST_SCHEMA || loaded.scopeKey!==scope.scopeKey
+            || loaded.characterId!==scope.characterId || loaded.chatId!==scope.chatId
+            || loaded.worldlineMeta?.scopeKey!==scope.scopeKey
+            || loaded.worldlineMeta?.worldlineId!==hostWorldlineIdForScope(scope)){
+            const error=new Error('manifest durable basis unavailable for required existing owner');
+            error.code='LIBRA_MANIFEST_DURABLE_RELOAD_UNAVAILABLE';throw error;
+          }
+          unavailableManifestKeys.delete(storageKey);
+        }else loaded=await storage.getJson(storageKey, null, scope);
+        if (loaded && canUseCache) {
+          scopeMemoryCache.setManifest(scopeKey, cacheSig, manifestRevisionOf(storageKey), loaded);
         }
-        unavailableManifestKeys.delete(storageKey);
-      }else loaded=await storage.getJson(storageKey, null, scope);
+      }
       // CAS basis: remember which write-revision this manifest was loaded at, so
       // saveManifest can refuse to publish a document computed from a revision that
       // has since moved. Symbol-keyed, so JSON.stringify ignores it and it can never
@@ -44064,26 +44510,10 @@ function createLibraReadonlySourceContext(owner) {
       }
       manifest.updatedAt = nowIso();
       const manifestKey = key.manifest(scope);
-      // CAS without I/O. If this document was produced from a `loadManifest` read and
-      // another in-plugin writer has committed the same manifest since, refuse to
-      // publish: this write is a WHOLE-DOCUMENT overwrite, so allowing it would
-      // silently revert the other writer's independent fields (inFlight, stats,
-      // failedBatches, branchGuard, …). Mirrors Flashback's MANIFEST_STORAGE_READ
-      // basis check (which throws FLASHBACK_COMMIT_CONFLICT).
-      //
-      // The basis is a monotonic per-key counter rather than a fresh storage read:
-      // an added `await storage.get*` here interleaves with the storage bridge's
-      // mirror local/server sequence and broke the 3-mode parity contract 10/10
-      // (a fresh read of the same key also triggers the bridge's mirror reconcile
-      // side effect). The counter detects the same defect with no I/O and no
-      // interleaving.
-      //
-      // Deliberately NOT retried: replaying a stale document is exactly the lost
-      // update this prevents. Callers that serialize on the per-scope lock never see
-      // it; callers that do not now fail loudly instead of corrupting state.
       const basis = manifest[MANIFEST_STORAGE_BASIS];
       if (basis !== undefined) {
         if (Number(basis?.revision || 0) !== manifestRevisionOf(manifestKey)) {
+          scopeMemoryCache.invalidateScope(scope?.scopeKey);
           const error = new Error('manifest commit conflict: another writer committed this manifest after this document was loaded');
           error.code = 'LIBRA_COMMIT_CONFLICT';
           error.storageMutationRejected = true;
@@ -44094,9 +44524,23 @@ function createLibraReadonlySourceContext(owner) {
         // Only an admitted save consumes the load-time fence.
         try { delete manifest[MANIFEST_STORAGE_BASIS]; } catch (_) {}
       }
-      manifestWriteRevisions.set(manifestKey, manifestRevisionOf(manifestKey) + 1);
+      const semanticDigest = manifestSemanticDigest(manifest);
+      if (!write && manifestWriteRevisions.get(manifestKey) > 0 && manifestPersistedDigests.get(manifestKey) === semanticDigest) {
+        return manifest;
+      }
+      const nextRevision = manifestRevisionOf(manifestKey) + 1;
+      manifestWriteRevisions.set(manifestKey, nextRevision);
       if (write) await write(manifestKey, manifest);
       else await storage.setJson(manifestKey, manifest);
+      manifestPersistedDigests.set(manifestKey, semanticDigest);
+      if (!state.disposed && freshReadDepth === 0) {
+        let cacheMode = string(scope?._cachedMode || '');
+        if (!cacheMode && typeof MemorySuiteStorageBridge?.getScopeMode === 'function') {
+          try { cacheMode = string((await MemorySuiteStorageBridge.getScopeMode(scope, false))?.mode || 'plugin_only'); }
+          catch (_) { cacheMode = 'plugin_only'; }
+        }
+        scopeMemoryCache.setManifest(string(scope?.scopeKey || ''), verifiedReadSignature(cacheMode || 'plugin_only'), nextRevision, manifest);
+      }
       return manifest;
     };
 
@@ -44155,191 +44599,18 @@ function createLibraReadonlySourceContext(owner) {
     const memoryRefForStart = (manifest, startTurn) => asObject(manifest.memories)[String(startTurn)] || null;
 
 
-    const pendingBoundaryInputHash = value => digest(compact(value || '', 6000));
-    const normalizePendingBoundaryEntry = value => {
-      const source = asObject(value);
-      const expectedEndTurn = Math.max(0, Number(source.expectedEndTurn || 0) || 0);
-      const startTurn = Math.max(0, Number(source.startTurn || 0) || 0);
-      const observedCompletedTurns = Math.max(0, Number(source.observedCompletedTurns || 0) || 0);
-      if (!expectedEndTurn || !startTurn || expectedEndTurn - startTurn + 1 !== BATCH_SIZE) return null;
-      if (expectedEndTurn % BATCH_SIZE !== 0 || observedCompletedTurns !== expectedEndTurn - 1) return null;
-      const prefixDigest = string(source.prefixDigest || '');
-      const currentUserHash = string(source.currentUserHash || '');
-      if (!prefixDigest || !currentUserHash) return null;
-      return {
-        schema: PENDING_LIVE_BOUNDARY_ENTRY_SCHEMA,
-        scopeKey: string(source.scopeKey || ''),
-        characterId: string(source.characterId || ''),
-        chatId: string(source.chatId || ''),
-        startTurn,
-        expectedEndTurn,
-        observedCompletedTurns,
-        prefixDigest,
-        currentUserHash,
-        currentUserChars: Math.max(0, Number(source.currentUserChars || 0) || 0),
-        requestType: 'model',
-        createdAt: Math.max(0, Number(source.createdAt || Date.now()) || Date.now()),
-        updatedAt: Math.max(0, Number(source.updatedAt || source.createdAt || Date.now()) || Date.now())
-      };
-    };
-    const normalizePendingBoundaryStore = (value, scope) => {
-      const source = asObject(value);
-      const scopeKey = string(scope?.scopeKey || source.scopeKey || '');
-      const entries = asArray(source.entries)
-        .map(normalizePendingBoundaryEntry)
-        .filter(entry => entry && (!entry.scopeKey || entry.scopeKey === scopeKey))
-        .sort((a, b) => a.expectedEndTurn - b.expectedEndTurn || a.createdAt - b.createdAt)
-        .slice(-PENDING_LIVE_BOUNDARY_MAX_ENTRIES);
-      return {
-        schema: PENDING_LIVE_BOUNDARY_STORE_SCHEMA,
-        scopeKey,
-        entries,
-        updatedAt: Math.max(0, Number(source.updatedAt || 0) || 0)
-      };
-    };
-    const loadPendingBoundaryStore = async scope => normalizePendingBoundaryStore(
-      await storage.getStoredJson(key.pendingLiveBoundaries(scope), null),
-      scope
-    );
-    const savePendingBoundaryStore = async (scope, value) => {
-      const normalized = normalizePendingBoundaryStore(value, scope);
-      normalized.updatedAt = Date.now();
-      if (!normalized.entries.length) {
-        await storage.remove(key.pendingLiveBoundaries(scope));
-        return normalized;
-      }
-      await storage.setJson(key.pendingLiveBoundaries(scope), normalized);
-      return normalized;
-    };
-    const pruneExpiredPendingBoundaryStore = async (scope, storeValue = null, nowValue = Date.now()) => {
-      const now = Math.max(0, Number(nowValue || Date.now()) || Date.now());
-      const store = storeValue
-        ? normalizePendingBoundaryStore(storeValue, scope)
-        : await loadPendingBoundaryStore(scope);
-      const entries = store.entries.filter(entry => now - Number(entry?.createdAt || 0) <= PENDING_LIVE_BOUNDARY_MAX_AGE_MS);
-      const expiredPruned = Math.max(0, store.entries.length - entries.length);
-      if (!expiredPruned) return { store, expiredPruned: 0, durable: true, error: '' };
-      const inMemory = normalizePendingBoundaryStore({ ...store, entries }, scope);
+    const cleanupLegacyPendingLiveBoundaries = async scope => {
+      const scopeKey = string(scope?.scopeKey || '');
+      if (!scopeKey) return false;
+      const legacyKey = key.pendingLiveBoundaries(scope);
       try {
-        const persisted = await savePendingBoundaryStore(scope, inMemory);
-        const readback = await loadPendingBoundaryStore(scope);
-        const durable = readback.entries.length === persisted.entries.length
-          && digest(readback.entries) === digest(persisted.entries);
-        return { store: durable ? readback : inMemory, expiredPruned, durable, error: durable ? '' : 'expired_marker_prune_readback_mismatch' };
-      } catch (error) {
-        return { store: inMemory, expiredPruned, durable: false, error: compact(error?.message || error, 500) };
-      }
-    };
-    const pendingBoundaryEntryMatches = (entry, startTurn, expectedEndTurn = startTurn + BATCH_SIZE - 1) => (
-      Number(entry?.startTurn || 0) === Number(startTurn || 0)
-      && Number(entry?.expectedEndTurn || 0) === Number(expectedEndTurn || 0)
-    );
-    const armPendingLiveBoundary = async ({ scope, completedPairs = [], messages = [], requestType = 'model' } = {}) => {
-      const normalizedType = normalizeRequestType(requestType);
-      const pairs = asArray(completedPairs);
-      const observedCompletedTurns = pairs.length;
-      const diagnostic = {
-        schema: PENDING_LIVE_BOUNDARY_ENTRY_SCHEMA,
-        at: Date.now(),
-        scope: clone(asObject(scope)),
-        observedCompletedTurns,
-        armed: false,
-        reason: ''
-      };
-      const finish = reason => {
-        diagnostic.reason = reason;
-        state.lastPendingBoundaryArm = clone(diagnostic);
-        return clone(diagnostic);
-      };
-      if (normalizedType !== 'model') return finish(`non_model_request:${normalizedType || 'missing'}`);
-      if (!string(scope?.scopeKey || '')) return finish('scope_unavailable');
-      state.pendingBoundaryRecoveryCheckedScopes.delete(string(scope.scopeKey));
-      if (observedCompletedTurns < BATCH_SIZE - 1 || observedCompletedTurns % BATCH_SIZE !== BATCH_SIZE - 1) return finish('not_boundary_request');
-      const expectedEndTurn = observedCompletedTurns + 1;
-      const startTurn = expectedEndTurn - BATCH_SIZE + 1;
-      const prefixPairs = pairs.slice(startTurn - 1, expectedEndTurn - 1);
-      if (prefixPairs.length !== BATCH_SIZE - 1) return finish('prefix_incomplete');
-      const currentInput = string(resolveCurrentTurnEvidence(messages)?.text || '');
-      if (!currentInput) return finish('current_user_input_unavailable');
-      const now = Date.now();
-      const entry = {
-        schema: PENDING_LIVE_BOUNDARY_ENTRY_SCHEMA,
-        scopeKey: string(scope.scopeKey),
-        characterId: string(scope.characterId || ''),
-        chatId: string(scope.chatId || ''),
-        startTurn,
-        expectedEndTurn,
-        observedCompletedTurns,
-        prefixDigest: sourceDigest(prefixPairs),
-        currentUserHash: pendingBoundaryInputHash(currentInput),
-        currentUserChars: compact(currentInput, 6000).length,
-        requestType: 'model',
-        createdAt: now,
-        updatedAt: now
-      };
-      const store = await loadPendingBoundaryStore(scope);
-      const retained = store.entries
-        .filter(item => now - Number(item.createdAt || now) <= PENDING_LIVE_BOUNDARY_MAX_AGE_MS)
-        .filter(item => !pendingBoundaryEntryMatches(item, startTurn, expectedEndTurn));
-      retained.push(entry);
-      await savePendingBoundaryStore(scope, { ...store, entries: retained });
-      const readback = await loadPendingBoundaryStore(scope);
-      const persisted = readback.entries.find(item => pendingBoundaryEntryMatches(item, startTurn, expectedEndTurn)
-        && item.prefixDigest === entry.prefixDigest && item.currentUserHash === entry.currentUserHash);
-      if (!persisted) throw new Error('LIBRA pending live boundary marker readback failed.');
-      diagnostic.armed = true;
-      diagnostic.reason = 'pending_boundary_persisted';
-      diagnostic.startTurn = startTurn;
-      diagnostic.expectedEndTurn = expectedEndTurn;
-      diagnostic.prefixDigest = entry.prefixDigest;
-      diagnostic.currentUserHash = entry.currentUserHash;
-      diagnostic.storageKey = key.pendingLiveBoundaries(scope);
-      state.lastPendingBoundaryArm = clone(diagnostic);
-      return clone(diagnostic);
-    };
-    const clearPendingBoundaryAfterCommit = async ({ scope, startTurn, expectedEndTurn = startTurn + BATCH_SIZE - 1, memoryKey = '', sourceHash = '', revision = 0, reason = 'canonical_commit' } = {}) => {
-      const diagnostic = {
-        schema: PENDING_LIVE_BOUNDARY_STORE_SCHEMA,
-        at: Date.now(),
-        phase: 'commit_clear',
-        scope: clone(asObject(scope)),
-        startTurn: Number(startTurn || 0),
-        expectedEndTurn: Number(expectedEndTurn || 0),
-        reason,
-        cleared: false
-      };
-      const persistedMemory = memoryKey ? await storage.getStoredJson(memoryKey, null) : null;
-      const persistedManifest = await storage.getStoredJson(key.manifest(scope), null);
-      const persistedRef = asObject(persistedManifest?.memories)[String(startTurn)] || null;
-      const durable = !!persistedMemory
-        && string(persistedMemory?.sourceDigest || '') === string(sourceHash || '')
-        && Number(persistedMemory?.revision || 0) === Number(revision || 0)
-        && string(persistedRef?.key || '') === string(memoryKey || '')
-        && string(persistedRef?.sourceDigest || '') === string(sourceHash || '')
-        && Number(persistedRef?.revision || 0) === Number(revision || 0);
-      diagnostic.durableReadback = durable;
-      if (!durable) {
-        diagnostic.reason = 'canonical_readback_not_confirmed';
-        state.lastPendingBoundaryRecovery = clone(diagnostic);
-        return clone(diagnostic);
-      }
-      const store = await loadPendingBoundaryStore(scope);
-      const before = store.entries.length;
-      const entries = store.entries.filter(item => !pendingBoundaryEntryMatches(item, startTurn, expectedEndTurn));
-      if (entries.length === before) {
-        diagnostic.cleared = true;
-        diagnostic.reason = 'no_matching_marker';
-        state.lastPendingBoundaryRecovery = clone(diagnostic);
-        return clone(diagnostic);
-      }
-      await savePendingBoundaryStore(scope, { ...store, entries });
-      const readback = await loadPendingBoundaryStore(scope);
-      diagnostic.cleared = !readback.entries.some(item => pendingBoundaryEntryMatches(item, startTurn, expectedEndTurn));
-      diagnostic.reason = diagnostic.cleared ? 'marker_cleared_after_commit_readback' : 'marker_clear_readback_failed';
-      state.lastPendingBoundaryRecovery = clone(diagnostic);
-      if (diagnostic.cleared && !readback.entries.length) state.pendingBoundaryRecoveryCheckedScopes.add(string(scope?.scopeKey || ''));
-      if (!diagnostic.cleared) throw new Error('LIBRA pending live boundary marker clear readback failed.');
-      return clone(diagnostic);
+        const existing = await storage.getStoredJson(legacyKey, null);
+        if (existing != null) {
+          await storage.remove(legacyKey);
+          return true;
+        }
+      } catch (_) {}
+      return false;
     };
     /* LIBRA STATE TRACKING JOURNAL START */
     const stateTrackingEnvelopeProjection = value => ({
@@ -44412,6 +44683,13 @@ function createLibraReadonlySourceContext(owner) {
         revision: Math.max(0, Number(loaded.revision || 0) || 0)
       };
     };
+    const stateTrackingJournalSortKey = entry => [
+      String(Math.max(0, Number(entry?.envelope?.turnRange?.start || 0) || 0)).padStart(8, '0'),
+      String(Math.max(0, Number(entry?.envelope?.turnRange?.end || 0) || 0)).padStart(8, '0'),
+      String(Math.max(0, Number(entry?.envelope?.revision || 0) || 0)).padStart(6, '0'),
+      String(Math.max(0, Number.isFinite(Date.parse(entry?.createdAt || '')) ? Date.parse(entry.createdAt) : 0)).padStart(15, '0'),
+      string(entry?.identityDigest || '')
+    ].join(':');
     const saveStateTrackingJournal = async (scope, value) => {
       const previous = asObject(value);
       const normalizedEntries = asArray(previous.entries).map(normalizeStateTrackingJournalEntry);
@@ -44421,7 +44699,7 @@ function createLibraReadonlySourceContext(owner) {
         scopeKey: string(scope?.scopeKey || ''),
         revision: Math.max(0, Number(previous.revision || 0) || 0) + 1,
         entries: normalizedEntries
-          .sort((left, right) => Date.parse(left.createdAt || '') - Date.parse(right.createdAt || ''))
+          .sort((left, right) => stateTrackingJournalSortKey(left).localeCompare(stateTrackingJournalSortKey(right)))
           .slice(-STATE_TRACKING_JOURNAL_MAX_ENTRIES),
         updatedAt: nowIso()
       };
@@ -44623,118 +44901,27 @@ function createLibraReadonlySourceContext(owner) {
     };
     /* LIBRA STATE TRACKING JOURNAL END */
 
-    const recoverPendingLiveBoundaryAtStartup = async (context, options = {}) => {
-      const scope = asObject(context?.scope);
-      const scopeKey = string(scope.scopeKey || '');
-      const diagnostic = {
-        schema: PENDING_LIVE_BOUNDARY_STORE_SCHEMA,
-        at: Date.now(),
-        phase: 'startup_recovery',
-        scope: clone(scope),
-        scheduled: false,
-        retryable: false,
-        reason: ''
-      };
-      const finish = reason => {
-        diagnostic.reason = reason;
-        state.lastPendingBoundaryRecovery = clone(diagnostic);
-        return clone(diagnostic);
-      };
-      if (!scopeKey) return finish('scope_unavailable');
-      if (state.pendingBoundaryRecoveryInFlight.has(scopeKey)) return finish('recovery_already_in_flight');
-      state.pendingBoundaryRecoveryInFlight.add(scopeKey);
-      try {
-        try {
-          diagnostic.stateTrackingRecovery = await recoverPendingStateTrackingJournal(context, { force: options.forceStateRecovery === true });
-        } catch (error) {
-          diagnostic.stateTrackingRecovery = { ok: false, reason: 'state_tracking_recovery_failed', error: compact(error?.message || error, 700) };
-        }
-        const loadedStore = await loadPendingBoundaryStore(scope);
-        const prunedStore = await pruneExpiredPendingBoundaryStore(scope, loadedStore);
-        const store = prunedStore.store;
-        diagnostic.expiredMarkersPruned = Number(prunedStore.expiredPruned || 0);
-        diagnostic.expiredMarkerPruneDurable = prunedStore.durable === true;
-        if (prunedStore.error) diagnostic.expiredMarkerPruneError = string(prunedStore.error);
-        const settings = await loadMemorySettings();
-        if (settings.enabled === false) return finish('memory_disabled');
-        if (settings.autoAnalyze === false) return finish('auto_analyze_disabled');
-        if (!store.entries.length) {
-          state.pendingBoundaryRecoveryCheckedScopes.add(scopeKey);
-          return finish(diagnostic.expiredMarkersPruned > 0 ? 'expired_pending_boundary_markers_pruned' : 'no_pending_boundary_marker');
-        }
-        const pairs = buildPairs(context.chat, context?.scope?.scopeKey || '');
-        const observedTurns = pairs.length;
-        diagnostic.observedTurns = observedTurns;
-        const entries = store.entries.slice().sort((a, b) => b.expectedEndTurn - a.expectedEndTurn || b.createdAt - a.createdAt);
-        for (const entry of entries) {
-          if (entry.scopeKey && entry.scopeKey !== scopeKey) continue;
-          if (observedTurns < entry.expectedEndTurn) {
-            diagnostic.retryable = true;
-            diagnostic.startTurn = entry.startTurn;
-            diagnostic.expectedEndTurn = entry.expectedEndTurn;
-            return finish('boundary_response_not_visible_yet');
-          }
-          if (observedTurns > entry.expectedEndTurn + PENDING_LIVE_BOUNDARY_AUTO_RECOVERY_MAX_ADVANCE) continue;
-          const batch = batchForStart(pairs, entry.startTurn);
-          if (batch.length !== BATCH_SIZE) continue;
-          const prefixPairs = batch.slice(0, BATCH_SIZE - 1);
-          if (sourceDigest(prefixPairs) !== entry.prefixDigest) continue;
-          if (pendingBoundaryInputHash(batch[BATCH_SIZE - 1]?.user?.text || '') !== entry.currentUserHash) continue;
-          const sourceHash = sourceDigest(batch);
-          const manifest = await loadManifest(scope, observedTurns);
-          const ref = memoryRefForStart(manifest, entry.startTurn);
-          diagnostic.startTurn = entry.startTurn;
-          diagnostic.expectedEndTurn = entry.expectedEndTurn;
-          diagnostic.sourceDigest = sourceHash;
-          if (ref?.status === 'committed' && string(ref.sourceDigest || '') === sourceHash && ref.key) {
-            if (Number(diagnostic.stateTrackingRecovery?.remaining || 0) > 0) {
-              diagnostic.retryable = false;
-              return finish('state_tracking_recovery_pending');
-            }
-            const cleared = await clearPendingBoundaryAfterCommit({
-              scope,
-              startTurn: entry.startTurn,
-              expectedEndTurn: entry.expectedEndTurn,
-              memoryKey: ref.key,
-              sourceHash,
-              revision: Number(ref.revision || 0),
-              reason: 'startup_already_committed'
-            });
-            diagnostic.cleared = cleared.cleared === true;
-            if (diagnostic.cleared) state.pendingBoundaryRecoveryCheckedScopes.add(scopeKey);
-            return finish(diagnostic.cleared ? 'already_committed_marker_cleared' : 'already_committed_marker_retained');
-          }
-          if (Number(manifest.inFlight?.startTurn || 0) === entry.startTurn || state.queues.has(scopeKey)) return finish('boundary_analysis_already_active');
-          if (state.timers.get('current') || state.timers.get('recovery')) return finish('memory_scan_already_scheduled');
-          if (options.schedule === false) {
-            diagnostic.eligible = true;
-            return finish('eligible_dry_run');
-          }
-          diagnostic.scheduled = scheduleScan({
-            delay: 80,
-            reason: 'startup_pending_boundary_recovery',
-            requestType: 'model',
-            expectedScope: clone(scope),
-            liveRecoveryStartTurn: entry.startTurn,
-            liveRecoverySourceDigest: sourceHash,
-            maxBatches: 1,
-            pendingBoundaryRecovery: true
-          });
-          return finish(diagnostic.scheduled ? 'startup_pending_boundary_recovery_scheduled' : 'startup_recovery_schedule_rejected');
-        }
-        state.pendingBoundaryRecoveryCheckedScopes.add(scopeKey);
-        return finish('no_exact_recent_pending_boundary');
-      } finally {
-        state.pendingBoundaryRecoveryInFlight.delete(scopeKey);
-      }
-    };
     const memoryRefSessionEpoch = ref => Number.isFinite(Number(ref?.sessionEpoch)) ? Number(ref.sessionEpoch) : 0;
-    const sortCanonicalRefs = refs => asArray(refs).slice().sort((a, b) => (
-      memoryRefSessionEpoch(a) - memoryRefSessionEpoch(b)
-      || Number(a?.turnRange?.start || 0) - Number(b?.turnRange?.start || 0)
-      || Number(a?.turnRange?.end || 0) - Number(b?.turnRange?.end || 0)
-      || Number(a?.revision || 0) - Number(b?.revision || 0)
-    ));
+    const padSortInt = (value, width = 8, offset = 0) => String(Math.max(0, Math.trunc(Number(value || 0)) + offset)).padStart(width, '0');
+    const canonicalRefSortKey = ref => [
+      padSortInt(memoryRefSessionEpoch(ref), 8, 100000),
+      padSortInt(ref?.turnRange?.start || 0, 8),
+      padSortInt(ref?.turnRange?.end || 0, 8),
+      padSortInt(ref?.revision || 0, 6),
+      string(ref?.memoryId || ''),
+      string(ref?.key || '')
+    ].join(':');
+    const canonicalVariantSortKey = variant => [
+      padSortInt(variant?.revision || 0, 6),
+      string(variant?.variantId || ''),
+      string(variant?.key || '')
+    ].join(':');
+    const completedTurnReceiptSortKey = receipt => [
+      padSortInt(receipt?.sessionEpoch || 0, 8, 100000),
+      padSortInt(receipt?.turn || 0, 8),
+      string(receipt?.revisionId || '')
+    ].join(':');
+    const sortCanonicalRefs = refs => asArray(refs).slice().sort((a, b) => canonicalRefSortKey(a).localeCompare(canonicalRefSortKey(b)));
     const listCurrentMemoryRefs = manifest => sortCanonicalRefs(Object.values(asObject(manifest.memories)).filter(ref => ref?.status === 'committed'));
     const listInheritedMemoryRefs = manifest => sortCanonicalRefs(asArray(manifest?.inheritedMemories).filter(ref => ref?.status === 'committed'));
     const listMemoryRefs = manifest => sortCanonicalRefs([...listInheritedMemoryRefs(manifest), ...listCurrentMemoryRefs(manifest)]);
@@ -47009,16 +47196,44 @@ function createLibraReadonlySourceContext(owner) {
     const loadMemoryRef = async (ref, scope = null) => {
       state.memoryReadIO.memoryLoads++;
       if (!ref?.key) return null;
-      const stored = await storage.getJson(ref.key, null, scope);
-      if (!stored) return null;
-      // A catalog or manifest key is only a locator. Its body may have been
-      // replaced independently (including after a source edit), so explicit
-      // identity fields must agree before any consumer treats it as canonical.
-      // Older records without these fields keep their existing read policy.
-      if ((ref.memoryId && string(ref.memoryId) !== string(stored.memoryId || stored.id || ''))
-        || (Number(ref.revision || 0) > 0 && Number(ref.revision) !== Number(stored.revision || 0))
-        || (ref.sourceDigest && string(ref.sourceDigest) !== string(stored.sourceDigest))) return null;
-      const bodySnapshot = captureCanonicalBodySnapshot(stored);
+      const canUseCache = !nativeReadBudgets.has(scope) && freshReadDepth === 0 && !state.disposed && ref?.status === 'committed';
+      let cacheScopeKey = string(scope?.scopeKey || ref?.scopeKey || '');
+      if (!cacheScopeKey && canUseCache) {
+        const m = string(ref.key).match(/^libra:v1:scope:(.+?):(?:memory|predecessor):/);
+        cacheScopeKey = m ? m[1] : '__global__';
+      }
+      let cacheMode = string(scope?._cachedMode || '');
+      if (!cacheMode && canUseCache && typeof MemorySuiteStorageBridge?.getScopeMode === 'function') {
+        try { cacheMode = string((await MemorySuiteStorageBridge.getScopeMode(scope || { scopeKey: cacheScopeKey }, false))?.mode || 'plugin_only'); }
+        catch (_) { cacheMode = 'plugin_only'; }
+      }
+      const cacheSig = canUseCache ? verifiedReadSignature(cacheMode || 'plugin_only') : '';
+      let stored = null;
+      let bodySnapshot = '';
+      if (canUseCache) {
+        const cached = scopeMemoryCache.getImmutableMemory(cacheScopeKey, ref.key, cacheSig);
+        if (cached?.value && (!ref.memoryId || string(ref.memoryId) === string(cached.value.memoryId || cached.value.id || ''))
+          && (!(Number(ref.revision || 0) > 0) || Number(ref.revision) === Number(cached.value.revision || 0))
+          && (!ref.sourceDigest || string(ref.sourceDigest) === string(cached.value.sourceDigest))) {
+          stored = clone(cached.value);
+          bodySnapshot = cached.bodySnapshot;
+        }
+      }
+      if (!stored) {
+        stored = await storage.getJson(ref.key, null, scope);
+        if (!stored) return null;
+        // A catalog or manifest key is only a locator. Its body may have been
+        // replaced independently (including after a source edit), so explicit
+        // identity fields must agree before any consumer treats it as canonical.
+        // Older records without these fields keep their existing read policy.
+        if ((ref.memoryId && string(ref.memoryId) !== string(stored.memoryId || stored.id || ''))
+          || (Number(ref.revision || 0) > 0 && Number(ref.revision) !== Number(stored.revision || 0))
+          || (ref.sourceDigest && string(ref.sourceDigest) !== string(stored.sourceDigest))) return null;
+        bodySnapshot = captureCanonicalBodySnapshot(stored);
+        if (canUseCache && stored.status === 'committed') {
+          scopeMemoryCache.setImmutableMemory(cacheScopeKey, ref.key, cacheSig, stored, bodySnapshot);
+        }
+      }
       if (ref?.archiveShared !== true) return rememberConsumedCanonical(stored, ref.key, bodySnapshot);
       const sessionEpoch = Number.isFinite(Number(ref.sessionEpoch)) ? Number(ref.sessionEpoch) : Number(stored.sessionEpoch || -1);
       return rememberConsumedCanonical({
@@ -47080,11 +47295,38 @@ function createLibraReadonlySourceContext(owner) {
       slots: {},
       updatedAt: nowIso()
     });
+    const canonicalVariantIndexSemanticDigest = value => {
+      const slots = {};
+      for (const slotKey of Object.keys(asObject(value?.slots)).sort()) {
+        const slot = asObject(value.slots[slotKey]);
+        slots[slotKey] = {
+          ...slot,
+          updatedAt: '',
+          variants: asArray(slot.variants).slice().sort((a, b) => canonicalVariantSortKey(a).localeCompare(canonicalVariantSortKey(b)))
+        };
+      }
+      return digest(stableReferenceJson({ schema: value?.schema, scopeKey: value?.scopeKey, slots }));
+    };
     const saveCanonicalVariantIndex = async (scope, index) => {
-      const normalized = { ...emptyCanonicalVariantIndex(scope), ...clone(index), schema: CANONICAL_VARIANT_INDEX_SCHEMA, scopeKey: string(scope?.scopeKey || ''), updatedAt: nowIso() };
-      await storage.setJson(key.canonicalVariantIndex(scope), normalized);
-      const readback = await storage.getJson(key.canonicalVariantIndex(scope), null);
+      const storageKey = key.canonicalVariantIndex(scope);
+      const rawSlots = asObject(index?.slots);
+      const sortedSlots = {};
+      for (const slotKey of Object.keys(rawSlots).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b))) {
+        const slot = asObject(rawSlots[slotKey]);
+        sortedSlots[slotKey] = {
+          ...slot,
+          variants: asArray(slot.variants).slice().sort((a, b) => canonicalVariantSortKey(a).localeCompare(canonicalVariantSortKey(b)))
+        };
+      }
+      const normalized = { ...emptyCanonicalVariantIndex(scope), ...clone(index), slots: sortedSlots, schema: CANONICAL_VARIANT_INDEX_SCHEMA, scopeKey: string(scope?.scopeKey || ''), updatedAt: nowIso() };
+      const semanticDigest = canonicalVariantIndexSemanticDigest(normalized);
+      if (canonicalVariantIndexDigests.get(storageKey) === semanticDigest) {
+        return normalized;
+      }
+      await storage.setJson(storageKey, normalized);
+      const readback = await storage.getJson(storageKey, null);
       if (readback?.schema !== CANONICAL_VARIANT_INDEX_SCHEMA || string(readback.scopeKey || '') !== string(scope?.scopeKey || '')) throw new Error('canonical_variant_index_readback_failed');
+      canonicalVariantIndexDigests.set(storageKey, semanticDigest);
       return readback;
     };
     const loadCanonicalVariantIndex = async (scope, manifest = null, options = {}) => {
@@ -64333,28 +64575,28 @@ function mountMemorySuiteReanalysisReview(container,config) {
         abortIfRequested();
         const memoryKey = key.memory(context.scope, startTurn, revision);
         if (unified) await assertUnifiedBasis(context,work.unifiedBasis,'candidate_write');
-        await storage.setJson(memoryKey, memory);
-        const candidateReadback = await storage.getJson(memoryKey, null);
-        if (candidateReadback?.schema !== MEMORY_SCHEMA
-          || !unifiedRecordAdmissionValid(candidateReadback,memory)
-          || (unified&&digest(candidateReadback?.unifiedIdentityProvenance)!==digest(memory.unifiedIdentityProvenance))
-          || string(candidateReadback?.memoryId || '') !== string(memory.memoryId)
-          || Number(candidateReadback?.revision || 0) !== revision
-          || string(candidateReadback?.sourceDigest || '') !== sourceHash
-          || string(candidateReadback?.artifactDigest || '') !== string(memory.artifactDigest || '')
-          || digest(candidateReadback?.canonicalArtifact || null) !== string(memory.artifactDigest || '')
-          || digest(string(candidateReadback?.text || '')) !== string(renderValidation.contentHash || '')
-          || string(candidateReadback?.renderValidation?.contentHash || '') !== string(renderValidation.contentHash || '')) {
-          throw new Error('canonical_candidate_readback_failed');
-        }
-        markCommitStep('candidateWritten');
-        if (state.disposed) {
-          try { await storage.remove(memoryKey); } catch (_) {}
-          const provisionalVectorKey = string(memory?.embedding?.vectorKey || '');
-          if (provisionalVectorKey) { try { await storage.remove(provisionalVectorKey); } catch (_) {} }
-          return disposedResult();
-        }
         if (candidateOnly) {
+          await storage.setJson(memoryKey, memory);
+          const candidateReadback = await storage.getJson(memoryKey, null);
+          if (candidateReadback?.schema !== MEMORY_SCHEMA
+            || !unifiedRecordAdmissionValid(candidateReadback,memory)
+            || (unified&&digest(candidateReadback?.unifiedIdentityProvenance)!==digest(memory.unifiedIdentityProvenance))
+            || string(candidateReadback?.memoryId || '') !== string(memory.memoryId)
+            || Number(candidateReadback?.revision || 0) !== revision
+            || string(candidateReadback?.sourceDigest || '') !== sourceHash
+            || string(candidateReadback?.artifactDigest || '') !== string(memory.artifactDigest || '')
+            || digest(candidateReadback?.canonicalArtifact || null) !== string(memory.artifactDigest || '')
+            || digest(string(candidateReadback?.text || '')) !== string(renderValidation.contentHash || '')
+            || string(candidateReadback?.renderValidation?.contentHash || '') !== string(renderValidation.contentHash || '')) {
+            throw new Error('canonical_candidate_readback_failed');
+          }
+          markCommitStep('candidateWritten');
+          if (state.disposed) {
+            try { await storage.remove(memoryKey); } catch (_) {}
+            const provisionalVectorKey = string(memory?.embedding?.vectorKey || '');
+            if (provisionalVectorKey) { try { await storage.remove(provisionalVectorKey); } catch (_) {} }
+            return disposedResult();
+          }
           const activeVariant = activeRef?.key ? canonicalVariantEntry(context.scope, activeRef, { status: 'active' }) : null;
           const variant = await registerCanonicalVariant(context.scope, manifest, memory, memoryKey, {
             status: 'candidate', origin: string(options.candidateOrigin || 'regeneration'),
@@ -64381,15 +64623,25 @@ function mountMemorySuiteReanalysisReview(container,config) {
         memory.updatedAt = nowIso();
         await storage.setJson(memoryKey, memory);
         const committedReadback = await storage.getJson(memoryKey, null);
-        if (committedReadback?.status !== 'committed'
+        if (committedReadback?.schema !== MEMORY_SCHEMA
+          || committedReadback?.status !== 'committed'
           || !unifiedRecordAdmissionValid(committedReadback,memory)
+          || (unified&&digest(committedReadback?.unifiedIdentityProvenance)!==digest(memory.unifiedIdentityProvenance))
           || string(committedReadback?.memoryId || '') !== string(memory.memoryId)
           || Number(committedReadback?.revision || 0) !== revision
+          || string(committedReadback?.sourceDigest || '') !== sourceHash
           || string(committedReadback?.artifactDigest || '') !== string(memory.artifactDigest || '')
           || digest(committedReadback?.canonicalArtifact || null) !== string(memory.artifactDigest || '')
           || digest(string(committedReadback?.text || '')) !== string(renderValidation.contentHash || '')
           || string(committedReadback?.renderValidation?.contentHash || '') !== string(renderValidation.contentHash || '')) {
           throw new Error('canonical_adoption_readback_failed');
+        }
+        markCommitStep('candidateWritten');
+        if (state.disposed) {
+          try { await storage.remove(memoryKey); } catch (_) {}
+          const provisionalVectorKey = string(memory?.embedding?.vectorKey || '');
+          if (provisionalVectorKey) { try { await storage.remove(provisionalVectorKey); } catch (_) {} }
+          return disposedResult();
         }
         markCommitStep('recordCommitted');
         const previousHistory = asArray(activeRef?.history);
@@ -64589,20 +64841,6 @@ function mountMemorySuiteReanalysisReview(container,config) {
         batchTiming.catchUpDeferred = continuityStateUpdate?.catchUp?.deferred === true;
         run.timings = clone(batchTiming);
         await storage.remove(workKey);
-        try {
-          if (stateTrackingJournalEntry?.state !== 'completed') throw new Error('state_tracking_journal_pending');
-          await clearPendingBoundaryAfterCommit({
-            scope: context.scope,
-            startTurn,
-            expectedEndTurn: startTurn + BATCH_SIZE - 1,
-            memoryKey,
-            sourceHash,
-            revision,
-            reason: 'canonical_commit'
-          });
-        } catch (pendingBoundaryError) {
-          warn('LIBRA pending live boundary marker cleanup failed open; startup will verify the committed memory again.', pendingBoundaryError);
-        }
 
 
         // Lenses only queue here: their model calls run in the lens queue after this job, so they
@@ -64767,6 +65005,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
       clear: scopeKey => {
         // Discard derived query projections; persisted source records are untouched.
         invalidateStateMicroIndex(scopeKey);
+        scopeMemoryCache.invalidateScope(scopeKey);
         for (const [cacheKey, row] of verifiedReadCache) {
           if (cacheKey.startsWith(`${PREFIX}:scope:${scopeKey}:`) || cacheKey.startsWith(`stored\u0000${PREFIX}:scope:${scopeKey}:`)) deleteVerifiedRead(cacheKey);
         }
@@ -65475,7 +65714,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         const allowHistoricalBackfill = options.allowHistoricalBackfill === true
           || ['manual_cold_start', 'manual_cold_start_retry', 'historical_reanalysis'].includes(scanMode);
         const automaticLiveScan = !allowHistoricalBackfill
-          && ['afterrequest_fallback', 'risu_output', 'risu_chat_output', 'beforerequest_recovery', 'startup_pending_boundary_recovery'].includes(scanMode);
+          && ['afterrequest_fallback', 'risu_output', 'risu_chat_output', 'beforerequest_pull_sync', 'beforerequest_recovery', 'startup_pending_boundary_recovery', 'auto_sync_catchup'].includes(scanMode);
         const sourceStabilityDelay = automaticLiveScan
           ? clamp(options.sourceStabilityDelay, 120, 2000, 350)
           : 0;
@@ -65904,6 +66143,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
           inventoryStatus = persisted.inventoryStatus;
           inventoryError = persisted.inventoryError;
           if (persisted.status === 'verified') {
+            noteLiveRawSyncTurn(context, pairs, pair);
             void scheduleMicroForTurn(context.scope,hostWorldlineIdForScope(context.scope),
               0,pair.turn,persisted.revisionId,{prepareInventory:true});
             microStatus = state.microJobs.has([context.scope.scopeKey,hostWorldlineIdForScope(context.scope),
@@ -65949,6 +66189,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         capture.inventoryError = persisted.inventoryError;
         if (persisted.microPlanRefusal) capture.microPlanRefusal = persisted.microPlanRefusal;
         if (persisted.status === 'verified') {
+          noteLiveRawSyncTurn(context, pairs, pair);
           const microJob = scheduleMicroForTurn(context.scope, hostWorldlineIdForScope(context.scope),
             0, pair.turn, persisted.revisionId,{prepareInventory:true});
           void microJob.then(result => {
@@ -66031,7 +66272,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const scheduleScan = (options = {}) => {
       if (state.disposed) return false;
       const scheduledOptions = { ...options };
-      const exactRecovery = ['beforerequest_recovery', 'startup_pending_boundary_recovery'].includes(string(scheduledOptions.reason || '').toLowerCase())
+      const exactRecovery = ['beforerequest_pull_sync', 'beforerequest_recovery', 'startup_pending_boundary_recovery'].includes(string(scheduledOptions.reason || '').toLowerCase())
         && Number(scheduledOptions.liveRecoveryStartTurn || 0) > 0
         && !!string(scheduledOptions.liveRecoverySourceDigest || '');
       const scheduleSerial = exactRecovery
@@ -68575,10 +68816,22 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       return true;
     };
 
-    const scheduleBeforeRequestRecovery = async ({ context, settings, previousRequestScope, completedPairs }) => {
+    const scheduleBeforeRequestPullSync = async ({ context, settings, previousRequestScope, completedPairs }) => {
       const scope = asObject(context?.scope);
       const previous = asObject(previousRequestScope);
       const pairs = asArray(completedPairs);
+      let pullResult = null;
+      if (scope.scopeKey && pairs.length > 0) {
+        pullResult = await syncLiveChatRaw(context, {
+          pairs,
+          trigger: 'beforeRequest_pull_sync',
+          admitMicro: false,
+          reconcileBranch: false
+        }).catch(error => {
+          warn('LIBRA beforeRequest pull raw sync failed', error);
+          return null;
+        });
+      }
       const observedTurns = pairs.length;
       const previousObservedTurns = Number(previous.observedTurns);
       const previousRequestAt = Number(previous.at || 0);
@@ -68591,54 +68844,39 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
       const startTurn = atFiveTurnBoundary ? observedTurns - BATCH_SIZE + 1 : 0;
       const batch = startTurn ? batchForStart(pairs, startTurn) : [];
       const recoveryDigest = batch.length === BATCH_SIZE ? sourceDigest(batch) : '';
-      const diagnostic = {
-        at: Date.now(),
-        previousRequestAt: previousRequestAt || 0,
-        previousRequestType: string(previous.requestType || ''),
-        previousObservedTurns: Number.isInteger(previousObservedTurns) ? previousObservedTurns : null,
-        observedTurns,
-        exactOneTurnAdvance,
-        atFiveTurnBoundary,
-        startTurn,
-        scope: clone(scope),
-        previousScope: previous.scope ? clone(previous.scope) : null,
-        sameScope,
-        scheduled: false,
-        reason: '',
-        sourceDigest: recoveryDigest
-      };
-      const finish = reason => {
-        diagnostic.reason = reason;
-        state.lastBeforeRequestRecovery = diagnostic;
-        return false;
-      };
-      if (settings?.autoAnalyze === false) return finish('auto_analyze_disabled');
-      if (!previousRequestAt || normalizeRequestType(previous.requestType) !== 'model') return finish('no_previous_model_request');
-      if (!sameScope) return finish('previous_request_scope_mismatch');
-      if (!Number.isInteger(previousObservedTurns)) return finish('previous_turn_count_unknown');
-      if (!exactOneTurnAdvance) return finish('not_exactly_one_completed_turn_since_previous_request');
-      if (!atFiveTurnBoundary || batch.length !== BATCH_SIZE || !recoveryDigest) return finish('not_five_turn_boundary');
+      const rawChanged = Boolean(pullResult?.ok && (pullResult.changedTurns?.length > 0 || pullResult.syncedTurns?.length > 0));
+      if (settings?.autoAnalyze === false) return rawChanged;
+      if (!previousRequestAt || normalizeRequestType(previous.requestType) !== 'model') {
+        return rawChanged;
+      }
+      if (!sameScope || !Number.isInteger(previousObservedTurns) || !exactOneTurnAdvance) {
+        return rawChanged;
+      }
+      if (!atFiveTurnBoundary || batch.length !== BATCH_SIZE || !recoveryDigest) {
+        return rawChanged;
+      }
 
       const manifest = await loadManifest(scope, observedTurns);
       const ref = memoryRefForStart(manifest, startTurn);
-      if (ref?.status === 'committed' && string(ref.sourceDigest) === recoveryDigest) return finish('boundary_already_committed');
-      if (Number(manifest.inFlight?.startTurn || 0) === startTurn || state.queues.has(string(scope.scopeKey))) {
-        return finish('boundary_analysis_already_active');
+      if (ref?.status === 'committed' && string(ref.sourceDigest) === recoveryDigest) {
+        return rawChanged;
       }
-      if (state.timers.get('current') || state.timers.get('recovery')) return finish('memory_scan_already_scheduled');
+      if (Number(manifest.inFlight?.startTurn || 0) === startTurn || state.queues.has(string(scope.scopeKey))) {
+        return rawChanged;
+      }
+      if (state.timers.get('current') || state.timers.get('recovery')) {
+        return rawChanged;
+      }
 
-      diagnostic.scheduled = scheduleScan({
+      return scheduleScan({
         delay: 40,
-        reason: 'beforeRequest_recovery',
+        reason: 'beforeRequest_pull_sync',
         requestType: 'model',
         expectedScope: clone(scope),
         liveRecoveryStartTurn: startTurn,
         liveRecoverySourceDigest: recoveryDigest,
         recoveredPreviousRequestAt: previousRequestAt
-      });
-      diagnostic.reason = diagnostic.scheduled ? 'missing_post_response_trigger_recovered' : 'recovery_schedule_rejected';
-      state.lastBeforeRequestRecovery = diagnostic;
-      return diagnostic.scheduled;
+      }) || rawChanged;
     };
 
     // Value-only, request-local response authority. Never persists a context, calls
@@ -69586,32 +69824,6 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
           messages: (Array.isArray(messages) ? messages : []).map(message => ({
             role: message?.role, content: message?.content, memo: message?.memo, removable: message?.removable })) };
 
-        // Startup normally checks the marker in the background. If the host context or
-        // Librarian System server was unavailable then, the first later model request gets one
-        // scope-local retry before normal recall. No history is enumerated or backfilled.
-        if (!oocActive && settings.autoAnalyze !== false
-          && !state.pendingBoundaryRecoveryCheckedScopes.has(string(context.scope?.scopeKey || ''))
-          && completedPairs.length % BATCH_SIZE !== BATCH_SIZE - 1) {
-          await runRecallStep(
-            guard,
-            'before_pending_boundary_recovery',
-            () => recoverPendingLiveBoundaryAtStartup(context),
-            1600 + RECALL_TIMEOUT_EXTENSION_MS,
-            { soft: true, fallback: null, abortOnTimeout: false }
-          );
-        }
-
-        // historical auto cold-start; it is a crash checkpoint for the request now in flight.
-        if (!oocActive && settings.autoAnalyze !== false && completedPairs.length % BATCH_SIZE === BATCH_SIZE - 1) {
-          await runRecallStep(
-            guard,
-            'before_pending_boundary_arm',
-            () => armPendingLiveBoundary({ scope: context.scope, completedPairs, messages, requestType: type }),
-            1600 + RECALL_TIMEOUT_EXTENSION_MS,
-            { soft: true, fallback: null, abortOnTimeout: false }
-          );
-        }
-
         // Parse the chat exactly once per live request and share that immutable view
         // with branch safety, recovery decisions, query construction, and recall.
         const branchResult = await runRecallStep(
@@ -69625,7 +69837,7 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
         );
         let requestManifest = branchResult?.manifest || null;
 
-        // Native-copy adoption is normally startup/background maintenance. Only a
+        // Native-copy adoption is normally startup/auto-sync maintenance. Only a
         // clearly empty copied/branched target is allowed a short blocking rescue;
         // established chats never pay this storage walk on every send.
         const nativeCache = state.nativeCopyChecks.get(string(context.scope?.scopeKey || ''));
@@ -69638,17 +69850,37 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
           if (copyResult?.ok === true && copyResult?.skipped !== true) {
             requestManifest = await runRecallStep(guard, 'before_manifest_after_copy', () => loadManifest(context.scope, completedPairs.length), 900 + RECALL_TIMEOUT_EXTENSION_MS, { soft: true, fallback: requestManifest, abortOnTimeout: false });
           }
-        } else if (!oocActive && !nativeCacheFresh) {
-          setTimeout(() => { void ensureNativeChatCopyAdopted(context).catch(error => warn('LIBRA deferred native-copy check failed', error)); }, 6000);
         }
 
-        // Third-level recovery only schedules later 5-turn analysis. It has no bearing
-        // on the current recall result, so keep it completely outside the send path.
-        if (!oocActive) {
-          setTimeout(() => {
-            void scheduleBeforeRequestRecovery({ context, settings, previousRequestScope, completedPairs })
-              .catch(error => warn('LIBRA deferred beforeRequest recovery scheduling failed', error));
-          }, 6000);
+        // Pull raw sync and 5-turn boundary recovery run asynchronously outside
+        // the blocking recall path whenever an established scope's tail diverges
+        // or a prior model request advanced in the same scope.
+        if (!oocActive && context.scope?.scopeKey) {
+          const pullCursor = state.liveRawSyncCursors.get(string(context.scope.scopeKey)) || null;
+          const tailFingerprint = liveRawTailFingerprint(
+            context.scope.scopeKey,
+            hostWorldlineIdForScope(context.scope),
+            completedPairs,
+            BATCH_SIZE
+          );
+          const hadPriorModelTurn = !!previousRequestScope?.at
+            && normalizeRequestType(previousRequestScope.requestType) === 'model'
+            && memoryInjectionScopeMatches(previousRequestScope.scope, context.scope);
+          const pullNeeded = (pullCursor && (
+            pullCursor.fingerprint !== tailFingerprint
+            || Number(pullCursor.observedTurns || 0) !== completedPairs.length
+          )) || (hadPriorModelTurn && (
+            Number(previousRequestScope?.observedTurns ?? -1) !== completedPairs.length
+            || (completedPairs.length >= BATCH_SIZE && completedPairs.length % BATCH_SIZE === 0)
+          ));
+          if (pullNeeded) {
+            void Promise.resolve().then(() => scheduleBeforeRequestPullSync({
+              context,
+              settings,
+              previousRequestScope,
+              completedPairs
+            }).catch(error => warn('LIBRA beforeRequest pull sync failed', error)));
+          }
         }
 
         let responseView=await readUnifiedWorldlineView(context.scope,requestManifest,completedPairs);
@@ -71601,6 +71833,9 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
             await markNativeCopySuppressed(context.scope, 'manual_scope_delete');
             const plan=await MemorySuiteStorageBridge.planOwnedScopeDeletion(scopeKey);
             const result=await MemorySuiteStorageBridge.executeOwnedScopeDeletion(plan);
+            scopeMemoryCache.invalidateScope(scopeKey);
+            state.liveRawSyncCursors.delete(scopeKey);
+            state.lastAutoSyncByScope.delete(scopeKey);
             Runtime.lastScopeDeletion=result;
             return result;
           } finally { state.deletingScopes.delete(scopeKey); }
@@ -71661,6 +71896,9 @@ const stampMemoryEngineDecision = (result, decision, extra = {}) => {
         await saveEmbeddingRebuildState(rebuild);
       }
 
+      scopeMemoryCache.invalidateScope(scopeKey);
+      state.liveRawSyncCursors.delete(scopeKey);
+      state.lastAutoSyncByScope.delete(scopeKey);
       state.storyArcRebuildInFlight.delete(scopeKey);
       state.bootstrapReferenceCache.clear();
       state.lastLiveTail = null;
@@ -81665,7 +81903,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
 
       getCanonicalMemoryDetail, inspectResidentMemoryBudget, executeStateMemoryQuery, releaseStateMemoryQuery, startGradiaUnifiedRead, stopGradiaUnifiedRead, buildConsumerReadSet,
 
-      armPendingLiveBoundary, loadPendingBoundaryStore, pruneExpiredPendingBoundaryStore, recoverPendingLiveBoundaryAtStartup, clearPendingBoundaryAfterCommit,
+      syncLiveChatRaw, runLibraAutoSync, getAutoSyncState, cleanupLegacyPendingLiveBoundaries,
       reconcileCanonicalBranchBeforeRecall, verifyBatchStillCurrent, captureCommittedOutputEvent,
        queueReceiptRecovery, runReceiptRecoveryJob, recheckReceiptRecovery, getReceiptRecoveryStatus,
       resumeNeverStartedMicro, retryMicroAnalysis, repairMicroPublication, noteMicroRestoreBoundary,
@@ -83652,7 +83890,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const LIBRA_APPROVED_MOCKUP_APP_HTML = "<div class=\"app\">\n\n  <header class=\"topbar\">\n    <div class=\"brand\"><div class=\"brand__mark\"><svg class=\"brand__symbol\" viewBox=\"0 0 48 48\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"3.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"24\" cy=\"8\" r=\"2.4\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M24 11v29M16 40h16M9 15h30M9 15l-5 12M9 15l5 12M39 15l-5 12M39 15l5 12M3.5 27h11a5.5 5 0 0 1-11 0zM33.5 27h11a5.5 5 0 0 1-11 0z\"/></svg></div>\n      <div><div class=\"brand__name\">LIBRA</div><div class=\"brand__ver\">사서 · v2.3.149</div></div></div>\n    <div class=\"scope\"><b>현재 채팅</b><span>›</span><span></span></div>\n    <div class=\"grow\"></div>\n    <span class=\"health health--ok hide-narrow\" data-open=\"dialog-state\" role=\"button\" tabindex=\"0\" style=\"cursor:pointer\" title=\"기억이 저장되고 현재 상태까지 반영되었습니다.\"><i></i>기억 정상 · T<span data-status-committed-turn></span> 저장</span>\n\n    <button class=\"btn btn--icon\" data-go=\"settings\" aria-label=\"설정\"><i data-i=\"gear\"></i></button>\n    <div class=\"menu\"><button class=\"btn btn--icon\" data-menu aria-label=\"더 보기\"><i data-i=\"more\"></i></button>\n      <div class=\"menu__panel\"><button><i data-i=\"refresh\"></i>새로고침</button><button><i data-i=\"download\"></i>디버그 로그 내보내기</button></div></div>\n    <button class=\"btn btn--icon\" type=\"button\" data-close-gui aria-label=\"LIBRA 닫기\" title=\"닫기\"><i data-i=\"x\"></i></button>\n  </header>\n\n  <nav class=\"sidebar\" aria-label=\"LIBRA 메뉴\">\n    <div class=\"nav-label\">서고</div>\n    <button class=\"nav-item\" data-go=\"desk\" data-short=\"열람대\"><i data-i=\"lamp\"></i><span class=\"nav-text\">현재 열람대</span></button>\n    <button class=\"nav-item\" data-go=\"memory\" data-short=\"서가\"><i data-i=\"shelf\"></i><span class=\"nav-text\">기억 서가</span><span class=\"count\" id=\"nav-mem-n\"></span></button>\n    <button class=\"nav-item\" data-go=\"people\" data-short=\"인물\"><i data-i=\"users\"></i><span class=\"nav-text\">인물 카드함</span></button>\n    <button class=\"nav-item\" data-go=\"world\" data-short=\"세계\"><i data-i=\"globe\"></i><span class=\"nav-text\">세계 도감</span></button>\n    <button class=\"nav-item\" data-go=\"story\" data-short=\"서사\"><i data-i=\"timeline\"></i><span class=\"nav-text\">서사 연감</span></button>\n    <div class=\"nav-label\">관리</div>\n    <button class=\"nav-item\" data-go=\"server\" data-short=\"서버\"><i data-i=\"server\"></i><span class=\"nav-text\">서버 연결</span></button>\n    <button class=\"nav-item\" data-go=\"settings\" data-tab=\"top\"><i data-i=\"gear\"></i><span class=\"nav-text\">설정</span></button>\n    <div class=\"side-foot\"><b>사서 모드</b><span id=\"foot-delivery\"></span></div>\n  </nav>\n\n  <main class=\"main\"><div class=\"page-body\">\n\n  <!-- ===== 열람대 ===== -->\n  <section class=\"page is-active\" data-page=\"desk\">\n    <div class=\"page-head\"><div class=\"page-head__copy\"><div class=\"eyebrow\">Reading Desk</div><h1 class=\"page-title\">현재 열람대</h1><p class=\"page-desc\">이번 턴에 읽은 기록과 다음 응답에 전달되는 자료를 한 펼침면에서 봅니다.</p></div>\n      <div class=\"page-actions\"><button class=\"btn\" data-action=\"maintenance\" data-open=\"dlg-maintenance\"><i data-i=\"shield\" data-size=\"sm\"></i>상태 점검 및 자동 복구</button><button class=\"btn btn--primary\" data-open=\"dlg-range\"><i data-i=\"pen\"></i>기억 생성 구간 선택</button></div></div>\n\n    </section>\n\n  <!-- ===== 기억 서가 ===== -->\n  <section class=\"page\" data-page=\"memory\">\n    <div class=\"page-head\"><div class=\"page-head__copy\"><div class=\"eyebrow\">Canonical Archive</div><h1 class=\"page-title\">기억 서가</h1><p class=\"page-desc\">기억은 완결된 5턴 단위로 저장되는 정본입니다. 정본 기억은 오른쪽 위의 정본 관리에서 고칩니다.</p></div>\n      <div class=\"page-actions\"><div class=\"seg\" id=\"seg-mode\" data-target=\"mode-x\" role=\"group\" aria-label=\"읽기 관리 모드\"><button data-val=\"read\" aria-pressed=\"true\">읽기</button><button data-val=\"manage\" aria-pressed=\"false\" title=\"정본 기억만 관리합니다\">정본 관리</button></div></div></div>\n    </section>\n\n  <!-- ===== 인물 카드함 ===== -->\n  <section class=\"page\" data-page=\"people\">\n    <div class=\"page-head\"><div class=\"page-head__copy\"><div class=\"eyebrow\">Character Introduction</div><h1 class=\"page-title\">인물 카드함</h1><p class=\"page-desc\">인물을 고르면 소개·선호·경계·현재 상황·관계·지식·소속을 한 장에서 봅니다.</p></div>\n      <div class=\"page-actions\"><div class=\"seg\" data-target=\"mode-x\" role=\"group\" aria-label=\"읽기 관리 모드\"><button data-val=\"read\" aria-pressed=\"true\">읽기</button><button data-val=\"manage\" aria-pressed=\"false\">관리</button></div></div></div>\n    </section>\n\n  <!-- ===== 세계 도감 ===== -->\n  <section class=\"page\" data-page=\"world\">\n    <div class=\"page-head\"><div class=\"page-head__copy\"><div class=\"eyebrow\">World Reference</div><h1 class=\"page-title\">세계 도감</h1><p class=\"page-desc\">지금 장면에 작동하는 장소·세력·규칙·사물·환경·조건을 세계관 소개 페이지처럼 읽고, 서로 연결된 항목으로 이동합니다.</p></div>\n      <div class=\"page-actions\"><div class=\"seg\" data-target=\"mode-x\" role=\"group\" aria-label=\"읽기 관리 모드\"><button data-val=\"read\" aria-pressed=\"true\">읽기</button><button data-val=\"manage\" aria-pressed=\"false\">관리</button></div></div></div>\n    </section>\n\n  <!-- ===== 서사 연감 ===== -->\n  <section class=\"page\" data-page=\"story\" data-track>\n    <div class=\"page-head\"><div class=\"page-head__copy\"><div class=\"eyebrow\">Narrative Almanac</div><h1 class=\"page-title\">서사 연감</h1><p class=\"page-desc\">확인된 사건과 아직 남은 과제를 구분해 목차처럼 읽고, 지금 이어지는 이야기의 구조를 함께 봅니다.</p></div>\n      <div class=\"page-actions\"><div class=\"seg\" data-target=\"mode-x\" role=\"group\" aria-label=\"읽기 관리 모드\"><button data-val=\"read\" aria-pressed=\"true\">읽기</button><button data-val=\"manage\" aria-pressed=\"false\">관리</button></div></div></div>\n    </section>\n\n  <!-- ===== 서버 연결 ===== -->\n  <section class=\"page\" data-page=\"server\" data-track>\n    <div class=\"page-head\"><div class=\"page-head__copy\"><div class=\"eyebrow\">Server Connection</div><h1 class=\"page-title\">서버 연결</h1><p class=\"page-desc\">저장 방식, 서버 주소, 연결 상태와 복구·삭제 작업을 관리합니다.</p></div></div>\n    </section>\n\n  <!-- ===== 설정 ===== -->\n  <section class=\"page\" data-page=\"settings\" data-track>\n    <div class=\"page-head\"><div class=\"page-head__copy\"><div class=\"eyebrow\">Settings Room</div><h1 class=\"page-title\">설정</h1><p class=\"page-desc\">목록은 하나, 저장 버튼도 하나입니다. 바꾼 값은 아래 바에서 한 번에 저장합니다.</p></div></div>\n    </section>\n\n  </div>\n\n  <footer class=\"savebar\" id=\"savebar-settings\" hidden>\n    <div class=\"savebar__copy\"><b data-save-title>모든 변경이 저장되어 있습니다</b><span data-save-desc>설정을 바꾸면 이곳에서 한 번에 저장합니다.</span></div>\n    <div class=\"cluster\"><button class=\"btn\" data-revert disabled>되돌리기</button><button class=\"btn btn--primary\" data-save disabled>설정 저장</button></div>\n  </footer>\n  </main>\n\n  <nav class=\"tabbar\" aria-label=\"LIBRA 하단 메뉴\"></nav>\n\n  <!-- 빠른 설정 드로어: 탭 2개(응답/기억), 저장 1곳 -->\n  <!-- 근거 서랍: 원문 → 정본 사실 → 상태 연결 → 로컬 적용 영수증 → 현재 필드 -->\n  <!-- 버전 · 실행 기록 -->\n  </div>\n\n  "
 
   // Exact source styles from the approved LIBRA mockup (suite.css, themes.css, and libra.html).
-  const LIBRA_APPROVED_MOCKUP_STYLE = "/* =====================================================================\n   Librarian Suite GUI — 공용 디자인 시스템 (시안 v1)\n   규칙 (Librarian-Mobile-GPU-UI-IMPLEMENTATION-GUIDE 준수)\n   - backdrop-filter / filter:blur 금지, 큰 반투명 면 금지\n   - Surface 단계 + 1px border 로 깊이를 만들고, 그림자는 떠 있는 요소(메뉴·모달)에만\n   - 선택 상태는 색 대비 + 텍스트/아이콘 병기 (색만으로 구분하지 않음)\n   - 모바일: 컨테이너 쿼리로 하단 탭바 전환, 외곽 그림자 제거, reduced-motion 대응\n   ===================================================================== */\n\n/* CI 글꼴 (docs/brand): 라틴 글자만 내장, 외부 요청 없음. Space Grotesk와 IBM Plex Mono는 SIL OFL 1.1 (assets/fonts) */\n@font-face{font-family:'Space Grotesk';font-style:normal;font-weight:700;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:400;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:500;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n*{box-sizing:border-box}\nhtml,body{margin:0;min-height:100%}\n:root{\n  --font-sans:\"IBM Plex Sans KR\",Pretendard,\"Pretendard Variable\",\"Noto Sans KR\",\"Apple SD Gothic Neo\",\"Malgun Gothic\",system-ui,-apple-system,\"Segoe UI\",sans-serif;\n  --font-mono:\"IBM Plex Mono\",ui-monospace,SFMono-Regular,\"D2Coding\",Menlo,Consolas,monospace;\n  --font-brand:\"Space Grotesk\",\"IBM Plex Sans KR\",Pretendard,\"Noto Sans KR\",system-ui,sans-serif;\n  --font-display:var(--font-sans);\n  /* 타입 스케일: 최소 12px (현행 9~10px 제거) */\n  --fs-eyebrow:11.5px; --fs-note:12px; --fs-body:13px; --fs-sub:15px; --fs-title:19px; --fs-page:27px;\n  --r-sm:7px; --r-md:11px; --r-lg:15px;\n  --motion:.16s;\n  --top-h:58px; --side-w:224px;\n  --scrim:rgba(8,12,20,.64);\n}\n@media (prefers-reduced-motion:reduce){:root{--motion:0s}*{animation:none!important;scroll-behavior:auto!important}}\n\nbody{font:var(--fs-body)/1.65 var(--font-sans);color:var(--text);background:var(--page-bg,#d9dbe0);word-break:keep-all;overflow-wrap:break-word;-webkit-text-size-adjust:100%}\nbutton,input,select,textarea{font:inherit;color:inherit}\nbutton{cursor:pointer}\ncode,pre,kbd,textarea{font-family:var(--font-mono);word-break:break-all}\n.ic{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:-3px}\n.ic--sm{width:15px;height:15px}.ic--lg{width:22px;height:22px}\n:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:2px}\n.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}\n[hidden]{display:none!important}\n.muted{color:var(--text2)}.faint{color:var(--text3)}.mono{font-family:var(--font-mono)}.num{font-variant-numeric:tabular-nums}\n\n/* ---------- 시안 도구줄 (제품 UI 아님) ---------- */\n.proto-bar{position:sticky;top:0;z-index:100;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 14px;background:#14161b;color:#e9ecf2;font:12px/1.4 var(--font-sans)}\n.proto-bar a{color:#9fc1ff;text-decoration:none}.proto-bar a:hover{text-decoration:underline}\n.proto-bar b{font-weight:700}\n.proto-bar .proto-note{margin-left:auto;padding:2px 10px;border:1px dashed #6b7488;border-radius:99px;color:#c9d0e0;font-size:11.5px}\n.proto-bar .grp{display:inline-flex;align-items:center;gap:4px}\n.proto-bar .grp>span{color:#9aa3b5;margin-right:2px}\n.proto-bar button{border:1px solid #3a4152;background:#1d212a;color:#e9ecf2;padding:4px 10px;border-radius:6px;font-size:12px}\n.proto-bar button[aria-pressed=true]{background:#e9ecf2;color:#14161b;border-color:#e9ecf2;font-weight:700}\n.stage{display:flex;justify-content:center;padding:14px}\n.frame{container:app/inline-size;width:min(1200px,100%);height:min(830px,calc(100dvh - 78px));min-height:560px;position:relative}\n.frame[data-device=tablet]{width:820px}\n.frame[data-device=mobile]{width:390px}\n\n/* ---------- 앱 셸 ---------- */\n.app{position:relative;width:100%;height:100%;display:grid;grid-template-columns:var(--side-w) minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr);grid-template-areas:\"top top\" \"side main\";background:var(--app-bg);border:1px solid var(--border2);border-radius:var(--r-lg);overflow:clip;color:var(--text);box-shadow:0 14px 40px rgba(10,14,24,.22)}\n.topbar{grid-area:top;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--top-bg,var(--surface));color:var(--top-text,var(--text));border-bottom:1px solid var(--top-line,var(--border))}\n.brand{display:flex;align-items:center;gap:10px;min-width:0}\n.brand__mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--brand-bg,var(--accent));color:var(--brand-ink,var(--on-accent));flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}.brand__mark .brand__symbol{display:block;width:66%;height:66%}\n.brand__name{font:700 17px/1.15 var(--font-brand);letter-spacing:.08em;text-transform:uppercase;overflow-wrap:normal}\n.brand>div:last-child{min-width:0}\n.brand__ver{font:11.5px/1.2 var(--font-mono);opacity:.72;margin-top:2px}\n.scope{display:flex;align-items:center;gap:7px;min-width:0;margin-left:6px;padding-left:14px;border-left:1px solid var(--top-line,var(--border));font-size:12.5px;color:var(--top-text2,var(--text2))}\n.scope b{color:var(--top-text,var(--text));font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.scope span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.grow{flex:1;min-width:0}\n.health{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;font:650 12px/1.3 var(--font-sans);border:1px solid transparent;white-space:nowrap}\n.health i{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}\n.health--ok{background:var(--ok-soft);color:var(--ok-ink);border-color:var(--ok-line)}\n.health--warn{background:var(--warn-soft);color:var(--warn-ink);border-color:var(--warn-line)}\n.health--danger{background:var(--danger-soft);color:var(--danger-ink);border-color:var(--danger-line)}\n.menu{position:relative}\n.menu__panel{position:absolute;right:0;top:calc(100% + 6px);min-width:200px;padding:6px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-md);box-shadow:0 14px 36px rgba(0,0,0,.28);z-index:30;display:none}\n.menu.is-open .menu__panel{display:grid}\n.menu__panel button{display:flex;align-items:center;gap:9px;min-height:40px;padding:8px 12px;border:0;background:transparent;text-align:left;border-radius:var(--r-sm);color:var(--text);font-size:13px}\n.menu__panel button:hover{background:var(--surface2)}\n\n.sidebar{grid-area:side;display:flex;flex-direction:column;min-height:0;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-line,var(--border));padding:14px 12px;overflow:auto}\n.nav-label{margin:14px 10px 6px;font:700 11.5px/1.3 var(--font-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--side-label,var(--side-text));opacity:.75}\n.nav-label:first-child{margin-top:2px}\n.nav-item{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:8px 11px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--side-text);text-align:left;font:600 13.5px/1.3 var(--font-sans);transition:background-color var(--motion)}\n.nav-item:hover{background:var(--side-hover)}\n.nav-item[aria-current=page]{background:var(--side-active-bg);color:var(--side-active-text);border-color:var(--side-active-line,transparent)}\n.nav-item .count{margin-left:auto;min-width:22px;padding:0 7px;text-align:center;border-radius:99px;font:700 11.5px/1.7 var(--font-sans);background:var(--side-count-bg);color:var(--side-count-text)}\n.nav-item .count--alert{background:var(--danger);color:#fff}\n.side-foot{margin-top:auto;padding:12px;border:1px solid var(--side-line,var(--border));border-radius:var(--r-md);font-size:12px;color:var(--side-text);background:var(--side-foot-bg,transparent)}\n.side-foot b{display:block;font-size:12.5px}\n.side-foot span{opacity:.8}\n\n.main{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--main-bg,var(--app-bg))}\n.page-body{flex:1;min-height:0;overflow:auto;padding:26px 30px 34px;scrollbar-gutter:stable}\n.page{display:none}.page.is-active{display:block}\n.page-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 20px;margin-bottom:20px}\n.page-head__copy{flex:1;min-width:240px}\n.eyebrow{font:700 var(--fs-eyebrow)/1.3 var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--text3)}\n.page-title{margin:3px 0 0;font:800 var(--fs-page)/1.25 var(--font-display);letter-spacing:-.02em}\n.page-desc{margin:6px 0 0;max-width:68ch;color:var(--text2);font-size:13.5px}\n.page-actions{display:flex;flex-wrap:wrap;gap:8px}\n.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.stack--lg{gap:22px}.stack--sm{gap:10px}\n.cluster{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n.split{display:flex;align-items:center;justify-content:space-between;gap:12px}\n.grid{display:grid;gap:14px}.grid>.field{align-self:start}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}\n.g-side{grid-template-columns:minmax(260px,.9fr) minmax(0,1.5fr)}\n.g-side--a{grid-template-columns:minmax(250px,.8fr) minmax(0,1.6fr)}\n.g-side--b{grid-template-columns:minmax(230px,.7fr) minmax(0,1.6fr)}\n.g-side--r{grid-template-columns:minmax(0,1.5fr) minmax(260px,.9fr)}\n\n/* ---------- 카드 / 상태 ---------- */\n.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);padding:20px}\n.card--flat{background:var(--surface2)}\n.card--tight{padding:14px 16px}\n.card--accent{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}\n.card__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}\n.card__title{margin:0;font:700 var(--fs-sub)/1.4 var(--font-display);letter-spacing:-.01em}\n.card__desc{margin:3px 0 0;color:var(--text2);font-size:var(--fs-note)}\n.section-title{margin:0 0 10px;font:700 14px/1.4 var(--font-display);color:var(--text)}\n.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:99px;font:650 12px/1.6 var(--font-sans);border:1px solid var(--border2);background:var(--surface2);color:var(--text2);white-space:nowrap}\n.badge--ok{background:var(--ok-soft);border-color:var(--ok-line);color:var(--ok-ink)}\n.badge--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.badge--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.badge--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent));color:var(--accent-ink)}\n.badge--solid{background:var(--text);border-color:var(--text);color:var(--surface)}\n.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border:1px solid var(--border2);border-radius:99px;font-size:12px;background:var(--surface);color:var(--text2)}\n.banner{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:15px 18px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface2)}\n.banner__icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--surface);border:1px solid var(--border2)}\n.banner b{display:block;font-size:14px}.banner strong{font-weight:750;color:var(--text)}.banner span{color:var(--text2);font-size:var(--fs-note)}\n.banner--ok{background:var(--ok-soft);border-color:var(--ok-line)}.banner--ok .banner__icon{background:var(--ok);color:#fff;border-color:var(--ok)}.banner--ok b{color:var(--ok-ink)}\n.banner--warn{background:var(--warn-soft);border-color:var(--warn-line)}.banner--warn .banner__icon{background:var(--warn);color:#fff;border-color:var(--warn)}.banner--warn b{color:var(--warn-ink)}\n.banner--danger{background:var(--danger-soft);border-color:var(--danger-line)}.banner--danger .banner__icon{background:var(--danger);color:#fff;border-color:var(--danger)}.banner--danger b{color:var(--danger-ink)}\n.banner--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent))}.banner--info .banner__icon{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}\n.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden}\n.stat{background:var(--surface);padding:15px 18px}\n.stat__label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--text2)}\n.stat__value{margin-top:5px;font:800 28px/1.15 var(--font-display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}\n.stat__meta{margin-top:2px;font-size:12px;color:var(--text3)}\n.empty{display:grid;justify-items:center;gap:6px;padding:34px 20px;border:1px dashed var(--border2);border-radius:var(--r-md);background:var(--surface2);text-align:center;color:var(--text2)}\n.empty b{color:var(--text);font-size:14px}\n\n/* ---------- 버튼 / 폼 ---------- */\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:7px 14px;border:1px solid var(--border2);background:var(--surface);color:var(--text);border-radius:var(--r-sm);font:650 12.5px/1.25 var(--font-sans);transition:background-color var(--motion),border-color var(--motion);white-space:nowrap}\n.btn:hover{background:var(--surface3)}\n.btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn--primary:hover{background:var(--accent-hover)}\n.btn--danger{color:var(--danger-ink);border-color:var(--danger-line);background:var(--danger-soft)}.btn--danger:hover{background:var(--danger-soft2,var(--danger-soft))}\n.btn--danger-solid{background:var(--danger);border-color:var(--danger);color:#fff}.btn--danger-solid:hover{background:var(--danger-ink)}\n.btn--ghost{background:transparent;border-color:transparent;color:var(--text2)}.btn--ghost:hover{background:var(--surface3)}\n.btn--sm{min-height:32px;padding:4px 11px;font-size:12px}\n.btn--icon{width:38px;padding:0}\n.btn:disabled,.btn[aria-disabled=true]{opacity:.5;cursor:not-allowed}\n.topbar .btn{--surface:transparent;background:transparent;border-color:var(--top-line,var(--border2));color:var(--top-text,var(--text))}\n.topbar .btn:hover{background:var(--top-hover,var(--surface3))}\n.topbar .btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.field{display:grid;gap:5px}\n.field>label,.label{font-weight:650;font-size:12.5px}\n.hint{font-size:var(--fs-note);color:var(--text3)}\n.input,.select,.textarea{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--input-bg,var(--surface));color:var(--text);font-size:13px}\n.textarea{min-height:104px;font-family:var(--font-mono);font-size:12.5px;line-height:1.65;resize:vertical}\n.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);outline:2px solid var(--accent-soft);outline-offset:0}\n.search{position:relative}.search .ic{position:absolute;left:11px;top:11px;color:var(--text3)}.search .input{padding-left:36px}\n.switch{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;cursor:pointer}\n.switch input{position:absolute;inset:0;margin:0;opacity:0;width:1px;height:1px;pointer-events:none}\n.switch__track{width:42px;height:24px;border-radius:99px;background:var(--border2);position:relative;transition:background-color var(--motion);border:1px solid var(--border2)}\n.switch__track::after{content:\"\";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform var(--motion);box-shadow:0 1px 2px rgba(0,0,0,.3)}\n.switch input:checked+.switch__track{background:var(--accent);border-color:var(--accent)}\n.switch input:checked+.switch__track::after{transform:translateX(18px)}\n.switch input:focus-visible+.switch__track{outline:2px solid var(--focus,var(--accent));outline-offset:2px}.switch input:disabled+.switch__track{opacity:.45;cursor:not-allowed}\n.switch__text b{display:block;font-size:13px}.switch__text small{display:block;color:var(--text3);font-size:12px;line-height:1.5}\n.check{display:flex;gap:9px;align-items:flex-start}.check input{width:18px;height:18px;margin-top:2px;accent-color:var(--accent)}\n.seg{display:inline-flex;gap:2px;padding:3px;background:var(--surface3);border:1px solid var(--border);border-radius:var(--r-sm)}\n.seg button{min-height:32px;padding:4px 13px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--text2);font:650 12.5px/1.2 var(--font-sans)}\n.seg button[aria-pressed=true]{background:var(--surface);border-color:var(--border2);color:var(--text);font-weight:800}\n.range{display:grid;gap:4px}.range input{width:100%;accent-color:var(--accent)}\n.range__row{display:flex;justify-content:space-between;font-size:12px;color:var(--text2)}\n\n.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}\n.choice{position:relative;display:grid;gap:4px;align-content:start;padding:14px 15px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);text-align:left;color:var(--text);transition:border-color var(--motion),background-color var(--motion)}\n.choice:hover{border-color:var(--accent)}\n.choice:disabled,.choice[aria-disabled=true]{opacity:.58;cursor:not-allowed;background:var(--surface2)}.choice:disabled:hover,.choice[aria-disabled=true]:hover{border-color:var(--border2)}\n.choice b{font-size:13.5px;padding-right:56px}.choice span{font-size:12.5px;color:var(--text2)}.choice small{font-size:12px;color:var(--text3)}\n.choice.is-on{border-color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice.is-on::after{content:\"선택됨\";position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;background:var(--accent);color:var(--on-accent);font:700 11px/1.7 var(--font-sans)}\n.choice .tag-rec{position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;border:1px solid var(--ok-line);background:var(--ok-soft);color:var(--ok-ink);font:700 11px/1.7 var(--font-sans)}\n.choice.is-on .tag-rec{display:none}\n\n.tabs{display:flex;gap:2px;border-bottom:1px solid var(--border2);overflow-x:auto;margin-bottom:18px;scrollbar-width:none}\n.tab{min-height:42px;padding:9px 15px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:transparent;color:var(--text2);font:650 13px/1.2 var(--font-sans);white-space:nowrap}\n.tab[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent);font-weight:800}\n.tab .count{margin-left:6px;padding:0 7px;border-radius:99px;background:var(--surface3);font-size:11.5px}\n[data-subpanel]{display:none}[data-subpanel].is-active{display:block}\n\n.list{border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:13px 16px;border-top:1px solid var(--border);background:var(--surface);width:100%;text-align:left;border-left:0;border-right:0;border-bottom:0;color:var(--text)}\n.list>.row:first-child{border-top:0}\nbutton.row:hover{background:var(--surface2)}\n.row[aria-current=true],.row.is-on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.row__title{font-weight:650;font-size:13.5px}.row__meta{font-size:12px;color:var(--text3)}\n.row__icon{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--surface3);color:var(--text2)}\n.kv{display:grid;grid-template-columns:minmax(96px,150px) minmax(0,1fr);gap:9px 16px;margin:0;font-size:12.5px}\n.kv dt{color:var(--text3)}.kv dd{margin:0}\n.table{width:100%;border-collapse:collapse;font-size:12.5px}\n.table th{padding:9px 12px;text-align:left;font-size:12px;color:var(--text2);background:var(--surface2);border-bottom:1px solid var(--border2);white-space:nowrap}\n.table td{padding:10px 12px;border-bottom:1px solid var(--border)}\n.table-wrap{overflow:auto;border:1px solid var(--border);border-radius:var(--r-md)}\n.setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 22px;align-items:center;padding:15px 0;border-top:1px solid var(--border)}\n.setting:first-of-type{border-top:0}\n.setting__name{font-weight:700;font-size:13.5px}.setting__desc{font-size:12.5px;color:var(--text2)}\n.argtag{display:inline-block;margin-top:3px;padding:0 7px;border:1px solid var(--border);border-radius:5px;font:11.5px/1.7 var(--font-mono);color:var(--text3);background:var(--surface2)}\n.divider{height:1px;background:var(--border);margin:6px 0}\ndetails.fold{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\ndetails.fold>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;padding:10px 16px;font-weight:650;cursor:pointer;list-style:none}\ndetails.fold>summary::-webkit-details-marker{display:none}\ndetails.fold>summary::after{content:\"\";width:8px;height:8px;border-right:2px solid var(--text3);border-bottom:2px solid var(--text3);transform:rotate(45deg);margin-right:3px;transition:transform var(--motion)}\ndetails.fold[open]>summary::after{transform:rotate(-135deg)}\ndetails.fold[open]>summary{border-bottom:1px solid var(--border)}\ndetails.fold>.fold__body{padding:16px}\n\n/* 단계 표시 */\n.steps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;counter-reset:s}\n.step{position:relative;display:grid;gap:3px;padding:0 12px 0 0;align-content:start}\n.step::before{content:\"\";position:absolute;left:34px;right:6px;top:15px;height:2px;background:var(--border2)}\n.step:last-child::before{display:none}\n.step__no{position:relative;z-index:1;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:800 13px/1 var(--font-sans);background:var(--surface);border:2px solid var(--border2);color:var(--text2);margin-bottom:6px}\n.step b{font-size:13px}.step span{font-size:12px;color:var(--text3);line-height:1.5}\n.step.is-done .step__no{background:var(--ok);border-color:var(--ok);color:#fff}\n.step.is-done::before{background:var(--ok)}\n.step.is-active .step__no{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.step.is-fail .step__no{background:var(--danger);border-color:var(--danger);color:#fff}\n.progress{height:9px;border-radius:99px;background:var(--surface3);overflow:hidden;border:1px solid var(--border)}\n.progress>i{display:block;height:100%;width:var(--v,0%);background:var(--accent);transition:width .3s}\n\n/* ---------- 오버레이 (blur 없음: 명도 낮춤 + 불투명 대화상자) ---------- */\n.overlay{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;padding:20px;background:var(--scrim)}\n.overlay.is-open{display:flex}\n.overlay--right{justify-content:flex-end;align-items:stretch;padding:0}\n.overlay--bottom{align-items:flex-end;padding:0}\n.dialog{width:min(540px,100%);max-height:100%;overflow:auto;padding:24px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-lg);box-shadow:0 20px 50px rgba(0,0,0,.36)}\n.dialog--wide{width:min(860px,100%)}\n.dialog--danger{border-top:4px solid var(--danger)}\n.dialog h2{margin:4px 0 8px;font:800 20px/1.35 var(--font-display);letter-spacing:-.01em}\n.dialog p{margin:0 0 10px;color:var(--text2)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}\n.note{padding:11px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.note--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.note--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.drawer{width:min(560px,100%);height:100%;display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--border2);box-shadow:-14px 0 36px rgba(0,0,0,.3)}\n.drawer__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--border)}\n.drawer__head h2{margin:2px 0 0;font:800 19px/1.3 var(--font-display)}\n.drawer__body{flex:1;overflow:auto;padding:18px 20px}\n.drawer__foot{display:flex;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--border);background:var(--surface2)}\n.sheet{width:min(560px,100%);max-height:88%;overflow:auto;background:var(--surface);border:1px solid var(--border2);border-bottom:0;border-radius:20px 20px 0 0;padding:8px 18px 20px;box-shadow:0 -12px 32px rgba(0,0,0,.28)}\n.sheet::before{content:\"\";display:block;width:42px;height:4px;border-radius:9px;background:var(--border2);margin:6px auto 14px}\n\n.savebar{display:flex;align-items:center;gap:14px;padding:12px 24px;border-top:1px solid var(--border2);background:var(--surface)}\n.savebar__copy{flex:1;min-width:0}.savebar__copy b{display:block;font-size:13px}.savebar__copy span{font-size:12px;color:var(--text3)}\n.savebar.is-dirty{background:var(--warn-soft);border-top-color:var(--warn-line)}\n.savebar.is-dirty b{color:var(--warn-ink)}\n.toasts{position:absolute;right:16px;bottom:16px;z-index:70;display:grid;gap:8px;pointer-events:none}\n.toast{padding:10px 15px;background:#1c212c;color:#fff;border-radius:var(--r-md);font-size:12.5px;box-shadow:0 10px 26px rgba(0,0,0,.32);display:flex;gap:8px;align-items:center}\n\n.tabbar{grid-area:tab;display:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--surface);border-top:1px solid var(--border2)}\n.tabbar button{display:grid;justify-items:center;align-content:center;gap:2px;min-height:58px;padding:6px 2px;border:0;border-top:3px solid transparent;background:transparent;color:var(--text2);font:650 11.5px/1.2 var(--font-sans)}\n.tabbar button[aria-current=page]{color:var(--accent-ink);background:var(--accent-soft);border-top-color:var(--accent);font-weight:800}\n\n/* ---------- 컨테이너 반응형: 좁으면 하단 탭바 ---------- */\n@container app (max-width:900px){\n  .app{grid-template-columns:minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr) auto;grid-template-areas:\"top\" \"main\" \"tab\";border-radius:0}\n  .sidebar{display:none}.tabbar{display:grid}\n  .page-body{padding:20px 18px 26px}\n  .scope{display:none}\n  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g-side,.g-side--a,.g-side--b,.g-side--r{grid-template-columns:minmax(0,1fr)}\n  .toasts{bottom:72px}\n}\n@container app (max-width:640px){\n  .app{box-shadow:none}\n  .g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}\n  .page-title{font-size:23px}\n  .page-body{padding:16px 14px 22px}\n  .topbar{padding:0 12px;gap:8px}\n  .topbar .hide-narrow{display:none}\n  .btn{min-height:44px}.btn--sm{min-height:38px}\n  .banner{grid-template-columns:auto minmax(0,1fr)}.banner>.btn,.banner>.cluster{grid-column:1/-1}\n  .steps{grid-auto-flow:row;gap:12px}\n  .step{grid-template-columns:34px minmax(0,1fr);column-gap:10px;padding:0}.step .step__no{grid-row:span 2;margin:0}\n  .step::before{left:15px;top:34px;bottom:-12px;right:auto;width:2px;height:auto}\n  .setting{grid-template-columns:minmax(0,1fr)}\n  .savebar{padding:12px 14px;flex-wrap:wrap}.savebar .cluster{width:100%}.savebar .btn{flex:1}\n  .overlay{padding:0;align-items:flex-end}.dialog{border-radius:20px 20px 0 0;width:100%;max-height:92%}\n  .kv{grid-template-columns:minmax(0,1fr)}.kv dt{margin-top:6px}\n}\n\n/* 저장하지 않은 변경이 있는 화면 표시 (색에만 의존하지 않도록 ● 기호) */\n.nav-item.is-unsaved .nav-text::after{content:\" ●\";color:var(--warn,#c9822a);font-size:11px}\n.btn.is-unsaved::after{content:\"●\";margin-left:4px;color:var(--warn,#c9822a);font-size:10px}\n.tabbar [data-go].is-unsaved::after{content:\"●\";position:absolute;top:6px;right:calc(50% - 20px);color:var(--warn,#c9822a);font-size:11px}\n.tabbar [data-go]{position:relative}\n\n/* 작업 트레이 · 읽기 전용 선택지 */\n.job-tray{margin-left:8px}.job-tray[hidden]{display:none}\n[data-job-tray].is-busy{border-color:var(--accent);color:var(--accent-ink)}\n[data-job-tray].is-done{border-color:var(--ok,#2f7d4f);color:var(--ok-ink,#1f5c39)}\n.choices[data-readonly] .choice:not(.is-on){opacity:.6;cursor:not-allowed}\n\n/* =====================================================================\n   플러그인별 테마 — 같은 컴포넌트, 다른 정체성\n   \"복제해야 하는 것은 색이 아니라 구조\" (모바일 GPU 가이드 §7)\n   본문 텍스트 대비 4.5:1 이상을 목표로 값 선정\n   ===================================================================== */\n\n/* ---- LIBRA · 서고: 상아색 페이지 + 서재 녹색 + 황동 ---- */\n.t-libra{\n  --page-bg:#cfd3cb;\n  --app-bg:#ebe6d8; --main-bg:#ebe6d8; --surface:#fbf8f0; --surface2:#f3eee1; --surface3:#e7e0cd;\n  --border:#d9d0ba; --border2:#bdb298;\n  --text:#27261f; --text2:#55523f; --text3:#6b6752;\n  --accent:#7d5416; --accent-hover:#6a4510; --on-accent:#fff; --accent-soft:#f1e5c9; --accent-ink:#5e3d0b; --accent-line:#c9a766;\n  --ok:#2f6a4a; --ok-soft:#e1efe5; --ok-line:#a9cdb6; --ok-ink:#1f5136;\n  --warn:#946212; --warn-soft:#f7ebcc; --warn-line:#dcc07e; --warn-ink:#6f4a07;\n  --danger:#a23a30; --danger-soft:#f6e1dc; --danger-line:#dfaaa2; --danger-ink:#7f2a21;\n  --top-bg:#fbf8f0; --brand-bg:#2f3f8f; --brand-ink:#fff;\n  --side-bg:#1f3a33; --side-text:#d4e2d9; --side-label:#a9c4b6; --side-hover:#294a41; --side-active-bg:#f3eddc; --side-active-text:#1f3a33; --side-line:#173029; --side-count-bg:#33564b; --side-count-text:#e6f0ea; --side-foot-bg:#193129;\n   --scrim:rgba(14,18,16,.66);\n}\n.t-libra .eyebrow{color:var(--accent)}\n.t-libra .page-title{font-weight:700}\n\n/* ---- HAYAKU · 관제실: 슬레이트 + 청록 + 노선도 ---- */\n.t-hayaku{\n  --page-bg:#cdd5d8;\n  --app-bg:#e9eff1; --main-bg:#e9eff1; --surface:#f8fbfc; --surface2:#eef3f5; --surface3:#dde7ea;\n  --border:#cfdbe0; --border2:#a9bcc4;\n  --text:#14303c; --text2:#43606c; --text3:#5a7480;\n  --accent:#126457; --accent-hover:#0d4f45; --on-accent:#fff; --accent-soft:#d9ece8; --accent-ink:#0d4f45; --accent-line:#8cc3b9;\n  --ok:#17795f; --ok-soft:#dcefe9; --ok-line:#9ccdbf; --ok-ink:#0f5a45;\n  --warn:#9a6a10; --warn-soft:#f6ebc9; --warn-line:#dcc27d; --warn-ink:#6b4905;\n  --danger:#b13a35; --danger-soft:#f8e3e0; --danger-line:#e0aaa5; --danger-ink:#852621;\n  --top-bg:#10212b; --top-text:#eaf1f2; --top-text2:#b7ccd2; --top-line:#2f4651; --top-hover:#1c3340; --brand-bg:#126457; --brand-ink:#fff;\n  --side-bg:#16303c; --side-text:#c3d6dc; --side-label:#9bb7c0; --side-hover:#1f4050; --side-active-bg:#e9eff1; --side-active-text:#10303a; --side-line:#10212b; --side-count-bg:#27505f; --side-count-text:#e1f0f2; --side-foot-bg:#10252f;\n  --scrim:rgba(7,16,22,.68);\n}\n\n/* ---- Flashback · 현상실: 웜 페이퍼 + 차콜 + 벽돌 (현행 구현 유지) ---- */\n.t-flashback{\n  --page-bg:#cfc9bd;\n  --app-bg:#e9e5dd; --main-bg:#e9e5dd; --surface:#faf8f2; --surface2:#f0ece3; --surface3:#e6e0d4;\n  --border:#d6d0c4; --border2:#b6ad9d;\n  --text:#302b28; --text2:#62594f; --text3:#71685d;\n  --accent:#8f4a3e; --accent-hover:#763a30; --on-accent:#fff9f2; --accent-soft:#f1dfd8; --accent-ink:#763a30; --accent-line:#d3a79c;\n  --ok:#287052; --ok-soft:#e0eee4; --ok-line:#a6cdb5; --ok-ink:#1c553e;\n  --warn:#8b601b; --warn-soft:#f4e9d0; --warn-line:#dcc487; --warn-ink:#654410;\n  --danger:#ad3331; --danger-soft:#f9e2df; --danger-line:#e1aaa5; --danger-ink:#82241f;\n  --top-bg:#faf8f2;\n  --brand-bg:#a3530a; --brand-ink:#fff;\n  --side-bg:#e9e5dd; --side-text:#554d44; --side-label:#71685d; --side-hover:#ded8cb; --side-active-bg:#332e2a; --side-active-text:#fff9ee; --side-line:#d6d0c4; --side-count-bg:#d6d0c4; --side-count-text:#4a423a; --side-foot-bg:#f0ece3;\n  --font-display:var(--font-sans);\n  --scrim:rgba(10,8,6,.64);\n}\n.t-flashback .eyebrow{letter-spacing:.17em}\n\n/* ---- GRADIA · 계조: 흑연 + 단계별 색 사다리 ---- */\n.t-gradia{\n  --page-bg:#0a0c11;\n  --app-bg:#0f1219; --main-bg:#0f1219; --surface:#161b26; --surface2:#1c2331; --surface3:#252e41;\n  --border:#2a3446; --border2:#3b475e;\n  --text:#edf0f7; --text2:#b0bace; --text3:#8995ad;\n  --accent:#5568e8; --accent-hover:#6b7cf0; --on-accent:#fff; --accent-soft:#222a52; --accent-ink:#c9d1ff; --accent-line:#4a5bd0;\n  --ok:#3fb27f; --ok-soft:#14352a; --ok-line:#256b4f; --ok-ink:#8fe0bb;\n  --warn:#d9a441; --warn-soft:#3a2d12; --warn-line:#7a5d1f; --warn-ink:#f2cd80;\n  --danger:#e0566b; --danger-soft:#3b1a22; --danger-line:#7d3342; --danger-ink:#f6a3b0;\n  --top-bg:#0b0d13; --top-line:#232c3c; --brand-bg:#6b3fa0; --brand-ink:#fff;\n  --side-bg:#0b0d13; --side-text:#aab5cb; --side-label:#7f8ba3; --side-hover:#171d2a; --side-active-bg:#252e41; --side-active-text:#ffffff; --side-line:#1d2432; --side-count-bg:#252e41; --side-count-text:#c8d0e4; --side-foot-bg:#121722;\n  --stage1:#6aa6ff; --stage2:#8f8cff; --stage3:#c48cff; --stage4:#ff8db4; --stage5:#ffc063;\n  --scrim:rgba(2,4,8,.76);\n  color-scheme:dark;\n}\n.t-gradia .input,.t-gradia .select,.t-gradia .textarea{--input-bg:#0c0f16}\n.t-gradia .banner--ok .banner__icon,.t-gradia .banner--warn .banner__icon,.t-gradia .banner--danger .banner__icon{color:#0b0d13}\n\n/* ---- LIA · 포켓: 연보라 + 화이트 (모바일 우선) ---- */\n.t-lia{\n  --page-bg:#e6e3ec;\n  --app-bg:#f8f7fa; --main-bg:#f8f7fa; --surface:#ffffff; --surface2:#f3eef8; --surface3:#ece5f4;\n  --border:#ebe6f0; --border2:#cfc4dc;\n  --text:#292731; --text2:#554b62; --text3:#6f6580;\n  --accent:#7352a3; --accent-hover:#5f4189; --on-accent:#fff; --accent-soft:#eee5f7; --accent-ink:#5a3d85; --accent-line:#c2a9dc;\n  --ok:#3d7258; --ok-soft:#e2f0e8; --ok-line:#a9cfba; --ok-ink:#2b5640;\n  --warn:#8a5f17; --warn-soft:#f8ecd3; --warn-line:#dfc588; --warn-ink:#654309;\n  --danger:#ab3453; --danger-soft:#fbe4ea; --danger-line:#e6aebe; --danger-ink:#802039;\n  --top-bg:#f8f7fa; --top-line:transparent; --brand-bg:#a3365a; --brand-ink:#fff;\n  --side-bg:#fff; --side-text:#554b62; --side-hover:#f3eef8; --side-active-bg:#eee5f7; --side-active-text:#5a3d85; --side-line:#ebe6f0; --side-count-bg:#ece5f4; --side-count-text:#5a3d85;\n  --scrim:rgba(38,26,56,.56);\n  --r-sm:12px; --r-md:18px; --r-lg:26px;\n}\n.t-lia .page-title{font-size:25px;letter-spacing:-.04em}\n\n/* ---- RE:TRACE · 인계소: 네이비 + 신호 앰버 ---- */\n.t-retrace{\n  --page-bg:#c9d0dc;\n  --app-bg:#e8ecf3; --main-bg:#e8ecf3; --surface:#fbfcfe; --surface2:#f0f3f8; --surface3:#dfe5ef;\n  --border:#d3dae6; --border2:#a9b5c9;\n  --text:#18202f; --text2:#46526a; --text3:#5c6881;\n  --accent:#2a55c4; --accent-hover:#1f43a3; --on-accent:#fff; --accent-soft:#dfe8fb; --accent-ink:#1c3f9a; --accent-line:#9cb4ee;\n  --ok:#1f7a55; --ok-soft:#dff0e8; --ok-line:#9fceb7; --ok-ink:#145a3e;\n  --warn:#96600a; --warn-soft:#fbeccb; --warn-line:#e1c27a; --warn-ink:#6a4204;\n  --danger:#b3342f; --danger-soft:#f9e1de; --danger-line:#e3a9a4; --danger-ink:#85221e;\n  --top-bg:#18253f; --top-text:#eaf0fb; --top-text2:#b5c3df; --top-line:#32456b; --top-hover:#233559; --brand-bg:#3e5566; --brand-ink:#fff;\n  --side-bg:#1d2b48; --side-text:#c1cde4; --side-label:#97a8c9; --side-hover:#283a5e; --side-active-bg:#e8ecf3; --side-active-text:#18253f; --side-line:#18253f; --side-count-bg:#33476d; --side-count-text:#e3eaf7; --side-foot-bg:#172339;\n  --scrim:rgba(8,12,22,.7);\n}\n\n\n/* LIBRA 전용: 책 컨셉 (페이지 / 책갈피 / 주석 / 색인) — 모두 불투명 면 + 1px 선 */\n.spread{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);border:1px solid var(--border2);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.leaf{padding:26px 28px 28px;min-width:0}\n.leaf+.leaf{border-left:1px solid var(--border2);background:linear-gradient(90deg,var(--surface3) 0,var(--surface) 22px)}\n.leaf h2{margin:4px 0 12px;font:700 23px/1.35 var(--font-display)}\n.leaf .lead{font:15px/1.9 var(--font-display);color:var(--text)}\n.leaf .lead.muted{color:var(--text2)}\n.facts{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:18px 0}\n.fact{padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2)}\n.fact b{display:block;font:700 22px/1.2 var(--font-display);color:var(--accent-ink)}\n.fact span{font-size:12px;color:var(--text2)}\n.anno{padding:14px 16px;border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:var(--r-sm);background:var(--surface2)}\n.anno+.anno{margin-top:12px}\n.anno__head{display:flex;justify-content:space-between;gap:10px;align-items:baseline}\n.anno__kicker{font:700 11.5px/1 var(--font-mono);letter-spacing:.12em;color:var(--accent)}\n.anno h3{margin:4px 0 6px;font:700 15px/1.4 var(--font-display)}\n.anno p{margin:0;font-size:13px;color:var(--text2)}\n.anno--final{border-left-color:var(--ok)}\n.linkbtn{border:0;background:none;color:var(--accent-ink);font:650 12.5px var(--font-sans);text-decoration:underline;text-underline-offset:3px;padding:2px 0}\n.bookmark{display:inline-block;width:11px;height:20px;background:#8c3b32;clip-path:polygon(0 0,100% 0,100% 100%,50% 76%,0 100%);vertical-align:-4px;margin-right:6px}\n.rail{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface);overflow:hidden;min-height:0}\n.rail__search{padding:10px;border-bottom:1px solid var(--border)}\n.rail__list{overflow:auto;padding:8px;display:grid;gap:3px;align-content:start;max-height:520px}\n.rail__ep{padding:10px 8px 4px;font:700 11.5px var(--font-mono);letter-spacing:.14em;color:var(--text3)}\n.chapter{display:grid;gap:2px;padding:10px 12px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;text-align:left;color:var(--text)}\n.chapter:hover{background:var(--surface2)}\n.chapter.is-on{background:var(--accent-soft);border-color:var(--accent-line);box-shadow:inset 3px 0 0 var(--accent)}\n.chapter small{font:11.5px var(--font-mono);color:var(--accent-ink)}\n.chapter b{font:650 13px/1.5 var(--font-display)}\n.chapter span{font-size:12px;color:var(--text3)}\n.sheet-page{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface);padding:30px clamp(20px,4vw,48px)}\n.sheet-page h2{margin:6px 0 4px;font:700 28px/1.4 var(--font-display)}\n.sheet-page .deck{font:italic 14px/1.8 var(--font-display);color:var(--text2);margin:0 0 20px}\n.sheet-page .prose{font:15.5px/2 var(--font-display);max-width:46em}\n.margin-notes{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:26px;padding-top:18px;border-top:1px solid var(--border)}\n.margin-notes h3{margin:0 0 8px;font:700 11.5px var(--font-mono);letter-spacing:.1em;color:var(--accent)}\n.pager{display:flex;justify-content:space-between;align-items:center;margin-top:24px;padding-top:16px;border-top:1px solid var(--border);color:var(--text3);font-size:12px}\n.manage-only{display:none}[data-mode=manage] .manage-only{display:flex}[data-mode=manage] .read-only{display:none}\n.profile dt{font-weight:650;color:var(--accent-ink)}\n.rel{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2)}\n.rel__arrow{color:var(--accent);font-weight:800}\n.settings-layout{display:grid;grid-template-columns:230px minmax(0,1fr);gap:22px;align-items:start}\n.setnav{display:grid;gap:3px;position:sticky;top:0}\n.setnav button{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;align-items:center;text-align:left;padding:10px 12px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--text)}\n.setnav button .ic{grid-row:span 2;color:var(--text3)}\n.setnav button b{font-size:13.5px}.setnav button small{font-size:12px;color:var(--text3)}\n.setnav button[aria-selected=true]{background:var(--surface);border-color:var(--border2);box-shadow:inset 3px 0 0 var(--accent)}\n.setnav button[aria-selected=true] .ic{color:var(--accent)}\n.preset-meter{display:flex;gap:3px;margin-top:6px}.preset-meter i{width:18px;height:6px;border-radius:3px;background:var(--border2)}.choice.is-on .preset-meter i.on{background:var(--accent)}.preset-meter i.on{background:var(--text3)}\n@container app (max-width:900px){\n  .spread{grid-template-columns:1fr}.leaf+.leaf{border-left:0;border-top:1px solid var(--border2);background:var(--surface)}\n  .facts{grid-template-columns:repeat(2,1fr)}\n  .settings-layout{grid-template-columns:1fr}.setnav{grid-auto-flow:column;grid-auto-columns:max-content;overflow:auto;position:static}\n  .setnav button small{display:none}.setnav button{grid-template-columns:auto}.setnav button .ic{grid-row:auto;display:none}\n  .margin-notes{grid-template-columns:1fr}\n  .rail__list{max-height:230px}\n}\n.manage-block{display:none}[data-mode=manage] .manage-block{display:block}\n.detail-pane[hidden]{display:none}\n.seglist{display:grid;gap:0;border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.segrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 14px;border-top:1px solid var(--border)}\n.segrow:first-child{border-top:0}.segrow b{font-size:13.5px}.segrow small{display:block;color:var(--text3);font-size:12.5px}\n.segrow input{width:20px;height:20px;accent-color:var(--accent)}\n.segrow[aria-disabled=true]{background:var(--surface2);color:var(--text3)}\n.cost-table{display:grid;grid-template-columns:minmax(120px,170px) minmax(0,1fr);gap:6px 14px;margin:0;font-size:12.5px}.cost-table dt{color:var(--text3)}.cost-table dd{margin:0}\n.res-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:9px 12px;border-top:1px solid var(--border);font-size:12.5px}.res-row:first-child{border-top:0}.res-row small{grid-column:1;color:var(--text3)}\n.chain{display:grid;gap:0;border-left:3px solid var(--accent);margin-left:8px}\n.chain>div{position:relative;padding:8px 0 8px 16px}.chain>div::before{content:\"\";position:absolute;left:-8px;top:14px;width:11px;height:11px;border-radius:50%;background:var(--surface);border:3px solid var(--accent)}\n.chain b{font-size:13px}.chain small{display:block;color:var(--text3);font-size:12.5px}\n.three-status{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.three-status>div{padding:10px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--surface2);font-size:12.5px}.three-status b{display:block;font-size:12px;color:var(--text3);margin-bottom:2px}\n.act-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;align-items:center;padding:14px 16px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\n.act-card b{font-size:14px}.act-card small{display:block;color:var(--text3);font-size:12.5px;margin-top:2px}\n.cardlet.is-focus{outline:3px solid var(--accent);outline-offset:2px}\n.margin-form{display:grid;gap:10px}\n@container app (max-width:640px){.three-status{grid-template-columns:1fr}.cost-table{grid-template-columns:1fr}.act-card{grid-template-columns:1fr}}\n";
+  const LIBRA_APPROVED_MOCKUP_STYLE = "/* =====================================================================\n   Librarian Suite GUI — 공용 디자인 시스템 (시안 v1)\n   규칙 (Librarian-Mobile-GPU-UI-IMPLEMENTATION-GUIDE 준수)\n   - backdrop-filter / filter:blur 금지, 큰 반투명 면 금지\n   - Surface 단계 + 1px border 로 깊이를 만들고, 그림자는 떠 있는 요소(메뉴·모달)에만\n   - 선택 상태는 색 대비 + 텍스트/아이콘 병기 (색만으로 구분하지 않음)\n   - 모바일: 컨테이너 쿼리로 하단 탭바 전환, 외곽 그림자 제거, reduced-motion 대응\n   ===================================================================== */\n\n/* System & host font stack — no embedded base64 WOFF2 fonts */\n*{box-sizing:border-box}\nhtml,body{margin:0;min-height:100%}\n:root{\n  --font-sans:\"IBM Plex Sans KR\",Pretendard,\"Pretendard Variable\",\"Noto Sans KR\",\"Apple SD Gothic Neo\",\"Malgun Gothic\",system-ui,-apple-system,\"Segoe UI\",sans-serif;\n  --font-mono:\"IBM Plex Mono\",ui-monospace,SFMono-Regular,\"D2Coding\",Menlo,Consolas,monospace;\n  --font-brand:\"Space Grotesk\",\"IBM Plex Sans KR\",Pretendard,\"Noto Sans KR\",system-ui,sans-serif;\n  --font-display:var(--font-sans);\n  /* 타입 스케일: 최소 12px (현행 9~10px 제거) */\n  --fs-eyebrow:11.5px; --fs-note:12px; --fs-body:13px; --fs-sub:15px; --fs-title:19px; --fs-page:27px;\n  --r-sm:7px; --r-md:11px; --r-lg:15px;\n  --motion:.16s;\n  --top-h:58px; --side-w:224px;\n  --scrim:rgba(8,12,20,.64);\n}\n@media (prefers-reduced-motion:reduce){:root{--motion:0s}*{animation:none!important;scroll-behavior:auto!important}}\n\nbody{font:var(--fs-body)/1.65 var(--font-sans);color:var(--text);background:var(--page-bg,#d9dbe0);word-break:keep-all;overflow-wrap:break-word;-webkit-text-size-adjust:100%}\nbutton,input,select,textarea{font:inherit;color:inherit}\nbutton{cursor:pointer}\ncode,pre,kbd,textarea{font-family:var(--font-mono);word-break:break-all}\n.ic{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:-3px}\n.ic--sm{width:15px;height:15px}.ic--lg{width:22px;height:22px}\n:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:2px}\n.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}\n[hidden]{display:none!important}\n.muted{color:var(--text2)}.faint{color:var(--text3)}.mono{font-family:var(--font-mono)}.num{font-variant-numeric:tabular-nums}\n\n/* ---------- 시안 도구줄 (제품 UI 아님) ---------- */\n.proto-bar{position:sticky;top:0;z-index:100;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 14px;background:#14161b;color:#e9ecf2;font:12px/1.4 var(--font-sans)}\n.proto-bar a{color:#9fc1ff;text-decoration:none}.proto-bar a:hover{text-decoration:underline}\n.proto-bar b{font-weight:700}\n.proto-bar .proto-note{margin-left:auto;padding:2px 10px;border:1px dashed #6b7488;border-radius:99px;color:#c9d0e0;font-size:11.5px}\n.proto-bar .grp{display:inline-flex;align-items:center;gap:4px}\n.proto-bar .grp>span{color:#9aa3b5;margin-right:2px}\n.proto-bar button{border:1px solid #3a4152;background:#1d212a;color:#e9ecf2;padding:4px 10px;border-radius:6px;font-size:12px}\n.proto-bar button[aria-pressed=true]{background:#e9ecf2;color:#14161b;border-color:#e9ecf2;font-weight:700}\n.stage{display:flex;justify-content:center;padding:14px}\n.frame{container:app/inline-size;width:min(1200px,100%);height:min(830px,calc(100dvh - 78px));min-height:560px;position:relative}\n.frame[data-device=tablet]{width:820px}\n.frame[data-device=mobile]{width:390px}\n\n/* ---------- 앱 셸 ---------- */\n.app{position:relative;width:100%;height:100%;display:grid;grid-template-columns:var(--side-w) minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr);grid-template-areas:\"top top\" \"side main\";background:var(--app-bg);border:1px solid var(--border2);border-radius:var(--r-lg);overflow:clip;color:var(--text);box-shadow:0 14px 40px rgba(10,14,24,.22)}\n.topbar{grid-area:top;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--top-bg,var(--surface));color:var(--top-text,var(--text));border-bottom:1px solid var(--top-line,var(--border))}\n.brand{display:flex;align-items:center;gap:10px;min-width:0}\n.brand__mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--brand-bg,var(--accent));color:var(--brand-ink,var(--on-accent));flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}.brand__mark .brand__symbol{display:block;width:66%;height:66%}\n.brand__name{font:700 17px/1.15 var(--font-brand);letter-spacing:.08em;text-transform:uppercase;overflow-wrap:normal}\n.brand>div:last-child{min-width:0}\n.brand__ver{font:11.5px/1.2 var(--font-mono);opacity:.72;margin-top:2px}\n.scope{display:flex;align-items:center;gap:7px;min-width:0;margin-left:6px;padding-left:14px;border-left:1px solid var(--top-line,var(--border));font-size:12.5px;color:var(--top-text2,var(--text2))}\n.scope b{color:var(--top-text,var(--text));font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.scope span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.grow{flex:1;min-width:0}\n.health{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;font:650 12px/1.3 var(--font-sans);border:1px solid transparent;white-space:nowrap}\n.health i{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}\n.health--ok{background:var(--ok-soft);color:var(--ok-ink);border-color:var(--ok-line)}\n.health--warn{background:var(--warn-soft);color:var(--warn-ink);border-color:var(--warn-line)}\n.health--danger{background:var(--danger-soft);color:var(--danger-ink);border-color:var(--danger-line)}\n.menu{position:relative}\n.menu__panel{position:absolute;right:0;top:calc(100% + 6px);min-width:200px;padding:6px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-md);box-shadow:0 14px 36px rgba(0,0,0,.28);z-index:30;display:none}\n.menu.is-open .menu__panel{display:grid}\n.menu__panel button{display:flex;align-items:center;gap:9px;min-height:40px;padding:8px 12px;border:0;background:transparent;text-align:left;border-radius:var(--r-sm);color:var(--text);font-size:13px}\n.menu__panel button:hover{background:var(--surface2)}\n\n.sidebar{grid-area:side;display:flex;flex-direction:column;min-height:0;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-line,var(--border));padding:14px 12px;overflow:auto}\n.nav-label{margin:14px 10px 6px;font:700 11.5px/1.3 var(--font-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--side-label,var(--side-text));opacity:.75}\n.nav-label:first-child{margin-top:2px}\n.nav-item{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:8px 11px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--side-text);text-align:left;font:600 13.5px/1.3 var(--font-sans);transition:background-color var(--motion)}\n.nav-item:hover{background:var(--side-hover)}\n.nav-item[aria-current=page]{background:var(--side-active-bg);color:var(--side-active-text);border-color:var(--side-active-line,transparent)}\n.nav-item .count{margin-left:auto;min-width:22px;padding:0 7px;text-align:center;border-radius:99px;font:700 11.5px/1.7 var(--font-sans);background:var(--side-count-bg);color:var(--side-count-text)}\n.nav-item .count--alert{background:var(--danger);color:#fff}\n.side-foot{margin-top:auto;padding:12px;border:1px solid var(--side-line,var(--border));border-radius:var(--r-md);font-size:12px;color:var(--side-text);background:var(--side-foot-bg,transparent)}\n.side-foot b{display:block;font-size:12.5px}\n.side-foot span{opacity:.8}\n\n.main{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--main-bg,var(--app-bg))}\n.page-body{flex:1;min-height:0;overflow:auto;padding:26px 30px 34px;scrollbar-gutter:stable}\n.page{display:none}.page.is-active{display:block}\n.page-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 20px;margin-bottom:20px}\n.page-head__copy{flex:1;min-width:240px}\n.eyebrow{font:700 var(--fs-eyebrow)/1.3 var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--text3)}\n.page-title{margin:3px 0 0;font:800 var(--fs-page)/1.25 var(--font-display);letter-spacing:-.02em}\n.page-desc{margin:6px 0 0;max-width:68ch;color:var(--text2);font-size:13.5px}\n.page-actions{display:flex;flex-wrap:wrap;gap:8px}\n.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.stack--lg{gap:22px}.stack--sm{gap:10px}\n.cluster{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n.split{display:flex;align-items:center;justify-content:space-between;gap:12px}\n.grid{display:grid;gap:14px}.grid>.field{align-self:start}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}\n.g-side{grid-template-columns:minmax(260px,.9fr) minmax(0,1.5fr)}\n.g-side--a{grid-template-columns:minmax(250px,.8fr) minmax(0,1.6fr)}\n.g-side--b{grid-template-columns:minmax(230px,.7fr) minmax(0,1.6fr)}\n.g-side--r{grid-template-columns:minmax(0,1.5fr) minmax(260px,.9fr)}\n\n/* ---------- 카드 / 상태 ---------- */\n.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);padding:20px}\n.card--flat{background:var(--surface2)}\n.card--tight{padding:14px 16px}\n.card--accent{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}\n.card__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}\n.card__title{margin:0;font:700 var(--fs-sub)/1.4 var(--font-display);letter-spacing:-.01em}\n.card__desc{margin:3px 0 0;color:var(--text2);font-size:var(--fs-note)}\n.section-title{margin:0 0 10px;font:700 14px/1.4 var(--font-display);color:var(--text)}\n.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:99px;font:650 12px/1.6 var(--font-sans);border:1px solid var(--border2);background:var(--surface2);color:var(--text2);white-space:nowrap}\n.badge--ok{background:var(--ok-soft);border-color:var(--ok-line);color:var(--ok-ink)}\n.badge--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.badge--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.badge--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent));color:var(--accent-ink)}\n.badge--solid{background:var(--text);border-color:var(--text);color:var(--surface)}\n.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border:1px solid var(--border2);border-radius:99px;font-size:12px;background:var(--surface);color:var(--text2)}\n.banner{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:15px 18px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface2)}\n.banner__icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--surface);border:1px solid var(--border2)}\n.banner b{display:block;font-size:14px}.banner strong{font-weight:750;color:var(--text)}.banner span{color:var(--text2);font-size:var(--fs-note)}\n.banner--ok{background:var(--ok-soft);border-color:var(--ok-line)}.banner--ok .banner__icon{background:var(--ok);color:#fff;border-color:var(--ok)}.banner--ok b{color:var(--ok-ink)}\n.banner--warn{background:var(--warn-soft);border-color:var(--warn-line)}.banner--warn .banner__icon{background:var(--warn);color:#fff;border-color:var(--warn)}.banner--warn b{color:var(--warn-ink)}\n.banner--danger{background:var(--danger-soft);border-color:var(--danger-line)}.banner--danger .banner__icon{background:var(--danger);color:#fff;border-color:var(--danger)}.banner--danger b{color:var(--danger-ink)}\n.banner--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent))}.banner--info .banner__icon{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}\n.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden}\n.stat{background:var(--surface);padding:15px 18px}\n.stat__label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--text2)}\n.stat__value{margin-top:5px;font:800 28px/1.15 var(--font-display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}\n.stat__meta{margin-top:2px;font-size:12px;color:var(--text3)}\n.empty{display:grid;justify-items:center;gap:6px;padding:34px 20px;border:1px dashed var(--border2);border-radius:var(--r-md);background:var(--surface2);text-align:center;color:var(--text2)}\n.empty b{color:var(--text);font-size:14px}\n\n/* ---------- 버튼 / 폼 ---------- */\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:7px 14px;border:1px solid var(--border2);background:var(--surface);color:var(--text);border-radius:var(--r-sm);font:650 12.5px/1.25 var(--font-sans);transition:background-color var(--motion),border-color var(--motion);white-space:nowrap}\n.btn:hover{background:var(--surface3)}\n.btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn--primary:hover{background:var(--accent-hover)}\n.btn--danger{color:var(--danger-ink);border-color:var(--danger-line);background:var(--danger-soft)}.btn--danger:hover{background:var(--danger-soft2,var(--danger-soft))}\n.btn--danger-solid{background:var(--danger);border-color:var(--danger);color:#fff}.btn--danger-solid:hover{background:var(--danger-ink)}\n.btn--ghost{background:transparent;border-color:transparent;color:var(--text2)}.btn--ghost:hover{background:var(--surface3)}\n.btn--sm{min-height:32px;padding:4px 11px;font-size:12px}\n.btn--icon{width:38px;padding:0}\n.btn:disabled,.btn[aria-disabled=true]{opacity:.5;cursor:not-allowed}\n.topbar .btn{--surface:transparent;background:transparent;border-color:var(--top-line,var(--border2));color:var(--top-text,var(--text))}\n.topbar .btn:hover{background:var(--top-hover,var(--surface3))}\n.topbar .btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.field{display:grid;gap:5px}\n.field>label,.label{font-weight:650;font-size:12.5px}\n.hint{font-size:var(--fs-note);color:var(--text3)}\n.input,.select,.textarea{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--input-bg,var(--surface));color:var(--text);font-size:13px}\n.textarea{min-height:104px;font-family:var(--font-mono);font-size:12.5px;line-height:1.65;resize:vertical}\n.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);outline:2px solid var(--accent-soft);outline-offset:0}\n.search{position:relative}.search .ic{position:absolute;left:11px;top:11px;color:var(--text3)}.search .input{padding-left:36px}\n.switch{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;cursor:pointer}\n.switch input{position:absolute;inset:0;margin:0;opacity:0;width:1px;height:1px;pointer-events:none}\n.switch__track{width:42px;height:24px;border-radius:99px;background:var(--border2);position:relative;transition:background-color var(--motion);border:1px solid var(--border2)}\n.switch__track::after{content:\"\";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform var(--motion);box-shadow:0 1px 2px rgba(0,0,0,.3)}\n.switch input:checked+.switch__track{background:var(--accent);border-color:var(--accent)}\n.switch input:checked+.switch__track::after{transform:translateX(18px)}\n.switch input:focus-visible+.switch__track{outline:2px solid var(--focus,var(--accent));outline-offset:2px}.switch input:disabled+.switch__track{opacity:.45;cursor:not-allowed}\n.switch__text b{display:block;font-size:13px}.switch__text small{display:block;color:var(--text3);font-size:12px;line-height:1.5}\n.check{display:flex;gap:9px;align-items:flex-start}.check input{width:18px;height:18px;margin-top:2px;accent-color:var(--accent)}\n.seg{display:inline-flex;gap:2px;padding:3px;background:var(--surface3);border:1px solid var(--border);border-radius:var(--r-sm)}\n.seg button{min-height:32px;padding:4px 13px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--text2);font:650 12.5px/1.2 var(--font-sans)}\n.seg button[aria-pressed=true]{background:var(--surface);border-color:var(--border2);color:var(--text);font-weight:800}\n.range{display:grid;gap:4px}.range input{width:100%;accent-color:var(--accent)}\n.range__row{display:flex;justify-content:space-between;font-size:12px;color:var(--text2)}\n\n.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}\n.choice{position:relative;display:grid;gap:4px;align-content:start;padding:14px 15px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);text-align:left;color:var(--text);transition:border-color var(--motion),background-color var(--motion)}\n.choice:hover{border-color:var(--accent)}\n.choice:disabled,.choice[aria-disabled=true]{opacity:.58;cursor:not-allowed;background:var(--surface2)}.choice:disabled:hover,.choice[aria-disabled=true]:hover{border-color:var(--border2)}\n.choice b{font-size:13.5px;padding-right:56px}.choice span{font-size:12.5px;color:var(--text2)}.choice small{font-size:12px;color:var(--text3)}\n.choice.is-on{border-color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice.is-on::after{content:\"선택됨\";position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;background:var(--accent);color:var(--on-accent);font:700 11px/1.7 var(--font-sans)}\n.choice .tag-rec{position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;border:1px solid var(--ok-line);background:var(--ok-soft);color:var(--ok-ink);font:700 11px/1.7 var(--font-sans)}\n.choice.is-on .tag-rec{display:none}\n\n.tabs{display:flex;gap:2px;border-bottom:1px solid var(--border2);overflow-x:auto;margin-bottom:18px;scrollbar-width:none}\n.tab{min-height:42px;padding:9px 15px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:transparent;color:var(--text2);font:650 13px/1.2 var(--font-sans);white-space:nowrap}\n.tab[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent);font-weight:800}\n.tab .count{margin-left:6px;padding:0 7px;border-radius:99px;background:var(--surface3);font-size:11.5px}\n[data-subpanel]{display:none}[data-subpanel].is-active{display:block}\n\n.list{border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:13px 16px;border-top:1px solid var(--border);background:var(--surface);width:100%;text-align:left;border-left:0;border-right:0;border-bottom:0;color:var(--text)}\n.list>.row:first-child{border-top:0}\nbutton.row:hover{background:var(--surface2)}\n.row[aria-current=true],.row.is-on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.row__title{font-weight:650;font-size:13.5px}.row__meta{font-size:12px;color:var(--text3)}\n.row__icon{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--surface3);color:var(--text2)}\n.kv{display:grid;grid-template-columns:minmax(96px,150px) minmax(0,1fr);gap:9px 16px;margin:0;font-size:12.5px}\n.kv dt{color:var(--text3)}.kv dd{margin:0}\n.table{width:100%;border-collapse:collapse;font-size:12.5px}\n.table th{padding:9px 12px;text-align:left;font-size:12px;color:var(--text2);background:var(--surface2);border-bottom:1px solid var(--border2);white-space:nowrap}\n.table td{padding:10px 12px;border-bottom:1px solid var(--border)}\n.table-wrap{overflow:auto;border:1px solid var(--border);border-radius:var(--r-md)}\n.setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 22px;align-items:center;padding:15px 0;border-top:1px solid var(--border)}\n.setting:first-of-type{border-top:0}\n.setting__name{font-weight:700;font-size:13.5px}.setting__desc{font-size:12.5px;color:var(--text2)}\n.argtag{display:inline-block;margin-top:3px;padding:0 7px;border:1px solid var(--border);border-radius:5px;font:11.5px/1.7 var(--font-mono);color:var(--text3);background:var(--surface2)}\n.divider{height:1px;background:var(--border);margin:6px 0}\ndetails.fold{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\ndetails.fold>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;padding:10px 16px;font-weight:650;cursor:pointer;list-style:none}\ndetails.fold>summary::-webkit-details-marker{display:none}\ndetails.fold>summary::after{content:\"\";width:8px;height:8px;border-right:2px solid var(--text3);border-bottom:2px solid var(--text3);transform:rotate(45deg);margin-right:3px;transition:transform var(--motion)}\ndetails.fold[open]>summary::after{transform:rotate(-135deg)}\ndetails.fold[open]>summary{border-bottom:1px solid var(--border)}\ndetails.fold>.fold__body{padding:16px}\n\n/* 단계 표시 */\n.steps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;counter-reset:s}\n.step{position:relative;display:grid;gap:3px;padding:0 12px 0 0;align-content:start}\n.step::before{content:\"\";position:absolute;left:34px;right:6px;top:15px;height:2px;background:var(--border2)}\n.step:last-child::before{display:none}\n.step__no{position:relative;z-index:1;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:800 13px/1 var(--font-sans);background:var(--surface);border:2px solid var(--border2);color:var(--text2);margin-bottom:6px}\n.step b{font-size:13px}.step span{font-size:12px;color:var(--text3);line-height:1.5}\n.step.is-done .step__no{background:var(--ok);border-color:var(--ok);color:#fff}\n.step.is-done::before{background:var(--ok)}\n.step.is-active .step__no{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.step.is-fail .step__no{background:var(--danger);border-color:var(--danger);color:#fff}\n.progress{height:9px;border-radius:99px;background:var(--surface3);overflow:hidden;border:1px solid var(--border)}\n.progress>i{display:block;height:100%;width:var(--v,0%);background:var(--accent);transition:width .3s}\n\n/* ---------- 오버레이 (blur 없음: 명도 낮춤 + 불투명 대화상자) ---------- */\n.overlay{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;padding:20px;background:var(--scrim)}\n.overlay.is-open{display:flex}\n.overlay--right{justify-content:flex-end;align-items:stretch;padding:0}\n.overlay--bottom{align-items:flex-end;padding:0}\n.dialog{width:min(540px,100%);max-height:100%;overflow:auto;padding:24px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-lg);box-shadow:0 20px 50px rgba(0,0,0,.36)}\n.dialog--wide{width:min(860px,100%)}\n.dialog--danger{border-top:4px solid var(--danger)}\n.dialog h2{margin:4px 0 8px;font:800 20px/1.35 var(--font-display);letter-spacing:-.01em}\n.dialog p{margin:0 0 10px;color:var(--text2)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}\n.note{padding:11px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.note--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.note--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.drawer{width:min(560px,100%);height:100%;display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--border2);box-shadow:-14px 0 36px rgba(0,0,0,.3)}\n.drawer__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--border)}\n.drawer__head h2{margin:2px 0 0;font:800 19px/1.3 var(--font-display)}\n.drawer__body{flex:1;overflow:auto;padding:18px 20px}\n.drawer__foot{display:flex;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--border);background:var(--surface2)}\n.sheet{width:min(560px,100%);max-height:88%;overflow:auto;background:var(--surface);border:1px solid var(--border2);border-bottom:0;border-radius:20px 20px 0 0;padding:8px 18px 20px;box-shadow:0 -12px 32px rgba(0,0,0,.28)}\n.sheet::before{content:\"\";display:block;width:42px;height:4px;border-radius:9px;background:var(--border2);margin:6px auto 14px}\n\n.savebar{display:flex;align-items:center;gap:14px;padding:12px 24px;border-top:1px solid var(--border2);background:var(--surface)}\n.savebar__copy{flex:1;min-width:0}.savebar__copy b{display:block;font-size:13px}.savebar__copy span{font-size:12px;color:var(--text3)}\n.savebar.is-dirty{background:var(--warn-soft);border-top-color:var(--warn-line)}\n.savebar.is-dirty b{color:var(--warn-ink)}\n.toasts{position:absolute;right:16px;bottom:16px;z-index:70;display:grid;gap:8px;pointer-events:none}\n.toast{padding:10px 15px;background:#1c212c;color:#fff;border-radius:var(--r-md);font-size:12.5px;box-shadow:0 10px 26px rgba(0,0,0,.32);display:flex;gap:8px;align-items:center}\n\n.tabbar{grid-area:tab;display:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--surface);border-top:1px solid var(--border2)}\n.tabbar button{display:grid;justify-items:center;align-content:center;gap:2px;min-height:58px;padding:6px 2px;border:0;border-top:3px solid transparent;background:transparent;color:var(--text2);font:650 11.5px/1.2 var(--font-sans)}\n.tabbar button[aria-current=page]{color:var(--accent-ink);background:var(--accent-soft);border-top-color:var(--accent);font-weight:800}\n\n/* ---------- 컨테이너 반응형: 좁으면 하단 탭바 ---------- */\n@container app (max-width:900px){\n  .app{grid-template-columns:minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr) auto;grid-template-areas:\"top\" \"main\" \"tab\";border-radius:0}\n  .sidebar{display:none}.tabbar{display:grid}\n  .page-body{padding:20px 18px 26px}\n  .scope{display:none}\n  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g-side,.g-side--a,.g-side--b,.g-side--r{grid-template-columns:minmax(0,1fr)}\n  .toasts{bottom:72px}\n}\n@container app (max-width:640px){\n  .app{box-shadow:none}\n  .g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}\n  .page-title{font-size:23px}\n  .page-body{padding:16px 14px 22px}\n  .topbar{padding:0 12px;gap:8px}\n  .topbar .hide-narrow{display:none}\n  .btn{min-height:44px}.btn--sm{min-height:38px}\n  .banner{grid-template-columns:auto minmax(0,1fr)}.banner>.btn,.banner>.cluster{grid-column:1/-1}\n  .steps{grid-auto-flow:row;gap:12px}\n  .step{grid-template-columns:34px minmax(0,1fr);column-gap:10px;padding:0}.step .step__no{grid-row:span 2;margin:0}\n  .step::before{left:15px;top:34px;bottom:-12px;right:auto;width:2px;height:auto}\n  .setting{grid-template-columns:minmax(0,1fr)}\n  .savebar{padding:12px 14px;flex-wrap:wrap}.savebar .cluster{width:100%}.savebar .btn{flex:1}\n  .overlay{padding:0;align-items:flex-end}.dialog{border-radius:20px 20px 0 0;width:100%;max-height:92%}\n  .kv{grid-template-columns:minmax(0,1fr)}.kv dt{margin-top:6px}\n}\n\n/* 저장하지 않은 변경이 있는 화면 표시 (색에만 의존하지 않도록 ● 기호) */\n.nav-item.is-unsaved .nav-text::after{content:\" ●\";color:var(--warn,#c9822a);font-size:11px}\n.btn.is-unsaved::after{content:\"●\";margin-left:4px;color:var(--warn,#c9822a);font-size:10px}\n.tabbar [data-go].is-unsaved::after{content:\"●\";position:absolute;top:6px;right:calc(50% - 20px);color:var(--warn,#c9822a);font-size:11px}\n.tabbar [data-go]{position:relative}\n\n/* 작업 트레이 · 읽기 전용 선택지 */\n.job-tray{margin-left:8px}.job-tray[hidden]{display:none}\n[data-job-tray].is-busy{border-color:var(--accent);color:var(--accent-ink)}\n[data-job-tray].is-done{border-color:var(--ok,#2f7d4f);color:var(--ok-ink,#1f5c39)}\n.choices[data-readonly] .choice:not(.is-on){opacity:.6;cursor:not-allowed}\n\n/* =====================================================================\n   플러그인별 테마 — 같은 컴포넌트, 다른 정체성\n   \"복제해야 하는 것은 색이 아니라 구조\" (모바일 GPU 가이드 §7)\n   본문 텍스트 대비 4.5:1 이상을 목표로 값 선정\n   ===================================================================== */\n\n/* ---- LIBRA · 서고: 상아색 페이지 + 서재 녹색 + 황동 ---- */\n.t-libra{\n  --page-bg:#cfd3cb;\n  --app-bg:#ebe6d8; --main-bg:#ebe6d8; --surface:#fbf8f0; --surface2:#f3eee1; --surface3:#e7e0cd;\n  --border:#d9d0ba; --border2:#bdb298;\n  --text:#27261f; --text2:#55523f; --text3:#6b6752;\n  --accent:#7d5416; --accent-hover:#6a4510; --on-accent:#fff; --accent-soft:#f1e5c9; --accent-ink:#5e3d0b; --accent-line:#c9a766;\n  --ok:#2f6a4a; --ok-soft:#e1efe5; --ok-line:#a9cdb6; --ok-ink:#1f5136;\n  --warn:#946212; --warn-soft:#f7ebcc; --warn-line:#dcc07e; --warn-ink:#6f4a07;\n  --danger:#a23a30; --danger-soft:#f6e1dc; --danger-line:#dfaaa2; --danger-ink:#7f2a21;\n  --top-bg:#fbf8f0; --brand-bg:#2f3f8f; --brand-ink:#fff;\n  --side-bg:#1f3a33; --side-text:#d4e2d9; --side-label:#a9c4b6; --side-hover:#294a41; --side-active-bg:#f3eddc; --side-active-text:#1f3a33; --side-line:#173029; --side-count-bg:#33564b; --side-count-text:#e6f0ea; --side-foot-bg:#193129;\n   --scrim:rgba(14,18,16,.66);\n}\n.t-libra .eyebrow{color:var(--accent)}\n.t-libra .page-title{font-weight:700}\n\n/* ---- HAYAKU · 관제실: 슬레이트 + 청록 + 노선도 ---- */\n.t-hayaku{\n  --page-bg:#cdd5d8;\n  --app-bg:#e9eff1; --main-bg:#e9eff1; --surface:#f8fbfc; --surface2:#eef3f5; --surface3:#dde7ea;\n  --border:#cfdbe0; --border2:#a9bcc4;\n  --text:#14303c; --text2:#43606c; --text3:#5a7480;\n  --accent:#126457; --accent-hover:#0d4f45; --on-accent:#fff; --accent-soft:#d9ece8; --accent-ink:#0d4f45; --accent-line:#8cc3b9;\n  --ok:#17795f; --ok-soft:#dcefe9; --ok-line:#9ccdbf; --ok-ink:#0f5a45;\n  --warn:#9a6a10; --warn-soft:#f6ebc9; --warn-line:#dcc27d; --warn-ink:#6b4905;\n  --danger:#b13a35; --danger-soft:#f8e3e0; --danger-line:#e0aaa5; --danger-ink:#852621;\n  --top-bg:#10212b; --top-text:#eaf1f2; --top-text2:#b7ccd2; --top-line:#2f4651; --top-hover:#1c3340; --brand-bg:#126457; --brand-ink:#fff;\n  --side-bg:#16303c; --side-text:#c3d6dc; --side-label:#9bb7c0; --side-hover:#1f4050; --side-active-bg:#e9eff1; --side-active-text:#10303a; --side-line:#10212b; --side-count-bg:#27505f; --side-count-text:#e1f0f2; --side-foot-bg:#10252f;\n  --scrim:rgba(7,16,22,.68);\n}\n\n/* ---- Flashback · 현상실: 웜 페이퍼 + 차콜 + 벽돌 (현행 구현 유지) ---- */\n.t-flashback{\n  --page-bg:#cfc9bd;\n  --app-bg:#e9e5dd; --main-bg:#e9e5dd; --surface:#faf8f2; --surface2:#f0ece3; --surface3:#e6e0d4;\n  --border:#d6d0c4; --border2:#b6ad9d;\n  --text:#302b28; --text2:#62594f; --text3:#71685d;\n  --accent:#8f4a3e; --accent-hover:#763a30; --on-accent:#fff9f2; --accent-soft:#f1dfd8; --accent-ink:#763a30; --accent-line:#d3a79c;\n  --ok:#287052; --ok-soft:#e0eee4; --ok-line:#a6cdb5; --ok-ink:#1c553e;\n  --warn:#8b601b; --warn-soft:#f4e9d0; --warn-line:#dcc487; --warn-ink:#654410;\n  --danger:#ad3331; --danger-soft:#f9e2df; --danger-line:#e1aaa5; --danger-ink:#82241f;\n  --top-bg:#faf8f2;\n  --brand-bg:#a3530a; --brand-ink:#fff;\n  --side-bg:#e9e5dd; --side-text:#554d44; --side-label:#71685d; --side-hover:#ded8cb; --side-active-bg:#332e2a; --side-active-text:#fff9ee; --side-line:#d6d0c4; --side-count-bg:#d6d0c4; --side-count-text:#4a423a; --side-foot-bg:#f0ece3;\n  --font-display:var(--font-sans);\n  --scrim:rgba(10,8,6,.64);\n}\n.t-flashback .eyebrow{letter-spacing:.17em}\n\n/* ---- GRADIA · 계조: 흑연 + 단계별 색 사다리 ---- */\n.t-gradia{\n  --page-bg:#0a0c11;\n  --app-bg:#0f1219; --main-bg:#0f1219; --surface:#161b26; --surface2:#1c2331; --surface3:#252e41;\n  --border:#2a3446; --border2:#3b475e;\n  --text:#edf0f7; --text2:#b0bace; --text3:#8995ad;\n  --accent:#5568e8; --accent-hover:#6b7cf0; --on-accent:#fff; --accent-soft:#222a52; --accent-ink:#c9d1ff; --accent-line:#4a5bd0;\n  --ok:#3fb27f; --ok-soft:#14352a; --ok-line:#256b4f; --ok-ink:#8fe0bb;\n  --warn:#d9a441; --warn-soft:#3a2d12; --warn-line:#7a5d1f; --warn-ink:#f2cd80;\n  --danger:#e0566b; --danger-soft:#3b1a22; --danger-line:#7d3342; --danger-ink:#f6a3b0;\n  --top-bg:#0b0d13; --top-line:#232c3c; --brand-bg:#6b3fa0; --brand-ink:#fff;\n  --side-bg:#0b0d13; --side-text:#aab5cb; --side-label:#7f8ba3; --side-hover:#171d2a; --side-active-bg:#252e41; --side-active-text:#ffffff; --side-line:#1d2432; --side-count-bg:#252e41; --side-count-text:#c8d0e4; --side-foot-bg:#121722;\n  --stage1:#6aa6ff; --stage2:#8f8cff; --stage3:#c48cff; --stage4:#ff8db4; --stage5:#ffc063;\n  --scrim:rgba(2,4,8,.76);\n  color-scheme:dark;\n}\n.t-gradia .input,.t-gradia .select,.t-gradia .textarea{--input-bg:#0c0f16}\n.t-gradia .banner--ok .banner__icon,.t-gradia .banner--warn .banner__icon,.t-gradia .banner--danger .banner__icon{color:#0b0d13}\n\n/* ---- LIA · 포켓: 연보라 + 화이트 (모바일 우선) ---- */\n.t-lia{\n  --page-bg:#e6e3ec;\n  --app-bg:#f8f7fa; --main-bg:#f8f7fa; --surface:#ffffff; --surface2:#f3eef8; --surface3:#ece5f4;\n  --border:#ebe6f0; --border2:#cfc4dc;\n  --text:#292731; --text2:#554b62; --text3:#6f6580;\n  --accent:#7352a3; --accent-hover:#5f4189; --on-accent:#fff; --accent-soft:#eee5f7; --accent-ink:#5a3d85; --accent-line:#c2a9dc;\n  --ok:#3d7258; --ok-soft:#e2f0e8; --ok-line:#a9cfba; --ok-ink:#2b5640;\n  --warn:#8a5f17; --warn-soft:#f8ecd3; --warn-line:#dfc588; --warn-ink:#654309;\n  --danger:#ab3453; --danger-soft:#fbe4ea; --danger-line:#e6aebe; --danger-ink:#802039;\n  --top-bg:#f8f7fa; --top-line:transparent; --brand-bg:#a3365a; --brand-ink:#fff;\n  --side-bg:#fff; --side-text:#554b62; --side-hover:#f3eef8; --side-active-bg:#eee5f7; --side-active-text:#5a3d85; --side-line:#ebe6f0; --side-count-bg:#ece5f4; --side-count-text:#5a3d85;\n  --scrim:rgba(38,26,56,.56);\n  --r-sm:12px; --r-md:18px; --r-lg:26px;\n}\n.t-lia .page-title{font-size:25px;letter-spacing:-.04em}\n\n/* ---- RE:TRACE · 인계소: 네이비 + 신호 앰버 ---- */\n.t-retrace{\n  --page-bg:#c9d0dc;\n  --app-bg:#e8ecf3; --main-bg:#e8ecf3; --surface:#fbfcfe; --surface2:#f0f3f8; --surface3:#dfe5ef;\n  --border:#d3dae6; --border2:#a9b5c9;\n  --text:#18202f; --text2:#46526a; --text3:#5c6881;\n  --accent:#2a55c4; --accent-hover:#1f43a3; --on-accent:#fff; --accent-soft:#dfe8fb; --accent-ink:#1c3f9a; --accent-line:#9cb4ee;\n  --ok:#1f7a55; --ok-soft:#dff0e8; --ok-line:#9fceb7; --ok-ink:#145a3e;\n  --warn:#96600a; --warn-soft:#fbeccb; --warn-line:#e1c27a; --warn-ink:#6a4204;\n  --danger:#b3342f; --danger-soft:#f9e1de; --danger-line:#e3a9a4; --danger-ink:#85221e;\n  --top-bg:#18253f; --top-text:#eaf0fb; --top-text2:#b5c3df; --top-line:#32456b; --top-hover:#233559; --brand-bg:#3e5566; --brand-ink:#fff;\n  --side-bg:#1d2b48; --side-text:#c1cde4; --side-label:#97a8c9; --side-hover:#283a5e; --side-active-bg:#e8ecf3; --side-active-text:#18253f; --side-line:#18253f; --side-count-bg:#33476d; --side-count-text:#e3eaf7; --side-foot-bg:#172339;\n  --scrim:rgba(8,12,22,.7);\n}\n\n\n/* LIBRA 전용: 책 컨셉 (페이지 / 책갈피 / 주석 / 색인) — 모두 불투명 면 + 1px 선 */\n.spread{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);border:1px solid var(--border2);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.leaf{padding:26px 28px 28px;min-width:0}\n.leaf+.leaf{border-left:1px solid var(--border2);background:linear-gradient(90deg,var(--surface3) 0,var(--surface) 22px)}\n.leaf h2{margin:4px 0 12px;font:700 23px/1.35 var(--font-display)}\n.leaf .lead{font:15px/1.9 var(--font-display);color:var(--text)}\n.leaf .lead.muted{color:var(--text2)}\n.facts{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:18px 0}\n.fact{padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2)}\n.fact b{display:block;font:700 22px/1.2 var(--font-display);color:var(--accent-ink)}\n.fact span{font-size:12px;color:var(--text2)}\n.anno{padding:14px 16px;border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:var(--r-sm);background:var(--surface2)}\n.anno+.anno{margin-top:12px}\n.anno__head{display:flex;justify-content:space-between;gap:10px;align-items:baseline}\n.anno__kicker{font:700 11.5px/1 var(--font-mono);letter-spacing:.12em;color:var(--accent)}\n.anno h3{margin:4px 0 6px;font:700 15px/1.4 var(--font-display)}\n.anno p{margin:0;font-size:13px;color:var(--text2)}\n.anno--final{border-left-color:var(--ok)}\n.linkbtn{border:0;background:none;color:var(--accent-ink);font:650 12.5px var(--font-sans);text-decoration:underline;text-underline-offset:3px;padding:2px 0}\n.bookmark{display:inline-block;width:11px;height:20px;background:#8c3b32;clip-path:polygon(0 0,100% 0,100% 100%,50% 76%,0 100%);vertical-align:-4px;margin-right:6px}\n.rail{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface);overflow:hidden;min-height:0}\n.rail__search{padding:10px;border-bottom:1px solid var(--border)}\n.rail__list{overflow:auto;padding:8px;display:grid;gap:3px;align-content:start;max-height:520px}\n.rail__ep{padding:10px 8px 4px;font:700 11.5px var(--font-mono);letter-spacing:.14em;color:var(--text3)}\n.chapter{display:grid;gap:2px;padding:10px 12px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;text-align:left;color:var(--text)}\n.chapter:hover{background:var(--surface2)}\n.chapter.is-on{background:var(--accent-soft);border-color:var(--accent-line);box-shadow:inset 3px 0 0 var(--accent)}\n.chapter small{font:11.5px var(--font-mono);color:var(--accent-ink)}\n.chapter b{font:650 13px/1.5 var(--font-display)}\n.chapter span{font-size:12px;color:var(--text3)}\n.sheet-page{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface);padding:30px clamp(20px,4vw,48px)}\n.sheet-page h2{margin:6px 0 4px;font:700 28px/1.4 var(--font-display)}\n.sheet-page .deck{font:italic 14px/1.8 var(--font-display);color:var(--text2);margin:0 0 20px}\n.sheet-page .prose{font:15.5px/2 var(--font-display);max-width:46em}\n.margin-notes{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:26px;padding-top:18px;border-top:1px solid var(--border)}\n.margin-notes h3{margin:0 0 8px;font:700 11.5px var(--font-mono);letter-spacing:.1em;color:var(--accent)}\n.pager{display:flex;justify-content:space-between;align-items:center;margin-top:24px;padding-top:16px;border-top:1px solid var(--border);color:var(--text3);font-size:12px}\n.manage-only{display:none}[data-mode=manage] .manage-only{display:flex}[data-mode=manage] .read-only{display:none}\n.profile dt{font-weight:650;color:var(--accent-ink)}\n.rel{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2)}\n.rel__arrow{color:var(--accent);font-weight:800}\n.settings-layout{display:grid;grid-template-columns:230px minmax(0,1fr);gap:22px;align-items:start}\n.setnav{display:grid;gap:3px;position:sticky;top:0}\n.setnav button{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;align-items:center;text-align:left;padding:10px 12px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--text)}\n.setnav button .ic{grid-row:span 2;color:var(--text3)}\n.setnav button b{font-size:13.5px}.setnav button small{font-size:12px;color:var(--text3)}\n.setnav button[aria-selected=true]{background:var(--surface);border-color:var(--border2);box-shadow:inset 3px 0 0 var(--accent)}\n.setnav button[aria-selected=true] .ic{color:var(--accent)}\n.preset-meter{display:flex;gap:3px;margin-top:6px}.preset-meter i{width:18px;height:6px;border-radius:3px;background:var(--border2)}.choice.is-on .preset-meter i.on{background:var(--accent)}.preset-meter i.on{background:var(--text3)}\n@container app (max-width:900px){\n  .spread{grid-template-columns:1fr}.leaf+.leaf{border-left:0;border-top:1px solid var(--border2);background:var(--surface)}\n  .facts{grid-template-columns:repeat(2,1fr)}\n  .settings-layout{grid-template-columns:1fr}.setnav{grid-auto-flow:column;grid-auto-columns:max-content;overflow:auto;position:static}\n  .setnav button small{display:none}.setnav button{grid-template-columns:auto}.setnav button .ic{grid-row:auto;display:none}\n  .margin-notes{grid-template-columns:1fr}\n  .rail__list{max-height:230px}\n}\n.manage-block{display:none}[data-mode=manage] .manage-block{display:block}\n.detail-pane[hidden]{display:none}\n.seglist{display:grid;gap:0;border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.segrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 14px;border-top:1px solid var(--border)}\n.segrow:first-child{border-top:0}.segrow b{font-size:13.5px}.segrow small{display:block;color:var(--text3);font-size:12.5px}\n.segrow input{width:20px;height:20px;accent-color:var(--accent)}\n.segrow[aria-disabled=true]{background:var(--surface2);color:var(--text3)}\n.cost-table{display:grid;grid-template-columns:minmax(120px,170px) minmax(0,1fr);gap:6px 14px;margin:0;font-size:12.5px}.cost-table dt{color:var(--text3)}.cost-table dd{margin:0}\n.res-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:9px 12px;border-top:1px solid var(--border);font-size:12.5px}.res-row:first-child{border-top:0}.res-row small{grid-column:1;color:var(--text3)}\n.chain{display:grid;gap:0;border-left:3px solid var(--accent);margin-left:8px}\n.chain>div{position:relative;padding:8px 0 8px 16px}.chain>div::before{content:\"\";position:absolute;left:-8px;top:14px;width:11px;height:11px;border-radius:50%;background:var(--surface);border:3px solid var(--accent)}\n.chain b{font-size:13px}.chain small{display:block;color:var(--text3);font-size:12.5px}\n.three-status{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.three-status>div{padding:10px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--surface2);font-size:12.5px}.three-status b{display:block;font-size:12px;color:var(--text3);margin-bottom:2px}\n.act-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;align-items:center;padding:14px 16px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\n.act-card b{font-size:14px}.act-card small{display:block;color:var(--text3);font-size:12.5px;margin-top:2px}\n.cardlet.is-focus{outline:3px solid var(--accent);outline-offset:2px}\n.margin-form{display:grid;gap:10px}\n@container app (max-width:640px){.three-status{grid-template-columns:1fr}.cost-table{grid-template-columns:1fr}.act-card{grid-template-columns:1fr}}\n";
 
   // Small readability fixes layered after the approved stylesheet (which stays byte-identical).
   const LIBRA_UX_POLISH_STYLE = [
@@ -86396,9 +86634,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       stats: safeClone(LibraMemoryCore.state.pairRevisionCacheStats || {})
     },
     branchAuditInFlight: LibraMemoryCore.state.branchAuditInFlight?.size || 0,
-    lastMemoryBeforeRequestRecovery: LibraMemoryCore.state.lastBeforeRequestRecovery ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastBeforeRequestRecovery)) : null,
-    lastMemoryPendingBoundaryArm: LibraMemoryCore.state.lastPendingBoundaryArm ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastPendingBoundaryArm)) : null,
-    lastMemoryPendingBoundaryRecovery: LibraMemoryCore.state.lastPendingBoundaryRecovery ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastPendingBoundaryRecovery)) : null,
+    lastLibraAutoSync: LibraMemoryCore.state.lastAutoSync ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastAutoSync)) : null,
+    lastLiveRawSync: LibraMemoryCore.state.lastLiveRawSync ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastLiveRawSync)) : null,
+    scopeMemoryCacheStats: safeClone(LibraMemoryCore.state.scopeMemoryCacheStats || {}),
+    displayChatSwitchCount: Number(Runtime.displayChatSwitchCount || 0),
     lastMemoryAfterRequest: LibraMemoryCore.state.lastAfterRequest ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastAfterRequest)) : null,
     lastGradiaUnifiedRead: LibraMemoryCore.state.lastGradiaUnifiedRead ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastGradiaUnifiedRead)) : null,
     lastResponseBoundaryRebase: LibraMemoryCore.state.lastResponseBoundaryRebase ? JSON.parse(JSON.stringify(LibraMemoryCore.state.lastResponseBoundaryRebase)) : null,
@@ -86418,8 +86657,9 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     memoryStorageWriteStats: JSON.parse(JSON.stringify(LibraMemoryCore.state.storageWriteStats || {})),
     operationalHealth: {
       captureBackend: safeClone(LibraMemoryCore.getCaptureBackendState()),
-      pendingBoundaryArm: safeClone(LibraMemoryCore.state.lastPendingBoundaryArm || null),
-      pendingBoundaryRecovery: safeClone(LibraMemoryCore.state.lastPendingBoundaryRecovery || null),
+      autoSync: safeClone(LibraMemoryCore.getAutoSyncState?.() || null),
+      liveRawSync: safeClone(LibraMemoryCore.state.lastLiveRawSync || null),
+      scopeMemoryCache: safeClone({ stats: LibraMemoryCore.state.scopeMemoryCacheStats || {}, sizes: Runtime.scopeMemoryCache?.sizes?.() || null }),
       memoryLane: safeClone(LibraMemoryCore.state.lastRecall?.diagnostics?.catalogBlockRouting || null),
       pairRevisionCache: safeClone({ scopes: LibraMemoryCore.state.pairRevisionCaches?.size || 0, stats: LibraMemoryCore.state.pairRevisionCacheStats || {} }),
       branchAuditInFlight: LibraMemoryCore.state.branchAuditInFlight?.size || 0,
@@ -90837,8 +91077,8 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     operationalScopeKey(),
     Number(LibraMemoryCore.state.worldManagerRuntimeMetaGeneration || 0),
     Number(LibraMemoryCore.state.captureBackendRevisionCount || 0),
-    Number(LibraMemoryCore.state.lastPendingBoundaryArm?.at || 0),
-    Number(LibraMemoryCore.state.lastPendingBoundaryRecovery?.at || 0),
+    Number(LibraMemoryCore.state.lastAutoSync?.at || 0),
+    Number(LibraMemoryCore.state.lastLiveRawSync?.at || 0),
     Number(LibraMemoryCore.state.lastRecall?.at || Runtime.lastMemoryRecall?.at || 0),
     Number(LibraMemoryCore.state.memoryRunCount || 0)
   ].join('|');
@@ -90861,11 +91101,11 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       const context = await LibraMemoryCore.resolveContext();
       const scopeKey = text(context?.scope?.scopeKey || '');
       if (!scopeKey || (initialScope && scopeKey !== initialScope)) throw new Error('OPERATIONAL_SCOPE_CHANGED');
-      const names = ['pendingBoundary', 'worldManager', 'worldlineMeta', 'canonicalJobs'];
+      const names = ['autoSync', 'worldManager', 'worldlineMeta', 'canonicalJobs'];
       // Pin every storage read to the same resolved context. One unavailable
       // domain must not discard the other domains or masquerade as zero records.
       const settled = await Promise.allSettled([
-        LibraMemoryCore.loadPendingBoundaryStore(context.scope),
+        Promise.resolve().then(() => LibraMemoryCore.getAutoSyncState({ context })),
         LibraMemoryCore.getWorldManagerRuntimeMeta({ context }),
         LibraMemoryCore.loadStateWorldlineMeta(context.scope, { strict: true }),
         LibraMemoryCore.listCanonicalJobs({ page: 1, pageSize: 12, context })
@@ -90968,8 +91208,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const buildOperationalHealthPanel = () => {
     const cached = ensureOperationalDiagnostics();
     const capture = guiAsObject(LibraMemoryCore.getCaptureBackendState());
-    const pending = guiAsObject(cached.pendingBoundary);
-    const pendingEntries = guiAsArray(pending.entries);
+    const autoSyncDiag = guiAsObject(cached.autoSync || LibraMemoryCore.getAutoSyncState?.());
+    const lastAutoSync = guiAsObject(autoSyncDiag.lastAutoSync || LibraMemoryCore.state.lastAutoSync);
+    const lastRawSync = guiAsObject(autoSyncDiag.lastLiveRawSync || LibraMemoryCore.state.lastLiveRawSync);
+    const scopeCacheStats = guiAsObject(autoSyncDiag.scopeMemoryCacheStats || LibraMemoryCore.state.scopeMemoryCacheStats);
     const recall = guiAsObject(LibraMemoryCore.getLastRecall());
     const lane = guiAsObject(recall?.diagnostics?.catalogBlockRouting);
     const wm = guiAsObject(cached.worldManager);
@@ -90985,12 +91227,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     const laneActive = lane.active === true;
     const captureTone = capture.registered === true && !capture.fallbackReason ? 'good' : capture.registered === true ? 'warn' : 'danger';
     const replayTone = !cached.worldManager ? 'off' : replayError.rollbackIncomplete === true ? 'danger' : cached.fieldStatus?.worldManager === 'stale' || replayError.code ? 'warn' : 'good';
+    const autoSyncInFlightCount = guiAsArray(autoSyncDiag.inFlightScopes).length;
+    const autoSyncTone = !cached.autoSync && !lastAutoSync.at ? 'off' : cached.fieldStatus?.autoSync === 'stale' ? 'warn' : (lastAutoSync.ok === false || lastRawSync.ok === false) ? 'warn' : 'good';
     return guiEl('section', { class: 'stack', dataset: { operationalHealth: 'v514' } }, [
       buildLibraSafeHealthControls(),
       guiEl('section', { class: "card stack" }, [
         guiEl('span', { class: "eyebrow", text: 'LIBRARIAN SYSTEM HEALTH · READ ONLY' }),
         guiEl('h2', { text: '사서 시스템 상태' }),
-        guiEl('p', { text: '기억 엔진이 실제로 출력·5턴 경계·검색 레인·State 재생·복사 연속성·장기 채팅 캐시를 정상적으로 유지하는지 한 화면에서 확인합니다.' }),
+        guiEl('p', { text: '기억 엔진이 실제로 출력·자동 최신화·원문 동기화·검색 레인·State 재생·복사 연속성·장기 채팅 캐시를 정상적으로 유지하는지 한 화면에서 확인합니다.' }),
         Gui.operationalDiagnosticsError ? guiEl('div', { class: 'note danger', text: Gui.operationalDiagnosticsError }) : null,
         guiEl('div', { class: 'cluster' }, [
           guiEl('button', { class: 'btn', type: 'button', disabled: Gui.operationalDiagnosticsLoading, text: Gui.operationalDiagnosticsLoading ? '상태 읽는 중…' : '상태 새로고침', onClick: () => void refreshOperationalDiagnostics({ force: true }) })
@@ -91008,17 +91252,24 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           ]
         }),
         operationalHealthCard({
-          title: '5턴 경계 복구', status: !cached.pendingBoundary ? '미조회' : cached.fieldStatus?.pendingBoundary === 'stale' ? '이전 결과 · 조회 실패' : pendingEntries.length ? `${pendingEntries.length}개 보호 중` : '대기 없음', tone: !cached.pendingBoundary ? 'off' : cached.fieldStatus?.pendingBoundary === 'stale' || pendingEntries.length ? 'warn' : 'good',
-          note: 'T5/T10/T15… 응답 직전 durable marker와 startup recovery 상태입니다.',
-          rows: pendingEntries.length ? [
-            ['보호 범위', pendingEntries.map(entry => `T${entry.startTurn}–T${entry.expectedEndTurn}`).join(', ')],
-            ['최근 arm', text(LibraMemoryCore.state.lastPendingBoundaryArm?.reason || '-')],
-            ['최근 recovery', text(LibraMemoryCore.state.lastPendingBoundaryRecovery?.reason || '-')]
-          ] : [['최근 arm', text(LibraMemoryCore.state.lastPendingBoundaryArm?.reason || '-')], ['최근 recovery', text(LibraMemoryCore.state.lastPendingBoundaryRecovery?.reason || '-')]],
+          title: '자동 최신화 · 원문 동기화',
+          status: cached.fieldStatus?.autoSync === 'stale' ? '이전 결과 · 조회 실패' : autoSyncInFlightCount ? `진행 중 (${autoSyncInFlightCount})` : lastAutoSync.at ? (lastAutoSync.ok === false ? '경고' : '정상') : '대기 중',
+          tone: autoSyncTone,
+          note: '채팅 진입·전환·startup 시 Pull 원문 동기화와 무비용 자가복구 상태를 표시합니다.',
+          rows: [
+            ['최근 trigger', text(lastAutoSync.trigger || lastRawSync.trigger || '-')],
+            ['관찰 턴', Number(lastAutoSync.observedTurns ?? lastRawSync.observedTurns ?? 0)],
+            ['원문 동기화 / 변경', `${guiAsArray(lastRawSync.syncedTurns).length} / ${guiAsArray(lastRawSync.changedTurns).length}`],
+            ['자동 보강(catchup)', text(lastAutoSync.catchup?.reason || '-')],
+            ['scope 캐시 hit / miss', `${Number(scopeCacheStats.hits || 0)} / ${Number(scopeCacheStats.misses || 0)}`]
+          ],
           actions: [
-            guiEl('button', { class: 'btn', type: 'button', text: '복구 가능 여부 확인', onClick: async () => {
-              try { const context = await LibraMemoryCore.resolveContext(); const result = await LibraMemoryCore.recoverPendingLiveBoundaryAtStartup(context, { schedule: false }); await refreshOperationalDiagnostics({ force: true }); guiSetStatus(`경계 복구 확인 · ${result.reason || '완료'}${result.eligible === true ? ' · 복구 가능' : ''}`); }
-              catch (error) { guiSetStatus(error?.message || String(error), true, true); }
+            guiEl('button', { class: 'btn', type: 'button', text: '지금 동기화 점검', onClick: async () => {
+              try {
+                const result = await LibraMemoryCore.runLibraAutoSync({ trigger: 'manual_health_panel', force: true });
+                await refreshOperationalDiagnostics({ force: true });
+                guiSetStatus(`자동 최신화 점검 완료 · ${result?.catchup?.reason || result?.reason || '정상'}`);
+              } catch (error) { guiSetStatus(error?.message || String(error), true, true); }
             } })
           ]
         }),
@@ -94413,6 +94664,144 @@ guiLazyDetails({class:'fold',dataset:{memoryMaintenance:'true'}},guiEl('summary'
         Gui.recallBudgetPanelKey = cacheKey;
         return host;
       };
+      const buildChatMemoryOverrideCard = () => {
+        const activeScopeKey = String(LibraMemoryCore.peekSnapshot()?.scope?.scopeKey || canonicalReaderBinding().scopeKey || '').trim();
+        const cacheKey = `${String(Gui.openSerial)}:${activeScopeKey}`;
+        if (Gui.chatOverridePanel && Gui.chatOverridePanelKey === cacheKey) return Gui.chatOverridePanel;
+        const host = guiEl('section', { class: 'card', id: 'libraChatOverrideCard', dataset: { libraChatOverrideCard: 'true' } });
+        const statusEl = guiEl('p', { class: 'hint', dataset: { libraChatOverrideStatus: 'true' }, text: activeScopeKey ? '현재 채팅의 오버라이드를 불러오는 중…' : '현재 열린 채팅 스코프가 없습니다.' });
+        const badgeEl = guiEl('span', { class: 'badge', dataset: { libraChatOverrideBadge: 'true' }, text: '전역 설정 사용 중' });
+        const globalSnapshot = LibraMemoryCore.getSettings();
+        const boolSelect = (key, label, note) => {
+          const sel = guiEl('select', { class: 'input', dataset: { chatOverrideKey: key } }, [
+            guiEl('option', { value: 'inherit', text: `전역 따름 (${globalSnapshot[key] !== false ? '켜짐' : '꺼짐'})` }),
+            guiEl('option', { value: 'true', text: '켜짐 (이 채팅만)' }),
+            guiEl('option', { value: 'false', text: '꺼짐 (이 채팅만)' })
+          ]);
+          return { key, type: 'bool', el: sel, node: field(label, sel, note) };
+        };
+        const numInput = (key, label, min, max, note) => {
+          const inp = guiEl('input', {
+            class: 'input', type: 'number', min, max, step: 1,
+            placeholder: `전역: ${String(globalSnapshot[key] ?? '')}`,
+            dataset: { chatOverrideKey: key }
+          });
+          return { key, type: 'number', min, max, el: inp, node: field(label, inp, note) };
+        };
+        const quantSelect = () => {
+          const sel = guiEl('select', { class: 'input', dataset: { chatOverrideKey: 'canonicalVectorQuantization' } }, [
+            guiEl('option', { value: 'inherit', text: `전역 따름 (${globalSnapshot.canonicalVectorQuantization || 'int8'})` }),
+            guiEl('option', { value: 'int8', text: 'int8 (압축 · 기본)' }),
+            guiEl('option', { value: 'float32', text: 'float32 (정밀)' })
+          ]);
+          return { key: 'canonicalVectorQuantization', type: 'string', el: sel, node: field('[채팅 전용] 정본 벡터 양자화', sel, '이 채팅의 정본 벡터 양자화 정밀도를 개별 지정합니다.') };
+        };
+        const controls = [
+          boolSelect('enabled', '[채팅 전용] LIBRA 기억 사용', '이 채팅에서만 LIBRA 기억 활성/비활성을 덮어씁니다.'),
+          boolSelect('autoAnalyze', '[채팅 전용] 자동 분석 실행', '이 채팅에서만 AI 응답 저장 후 자동 5턴 분석 여부를 덮어씁니다.'),
+          boolSelect('contextCutterEnabled', '[채팅 전용] 문맥 커터', '이 채팅에서만 문맥 커터 사용 여부를 덮어씁니다.'),
+          numInput('contextCutterMaxTokens', '[채팅 전용] 문맥 커터 최대 토큰', 4000, 200000, '비워 두면 전역 문맥 커터 최대 토큰 설정을 따릅니다.'),
+          numInput('recallMaxChars', '[채팅 전용] 리콜 최대 문자', 3000, LibraMemoryCore.recallMaxDynamicChars, '비워 두면 전역 리콜 최대 문자 설정을 따릅니다.'),
+          quantSelect()
+        ];
+        const applyStateToControls = (overrideObj = {}, baseObj = globalSnapshot) => {
+          const keys = Object.keys(overrideObj || {});
+          badgeEl.textContent = keys.length ? `오버라이드 ${keys.length}개 적용` : '전역 설정 사용 중';
+          for (const ctrl of controls) {
+            const hasOverride = Object.prototype.hasOwnProperty.call(overrideObj || {}, ctrl.key);
+            if (ctrl.type === 'bool') {
+              ctrl.el.value = hasOverride ? (overrideObj[ctrl.key] !== false ? 'true' : 'false') : 'inherit';
+            } else if (ctrl.type === 'number') {
+              ctrl.el.placeholder = `전역: ${String(baseObj?.[ctrl.key] ?? '')}`;
+              ctrl.el.value = hasOverride && Number.isFinite(Number(overrideObj[ctrl.key])) ? String(overrideObj[ctrl.key]) : '';
+            } else {
+              ctrl.el.value = hasOverride && overrideObj[ctrl.key] ? String(overrideObj[ctrl.key]) : 'inherit';
+            }
+          }
+          if (!activeScopeKey) {
+            statusEl.textContent = '현재 열린 채팅 스코프가 없습니다.';
+          } else if (keys.length) {
+            statusEl.textContent = `현재 채팅 오버라이드 활성 (${keys.length}개): ${keys.join(', ')}`;
+          } else {
+            statusEl.textContent = '이 채팅은 전역 설정을 그대로 사용 중입니다.';
+          }
+        };
+        const refreshChatOverride = async () => {
+          const baseObj = LibraMemoryCore.getSettings();
+          if (!activeScopeKey || typeof LibraMemoryCore.loadChatMemorySettingsOverride !== 'function') {
+            applyStateToControls({}, baseObj);
+            return;
+          }
+          const ov = await LibraMemoryCore.loadChatMemorySettingsOverride(activeScopeKey).catch(() => ({}));
+          applyStateToControls(ov || {}, baseObj);
+        };
+        const saveBtn = guiEl('button', {
+          class: 'btn btn--sm btn--primary',
+          type: 'button',
+          dataset: { libraChatOverrideSave: 'true' },
+          text: '이 채팅 오버라이드 저장',
+          disabled: !activeScopeKey,
+          onClick: async () => {
+            if (!activeScopeKey) return;
+            try {
+              const baseObj = LibraMemoryCore.getSettings();
+              const patchObj = {};
+              for (const ctrl of controls) {
+                const raw = String(ctrl.el.value || '').trim();
+                if (ctrl.type === 'bool') {
+                  patchObj[ctrl.key] = raw === 'inherit' ? baseObj[ctrl.key] !== false : raw === 'true';
+                } else if (ctrl.type === 'number') {
+                  patchObj[ctrl.key] = raw === '' ? Number(baseObj[ctrl.key]) : Number(raw);
+                } else {
+                  patchObj[ctrl.key] = raw === 'inherit' ? baseObj[ctrl.key] : raw;
+                }
+              }
+              await LibraMemoryCore.saveChatMemorySettingsOverride?.(activeScopeKey, patchObj);
+              const savedOv = typeof LibraMemoryCore.loadChatMemorySettingsOverride === 'function'
+                ? await LibraMemoryCore.loadChatMemorySettingsOverride(activeScopeKey).catch(() => ({}))
+                : {};
+              applyStateToControls(savedOv || {}, baseObj);
+              guiSetStatus(Object.keys(savedOv || {}).length ? `현재 채팅 오버라이드 ${Object.keys(savedOv).length}개를 저장했습니다.` : '전역 설정과 동일해 오버라이드 없이 저장했습니다.', false, true);
+            } catch (error) {
+              guiSetStatus(String(error?.message || error), true, true);
+            }
+          }
+        });
+        const clearBtn = guiEl('button', {
+          class: 'btn btn--sm',
+          type: 'button',
+          dataset: { libraChatOverrideClear: 'true' },
+          text: '오버라이드 초기화 (전역 따름)',
+          disabled: !activeScopeKey,
+          onClick: async () => {
+            if (!activeScopeKey) return;
+            try {
+              await LibraMemoryCore.clearChatMemorySettingsOverride?.(activeScopeKey);
+              const baseObj = LibraMemoryCore.getSettings();
+              applyStateToControls({}, baseObj);
+              guiSetStatus('현재 채팅 오버라이드를 초기화했습니다.', false, true);
+            } catch (error) {
+              guiSetStatus(String(error?.message || error), true, true);
+            }
+          }
+        });
+        host.append(
+          guiEl('div', { class: 'card__head' }, [
+            guiEl('div', {}, [
+              guiEl('h2', { class: 'card__title', text: '이 채팅 전용 기억 설정 오버라이드' }),
+              guiEl('p', { class: 'card__desc', text: '전역 설정을 바꾸지 않고 현재 채팅에만 적용되는 희소(sparse) 설정을 저장합니다.' })
+            ]),
+            badgeEl
+          ]),
+          guiEl('div', { class: 'grid g2' }, controls.map(c => c.node)),
+          guiEl('div', { class: 'cluster', style: { gap: '8px', marginTop: '10px' } }, [saveBtn, clearBtn]),
+          statusEl
+        );
+        void refreshChatOverride();
+        Gui.chatOverridePanel = host;
+        Gui.chatOverridePanelKey = cacheKey;
+        return host;
+      };
       return guiEl('div',{class:'stack',dataset:{settingsCategory:'mem',settingsReadback:'LibraMemoryCore'}},[
 // Section vectors and missed-batch catch-up are always on (normalizeMemorySettings), so only
 // the two switches a user may really want to flip are shown, at the top.
@@ -94424,7 +94813,8 @@ card('기억 작동','LIBRA 기억을 쓰는지, AI 응답이 저장될 때마�
 ]),
 buildRecallBudgetCard(),
 card('리콜 예산','공통 예산이 꺼져 있을 때 사용하는 LIBRA 단독 검색·렌즈 예산입니다.',[budgetPresetButtons]),
-advanced
+advanced,
+buildChatMemoryOverrideCard()
 ]);
     }
     if(groupId==='ai'){
@@ -98245,6 +98635,8 @@ advanced
     if (viewportState?.navigation || page !== 'settings' || bookSettingsRoomActiveSection() !== 'memory') {
       Gui.recallBudgetPanel = null;
       Gui.recallBudgetPanelKey = '';
+      Gui.chatOverridePanel = null;
+      Gui.chatOverridePanelKey = '';
     }
     current.replaceChildren(); if (head) current.appendChild(head);
     const headActions = head?.querySelector(':scope > .page-actions');
@@ -98674,7 +99066,6 @@ advanced
     const mark = warning ? 'M25 3.5v4M25 10v.15' : action ? 'M25 3.5V7l2 1.5' : 'M25 6v4M25 3.5v.15';
     return `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 32 32" role="img" aria-label="LIBRA · ${label}" data-memory-owner="libra"><title>LIBRA · ${label}</title><rect x="2" y="5" width="25" height="25" rx="7" fill="#2563eb" stroke="#bfdbfe"/><text x="14.5" y="24" text-anchor="middle" font-family="system-ui,sans-serif" font-size="20" font-weight="800" fill="#fff">L</text><circle cx="25" cy="7" r="6" fill="${badge}" stroke="#fff" stroke-width="1.5"/><path d="${mark}" fill="none" stroke="${action ? '#422006' : '#fff'}" stroke-width="1.6" stroke-linecap="round"/></svg>`;
   };
-  const LIBRA_ATTENTION_POLL_MS = 10000;
   const LIBRA_ATTENTION_REFRESH_DELAY_MS = 3000;
   const LibraAttention = { started: false, refreshTimer: null, pollTimer: null, evaluating: false, opening: false,
     lastIndexes: '', lastJobState: '', buttonSignature: '', state: null };
@@ -98743,29 +99134,25 @@ advanced
     LibraAttention.refreshTimer?.unref?.();
     return true;
   }
-  // Cheap change detection: chat indexes and the canonical job state only.
-  const pollLibraAttention = async () => {
-    LibraAttention.pollTimer = null;
-    if (!LibraAttention.started || LibraMemoryCore.state.disposed) return;
-    try {
-      const api = getLiveApi(['getCurrentCharacterIndex', 'getCurrentChatIndex']);
-      if (typeof api?.getCurrentCharacterIndex === 'function' && typeof api?.getCurrentChatIndex === 'function') {
-        const indexes = `${await api.getCurrentCharacterIndex()}:${await api.getCurrentChatIndex()}`;
-        if (indexes !== LibraAttention.lastIndexes) { LibraAttention.lastIndexes = indexes; scheduleLibraAttentionRefresh('chat_switch', 500); }
-      }
-      const jobState = `${LibraMemoryCore.state?.canonicalJob?.jobId || ''}:${LibraMemoryCore.state?.canonicalJob?.state || ''}:${LibraMemoryCore.state?.lastScanSchedule?.serial || ''}:${LibraMemoryCore.state?.lastScanSchedule?.phase || ''}`;
-      if (jobState !== LibraAttention.lastJobState) { LibraAttention.lastJobState = jobState; scheduleLibraAttentionRefresh('job_state', 500); }
-    } catch (_) {}
-    if (!LibraMemoryCore.state.disposed) { LibraAttention.pollTimer = setTimeout(() => void pollLibraAttention(), LIBRA_ATTENTION_POLL_MS); LibraAttention.pollTimer?.unref?.(); }
-  };
   const startLibraAttention = () => {
     if (LibraAttention.started || LibraMemoryCore.state.disposed) return false;
     LibraAttention.started = true;
-    void pollLibraAttention();
+    if (typeof Runtime !== 'undefined') {
+      Runtime.onAutoSyncCompleted = summary => {
+        scheduleLibraAttentionRefresh('auto_sync', 0);
+        if (typeof Gui !== 'undefined' && Gui.visible && !Gui.dirty && summary?.scopeKey
+          && typeof operationalScopeKey === 'function' && summary.scopeKey === operationalScopeKey()) {
+          queueGuiRender(120, 'body');
+          void refreshOperationalDiagnostics({ force: false }).catch(() => null);
+        }
+      };
+    }
+    scheduleLibraAttentionRefresh('start', 0);
     return true;
   };
   const stopLibraAttention = async () => {
     for (const key of ['refreshTimer', 'pollTimer']) { if (LibraAttention[key]) { try { clearTimeout(LibraAttention[key]); } catch (_) {} LibraAttention[key] = null; } }
+    if (typeof Runtime !== 'undefined') Runtime.onAutoSyncCompleted = null;
     LibraAttention.started = false;
     if (LibraAttention.buttonSignature) {
       const uiApi = getLiveApi(['unregisterUIPart']);
@@ -99500,35 +99887,21 @@ advanced
       if (!api?.reconstructCopiedChat) throw new Error('portable_memory_backup_not_ready');
       return await api.reconstructCopiedChat(envelope);
     },
-    async getPendingLiveBoundaryState() {
-      const context = await LibraMemoryCore.resolveContext();
-      return safeClone(await LibraMemoryCore.loadPendingBoundaryStore(context.scope));
-    },
-    getPendingLiveBoundaryDiagnostics() {
-      return safeClone({
-        arm: LibraMemoryCore.state.lastPendingBoundaryArm || null,
-        recovery: LibraMemoryCore.state.lastPendingBoundaryRecovery || null
-      });
-    },
-    async debugArmPendingLiveBoundary(messages = [], options = {}) {
+    async syncLibraLiveChatRaw(options = {}) {
       const context = options.context || await LibraMemoryCore.resolveContext();
-      const pairs = options.completedPairs || LibraMemoryCore.buildPairs(context.chat, context?.scope?.scopeKey || '');
-      return safeClone(await LibraMemoryCore.armPendingLiveBoundary({ scope: context.scope, completedPairs: pairs, messages, requestType: options.requestType || 'model' }));
+      return safeClone(await LibraMemoryCore.syncLiveChatRaw(context, options));
     },
-    async debugPendingLiveBoundaryRecovery(options = {}) {
-      const context = options.context || await LibraMemoryCore.resolveContext();
-      return safeClone(await LibraMemoryCore.recoverPendingLiveBoundaryAtStartup(context, { schedule: options.schedule === true }));
+    async runLibraAutoSync(options = {}) {
+      return safeClone(await LibraMemoryCore.runLibraAutoSync(options));
+    },
+    getLibraAutoSyncState() {
+      return safeClone(LibraMemoryCore.getAutoSyncState());
     },
     debugBuildLiveTailContext(pairs = [], manifest = null, settings = {}, route = LIBRA_DELIVERY_ROUTE, binding = {}) {
       return safeClone(LibraMemoryCore.buildLiveTailContext(pairs, manifest, settings, route, binding));
     },
     debugLiveTailDiagnosticSnapshot(value = null) {
       return safeClone(LibraMemoryCore.liveTailDiagnosticSnapshot(value || LibraMemoryCore.getLastLiveTail()));
-    },
-    async debugPruneExpiredPendingLiveBoundary(options = {}) {
-      const context = options.context || await LibraMemoryCore.resolveContext();
-      const store = options.store || await LibraMemoryCore.loadPendingBoundaryStore(context.scope);
-      return safeClone(await LibraMemoryCore.pruneExpiredPendingBoundaryStore(context.scope, store, options.now || Date.now()));
     },
     async getCanonicalMemories() { return (await LibraMemoryCore.refreshSnapshot(undefined, { suppressGuiSchedule: true })).memories; },
     async getMemoryRuns() { return (await LibraMemoryCore.refreshSnapshot(undefined, { suppressGuiSchedule: true })).runs; },
@@ -100380,11 +100753,49 @@ advanced
     // writing begins only through the explicit LIBRA chat button.
     Runtime.hookStatus.input = false;
     await registerBeforeRequestHook();
-    // Display-only cleanup also covers old saved replies without rewriting chat data.
+    // Display-only cleanup also covers old saved replies without rewriting chat data,
+    // and notifies lightweight debounced chat-switch detection without cloning characters.
+    let displaySwitchDebounceTimer = null;
+    let lastDisplayActivityCheckAt = 0;
+    const LIBRA_DISPLAY_ACTIVITY_THROTTLE_MS = 350;
+    const LIBRA_DISPLAY_SWITCH_DEBOUNCE_MS = 150;
+    const notifyLibraDisplayChatActivity = () => {
+      if (LibraMemoryCore.state.disposed || Runtime.storageStartupCompleted !== true) return;
+      const now = Date.now();
+      if (now - lastDisplayActivityCheckAt < LIBRA_DISPLAY_ACTIVITY_THROTTLE_MS) return;
+      lastDisplayActivityCheckAt = now;
+      if (displaySwitchDebounceTimer) return;
+      displaySwitchDebounceTimer = setTimeout(() => {
+        displaySwitchDebounceTimer = null;
+        if (LibraMemoryCore.state.disposed) return;
+        void (async () => {
+          try {
+            const idxApi = getLiveApi(['getCurrentCharacterIndex', 'getCurrentChatIndex']);
+            if (typeof idxApi?.getCurrentCharacterIndex !== 'function' || typeof idxApi?.getCurrentChatIndex !== 'function') return;
+            const charIndex = await idxApi.getCurrentCharacterIndex();
+            const chatIndex = await idxApi.getCurrentChatIndex();
+            const currentKey = `${charIndex ?? ''}:${chatIndex ?? ''}`;
+            if (!currentKey || currentKey === ':' || currentKey === Runtime.lastObservedDisplayChatKey) return;
+            Runtime.lastObservedDisplayChatKey = currentKey;
+            Runtime.displayChatSwitchCount = Number(Runtime.displayChatSwitchCount || 0) + 1;
+            LibraAttention.lastIndexes = currentKey;
+            scheduleLibraAttentionRefresh('display_chat_switch', 0);
+            await LibraMemoryCore.runLibraAutoSync({ trigger: 'display_chat_switch' });
+          } catch (error) {
+            warn('LIBRA display chat-switch detection failed', error);
+          }
+        })();
+      }, LIBRA_DISPLAY_SWITCH_DEBOUNCE_MS);
+      displaySwitchDebounceTimer?.unref?.();
+    };
     try {
       const displayApi = getLiveApi(['addRisuScriptHandler']);
       if (typeof displayApi?.addRisuScriptHandler === 'function') {
-        const handler = content => LibraMemoryCore.state.disposed ? content : stripClassicRecallDelimiters(content);
+        const handler = content => {
+          if (LibraMemoryCore.state.disposed) return content;
+          notifyLibraDisplayChatActivity();
+          return stripClassicRecallDelimiters(content);
+        };
         const result = await displayApi.addRisuScriptHandler('display', handler);
         if (result === false) throw new Error('display_handler_registration_failed');
         registered.classicDisplay = { api: displayApi, handler };
@@ -100421,6 +100832,11 @@ advanced
       LibraMemoryCore.state.scheduledRecoveryScanSerial += 1;
       for (const timer of LibraMemoryCore.state.timers.values()) clearTimeout(timer);
       LibraMemoryCore.state.timers.clear();
+      if (displaySwitchDebounceTimer) { clearTimeout(displaySwitchDebounceTimer); displaySwitchDebounceTimer = null; }
+      Runtime.onAutoSyncCompleted = null;
+      Runtime.scopeMemoryCache?.clear?.();
+      Runtime.lastAutoSync = null;
+      Runtime.lastObservedDisplayChatKey = '';
       for(const timer of LibraMemoryCore.state.unifiedVectorTimers?.values?.() || [])clearTimeout(timer);
       LibraMemoryCore.state.unifiedVectorTimers?.clear?.();
       LibraMemoryCore.state.branchPairSignatureCache?.clear?.();
@@ -100549,11 +100965,11 @@ advanced
       LibraMemoryCore.state.previousResolvedContext = null;
       LibraMemoryCore.state.lastNativeCopyCheck = null;
       LibraMemoryCore.state.lastRequestScope = null;
-      LibraMemoryCore.state.lastBeforeRequestRecovery = null;
-      LibraMemoryCore.state.lastPendingBoundaryArm = null;
-      LibraMemoryCore.state.lastPendingBoundaryRecovery = null;
-      LibraMemoryCore.state.pendingBoundaryRecoveryInFlight?.clear?.();
-      LibraMemoryCore.state.pendingBoundaryRecoveryCheckedScopes?.clear?.();
+      LibraMemoryCore.state.liveRawSyncCursors?.clear?.();
+      LibraMemoryCore.state.lastLiveRawSync = null;
+      LibraMemoryCore.state.autoSyncInFlight?.clear?.();
+      LibraMemoryCore.state.lastAutoSyncByScope?.clear?.();
+      LibraMemoryCore.state.lastAutoSync = null;
       LibraMemoryCore.state.lastAfterRequest = null;
       LibraMemoryCore.state.lastScanSchedule = null;
       LibraMemoryCore.state.lastScheduledScanResult = null;
@@ -100605,84 +101021,42 @@ advanced
           applyGuiSettingsState(settings, { preserveDirty: true, basisHash: basis.semanticHash });
         }
         void refreshHostRuntimeInfo();
-        setTimeout(async () => {
-          if (LibraMemoryCore.state.disposed) return;
-          try {
-            const recovered = await LibraMemoryCore.recoverCanonicalJobAtStartup();
-            if (recovered?.state === 'adopting') await LibraMemoryCore.resolveCanonicalCandidate({ jobId: recovered.jobId, decision: 'adopt' });
-          } catch (error) {
-            warn('LIBRA canonical job startup recovery deferred', error);
-          }
-        }, 450);
-        const pendingBoundaryStartupRetryDelays = [300, 1000, 2400, 4800];
-        const schedulePendingBoundaryStartupRecovery = (attempt = 0) => {
-          if (attempt >= pendingBoundaryStartupRetryDelays.length || LibraMemoryCore.state.disposed) return;
-          const timerKey = 'pending_boundary_startup_retry';
-          const delay = pendingBoundaryStartupRetryDelays[attempt];
+        const startupAutoSyncRetryDelays = [250, 900, 2200];
+        const scheduleStartupAutoSync = (attempt = 0) => {
+          if (attempt >= startupAutoSyncRetryDelays.length || LibraMemoryCore.state.disposed) return;
+          const timerKey = 'startup_auto_sync';
+          const delay = startupAutoSyncRetryDelays[attempt];
           const previous = LibraMemoryCore.state.timers.get(timerKey);
           if (previous) clearTimeout(previous);
           const timer = setTimeout(async () => {
             if (LibraMemoryCore.state.timers.get(timerKey) === timer) LibraMemoryCore.state.timers.delete(timerKey);
             if (LibraMemoryCore.state.disposed) return;
             try {
-              const startupContext = await LibraMemoryCore.resolveContext();
-              const result = await LibraMemoryCore.recoverPendingLiveBoundaryAtStartup(startupContext);
-              if (result?.retryable === true && attempt + 1 < pendingBoundaryStartupRetryDelays.length) {
-                schedulePendingBoundaryStartupRecovery(attempt + 1);
+              const idxApi = getLiveApi(['getCurrentCharacterIndex', 'getCurrentChatIndex']);
+              if (typeof idxApi?.getCurrentCharacterIndex === 'function' && typeof idxApi?.getCurrentChatIndex === 'function') {
+                const currentKey = `${await idxApi.getCurrentCharacterIndex() ?? ''}:${await idxApi.getCurrentChatIndex() ?? ''}`;
+                if (currentKey && currentKey !== ':' && !Runtime.lastObservedDisplayChatKey) {
+                  Runtime.lastObservedDisplayChatKey = currentKey;
+                }
+              }
+              const result = await LibraMemoryCore.runLibraAutoSync({
+                trigger: attempt === 0 ? 'startup' : 'startup_retry'
+              });
+              if (result?.retryable === true && attempt + 1 < startupAutoSyncRetryDelays.length) {
+                scheduleStartupAutoSync(attempt + 1);
               }
             } catch (error) {
-              const finalAttempt = attempt + 1 >= pendingBoundaryStartupRetryDelays.length;
-              LibraMemoryCore.state.lastPendingBoundaryRecovery = {
-                schema: 'libra.pending_live_boundary_store.v1',
-                at: Date.now(), phase: 'startup_recovery', reason: finalAttempt ? 'startup_context_unavailable' : 'startup_context_retry_pending',
-                attempt: attempt + 1, error: compact(error?.message || error, 500), retryable: !finalAttempt
-              };
-              if (!finalAttempt) schedulePendingBoundaryStartupRecovery(attempt + 1);
+              if (attempt + 1 < startupAutoSyncRetryDelays.length) {
+                scheduleStartupAutoSync(attempt + 1);
+              } else {
+                warn('LIBRA startup auto-sync deferred', error);
+              }
             }
           }, delay);
+          timer?.unref?.();
           LibraMemoryCore.state.timers.set(timerKey, timer);
         };
-        schedulePendingBoundaryStartupRecovery(0);
-        setTimeout(() => {
-          if (LibraMemoryCore.state.disposed) return;
-          void LibraMemoryCore.purgeLegacyWorldAdditionalData().catch(error => warn('LIBRA legacy world-candidate cleanup failed', error));
-        }, 750);
-        const nativeCopyStartupRetryDelays = [300, 900, 1800];
-        const scheduleNativeCopyStartupRetry = (attempt = 0) => {
-          if (attempt >= nativeCopyStartupRetryDelays.length || LibraMemoryCore.state.disposed) return;
-          const timerKey = 'native_copy_startup_retry';
-          const delay = nativeCopyStartupRetryDelays[attempt];
-          const previous = LibraMemoryCore.state.timers.get(timerKey);
-          if (previous) clearTimeout(previous);
-          const timer = setTimeout(async () => {
-            if (LibraMemoryCore.state.timers.get(timerKey) === timer) LibraMemoryCore.state.timers.delete(timerKey);
-            if (LibraMemoryCore.state.disposed) return;
-            try {
-              const startupContext = await LibraMemoryCore.resolveContext();
-              await LibraMemoryCore.ensureNativeChatCopyAdopted(startupContext, { force: true });
-            } catch (error) {
-              const finalAttempt = attempt + 1 >= nativeCopyStartupRetryDelays.length;
-              Runtime.lastNativeChatCopyCheck = {
-                at: Date.now(), phase: 'startup_retry', attempt: attempt + 1,
-                reason: finalAttempt ? 'native_copy_startup_context_deferred' : 'native_copy_startup_retry_pending',
-                error: compact(error?.message || error, 500),
-                benign: finalAttempt
-              };
-              if (!finalAttempt) scheduleNativeCopyStartupRetry(attempt + 1);
-            }
-          }, delay);
-          LibraMemoryCore.state.timers.set(timerKey, timer);
-        };
-        try {
-          const startupContext = await LibraMemoryCore.resolveContext();
-          await LibraMemoryCore.ensureNativeChatCopyAdopted(startupContext);
-        } catch (error) {
-          Runtime.lastNativeChatCopyCheck = {
-            at: Date.now(), phase: 'startup', reason: 'native_copy_startup_probe_retrying',
-            error: compact(error?.message || error, 500)
-          };
-          scheduleNativeCopyStartupRetry(0);
-        }
+        scheduleStartupAutoSync(0);
         return true;
       })().finally(() => {
         libraStorageStartupPromise = null;
@@ -101668,37 +102042,6 @@ const Libra_PORTABLE_BACKUP_CONFIG = Object.freeze({"prefix":"Libra","old":"2.3.
         }
       }
       return true;
-    };
-    const deepMerge = (current, incoming) => {
-      if (Array.isArray(current) && Array.isArray(incoming)) {
-        const out = current.slice();
-        const seen = new Set(out.map(item => canonicalize(encodeValue(item))));
-        for (const item of incoming) {
-          const key = canonicalize(encodeValue(item));
-          if (!seen.has(key)) { seen.add(key); out.push(item); }
-        }
-        return out;
-      }
-      if (current && incoming && typeof current === 'object' && typeof incoming === 'object'
-        && !Array.isArray(current) && !Array.isArray(incoming)) {
-        const out = { ...current };
-        for (const [key, value] of Object.entries(incoming)) {
-          out[key] = key in out ? deepMerge(out[key], value) : value;
-        }
-        return out;
-      }
-      return incoming;
-    };
-    const containsValue = (actual, expected) => {
-      if (Array.isArray(expected)) {
-        if (!Array.isArray(actual)) return false;
-        return expected.every(item => actual.some(candidate => equalValues(candidate, item)));
-      }
-      if (expected && typeof expected === 'object') {
-        if (!actual || typeof actual !== 'object') return false;
-        return Object.entries(expected).every(([key, value]) => key in actual && containsValue(actual[key], value));
-      }
-      return equalValues(actual, expected);
     };
     const scopeCompatible = (current, source) => {
       const currentAliases = new Set(collectIdentityValues(current));
