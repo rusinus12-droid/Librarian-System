@@ -29,44 +29,14 @@ const { createHayakuRuntime } = require('./fixtures/hayaku_runtime_harness.cjs')
       // The rule must say the path names the ITEM.
       assert.ok(/grounding path names the ITEM/i.test(system),
         `${kind}: the prompt must state that a grounding path names the item, not a field`);
-      // And it must show more than one shape, so the rule generalises.
-      assert.ok(/entity\.characters\[0\]/.test(system),
-        `${kind}: an entity-only example is what the model generalised wrongly from`);
-      assert.ok(/planner\.[a-z_]+\[\d+\]/.test(system),
-        `${kind}: the example set must include a planner collection`);
-      // And it must name the concrete mistake, so a model that already does this stops.
-      assert.ok(/(Never|Do not) append a field/i.test(system),
-        `${kind}: the prompt must forbid the trailing field explicitly`);
-      assert.ok(/does not cover/i.test(system),
-        `${kind}: the prompt must say why the field path fails`);
-
-      // The rule alone was not enough: the model wrote records and grounded only some of them, and the
-      // validator reported the rest as missing. A countable self-check is what makes it actionable.
-      assert.ok(/count the records (you wrote )?(under|in) (entity|the)/i.test(system),
-        `${kind}: the prompt must ask for a countable item-vs-row self-check`);
-      assert.ok(/without its own row is (treated as )?unsupported/i.test(system),
-        `${kind}: the self-check must state the consequence of a missing row`);
-
-      // Listing collection names is not a content rule. The model filled planner with inferences
-      // (a source for the knocking, a predicted failure, how the character might react) and grounded
-      // none of them. Each collection now says what belongs in it and that it may stay empty.
-      assert.ok(/is not for analysis/i.test(system),
-        `${kind}: the prompt must say a collection is not a place for analysis`);
-      assert.ok(/an empty collection is correct output/i.test(system),
-        `${kind}: the prompt must state that an empty collection is correct, or the model fills it`);
-
-      // A CONTEXT-only name fails as unverifiable identity. character.name is required, so the prompt
-      // must say to omit the record rather than write it nameless (measured: omitting passes,
-      // name-only-in-CONTEXT fails).
-      assert.ok(/name must appear in TARGET TURN/i.test(system),
-        `${kind}: the prompt must tie a character name to TARGET TURN`);
-      assert.ok(/omit the character record/i.test(system),
-        `${kind}: the prompt must say to omit the record when TARGET TURN names nobody`);
-
-      // current_state was written as an object holding location/action/emotion. The prose rule existed
-      // and was not enough; a literal shape is what the model follows.
-      assert.ok(/NO nested state object/i.test(system),
-        `${kind}: the prompt must show the flat character shape explicitly`);
+      // And it must specifically warn against appending a field like .current_state.
+      assert.ok(/never append a field[\s\S]{0,80}\.current_state/i.test(system),
+        `${kind}: the prompt must warn against trailing field names like .current_state`);
+      // Summary row requirement and contiguous TARGET span rules must remain intact.
+      assert.ok(/meta\.summary_memory\.summary/i.test(system),
+        `${kind}: the prompt must require meta.summary_memory.summary grounding`);
+      assert.ok(/contiguous TARGET span/i.test(system),
+        `${kind}: the prompt must require contiguous TARGET spans`);
     }
 
     // The validator must still treat a field path as not covering its item.

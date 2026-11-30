@@ -45,19 +45,18 @@ assert.match(libra, /captureBackendStaleDrops/);
 // HAYAKU keeps output/editoutput installed as sanitizers, but only the selected
 // backend may persist packets. Completed afterRequest is preferred over legacy
 // script output when the official listener is absent.
-assert.match(hayaku, /if \(Memory\.captureBackend !== HAYAKU_CAPTURE_BACKENDS\.AFTER_REQUEST_RECONCILE\)[\s\S]*?scrubHayakuRuntimeInstructionEchoForReturn/);
+assert.match(hayaku, /if \(Memory\.captureBackend === HAYAKU_CAPTURE_BACKENDS\.AFTER_REQUEST_RECONCILE\)[\s\S]*?scrubHayakuRuntimeInstructionEchoForReturn/);
 assert.match(hayaku, /if \(Memory\.captureBackend !== HAYAKU_CAPTURE_BACKENDS\.SCRIPT_OUTPUT_LEGACY\)[\s\S]*?packet\/runtime sanitizer/);
 assert.match(hayaku, /if \(chatOutputRegistered\)[\s\S]*?CHAT_OUTPUT_V3[\s\S]*?else if \(afterRequestRegistered\)[\s\S]*?AFTER_REQUEST_RECONCILE[\s\S]*?else if \(outputRegistered\)[\s\S]*?SCRIPT_OUTPUT_LEGACY/);
-assert.match(hayaku, /Memory\.captureBackend !== HAYAKU_CAPTURE_BACKENDS\.CHAT_OUTPUT_V3\) scheduleFinalizedCaptureMonitor/);
+assert.match(hayaku, /const scheduleFinalizedCaptureMonitor = _pending => false;/);
+assert.match(hayaku, /runHayakuAutoSync\(null,\s*'after_request'\)/);
 assert.match(hayaku, /captureBackendFallbackReason/);
 
-// Flashback now has a real middle legacy backend. It takes the old output body
-// only as a candidate, then uses the same authoritative live-chat reconciliation
-// and hash-first provisional save contract as the old afterRequest path.
+// Flashback now has a real middle legacy backend. It retains the old output body
+// as a candidate and delegates authoritative capture to pull-first AutoSync.
 assert.match(flashback, /const processLegacyScriptOutputCapture = content =>/);
 assert.match(flashback, /retainAfterRequestCaptureCandidate\(pending, content, requestClass, 'scriptOutput'\)/);
-assert.match(flashback, /reconcileFinalizedCaptureCandidates\(snapshot, settings, \{ scope: pending\.scope, hook: 'scriptOutput'/);
-assert.match(flashback, /captureSource: 'script_output_legacy'/);
+assert.match(flashback, /scheduleFlashbackAutoSync\(targetScopeKey \|\| null,\s*\{\s*reason:\s*'script_output_legacy'/);
 assert.match(flashback, /Runtime\.captureBackend = FLASHBACK_CAPTURE_BACKENDS\.CHAT_OUTPUT_V3;[\s\S]*?return true;[\s\S]*?addRisuScriptHandler/);
 assert.match(flashback, /Runtime\.captureBackend = FLASHBACK_CAPTURE_BACKENDS\.SCRIPT_OUTPUT_LEGACY/);
 assert.match(flashback, /Runtime\.captureBackend = FLASHBACK_CAPTURE_BACKENDS\.AFTER_REQUEST_RECONCILE/);

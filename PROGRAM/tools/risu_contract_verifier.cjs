@@ -497,6 +497,7 @@ function verifyLoaderAndIpcContracts(loaderContract, ipcContract, options = {}) 
     }
     const actualUnique = [...new Set(header.allowedIPC)];
     const expectedUnique = [...new Set(contractEntry.allowedIPC || [])];
+    const optionalExternal = [...new Set(contractEntry.optionalExternalAllowedIPC || [])];
     for (const peer of expectedUnique) {
       if (!actualUnique.includes(peer)) {
         throw createVerificationError(
@@ -521,7 +522,7 @@ function verifyLoaderAndIpcContracts(loaderContract, ipcContract, options = {}) 
         );
       }
     }
-    const extraPeers = actualUnique.filter(peer => !expectedUnique.includes(peer));
+    const extraPeers = actualUnique.filter(peer => !expectedUnique.includes(peer) && !optionalExternal.includes(peer));
     if (extraPeers.length) {
       throw createVerificationError(
         'IPC_ALLOWED_IPC_MISMATCH',

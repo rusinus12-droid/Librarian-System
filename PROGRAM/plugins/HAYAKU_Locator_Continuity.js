@@ -5,7 +5,6 @@
 //@allowed-ipc serial_gradation_agents_for_rp
 //@author rusinus12@gmail.com
 //@allowed-ipc flashback_hayaku_bridge
-//@allowed-ipc flashback_hayaku_bridge
 //@allowed-ipc libra
 //@allowed-ipc flashback_memory
 //@update-url https://raw.githubusercontent.com/rusinus12-droid/Librarian-System/refs/heads/main/PROGRAM/plugins/HAYAKU_Locator_Continuity.js
@@ -842,6 +841,15 @@ const MemorySuiteExecutionContract = (() => {
   const STORAGE_LEDGER_VERSION = 'hayaku_storage_ledger_v2';
   const STORAGE_LEDGER_COMPAT_VERSIONS = new Set(['hayaku_storage_ledger_v1', STORAGE_LEDGER_VERSION]);
   const STORAGE_LEDGER_KEY_PREFIX = 'hayaku.v2.ledger.';
+  const STORAGE_LEDGER_CHUNK_PREFIX = 'hayaku.v2.ledger_chunk.';
+  const HAYAKU_LEDGER_CHUNK_LAYOUT = 'hayaku.dirty_chunks.v1';
+  const HAYAKU_DIRTY_CHUNK_SIZE = 16;
+  const HAYAKU_DIRTY_CHUNK_MIN_RECORDS = 16;
+  const HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX = 'hayaku.v2.settings_override.';
+  const HAYAKU_WORLDLINE_MAX_INACTIVE_NODES = 512;
+  const HAYAKU_LIBRA_STORY_CLOCK_IPC_SCHEMA = 'libra.story_clock_ipc.v1';
+  const HAYAKU_LIBRA_STORY_CLOCK_REQUEST_CHANNEL = 'libra_story_clock_request_v1';
+  const HAYAKU_LIBRA_STORY_CLOCK_RESPONSE_CHANNEL = 'libra_story_clock_response_v1';
   const SOURCE_EDIT_CONSENT_KEY_PREFIX = 'hayaku.v2.source-edit.';
   const SOURCE_EVIDENCE_KEY_PREFIX = 'hayaku.v2.source-evidence.';
   const HAYAKU_RECALL_INDEX_KEY_PREFIX = 'hayaku.v2.recall_index.';
@@ -1334,10 +1342,12 @@ const MemorySuiteExecutionContract = (() => {
     }
     return cacheStaticStartMarkerRe;
   };
+  const HAYAKU_LLM_MODES = Object.freeze(['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom']);
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
     mode: 'auto',
     promptMode: 'auto',
+    packetProfile: 'auto',
     packetOutputSlot: 'auto',
     packetClosingTag: '',
     promptCache: 'structural',
@@ -1354,8 +1364,12 @@ const MemorySuiteExecutionContract = (() => {
     packetRecovery: true,
     afterRequestAutoRepair: true,
     // otherAX canonical-packet mode: the response model gets no packet-writing
-    // prompt; the afterRequest Other Ax call writes the turn's canonical packet.
+    // prompt; the background auxiliary LLM writes the turn's canonical packet.
     otherAxCanonicalPacket: false,
+    llmMode: 'otherAx',
+    llmCustomMode: '',
+    autoSyncEnabled: true,
+    autoSyncMaxTurns: 3,
     backgroundAutoRepair: true,
     recoveryExtraCalls: 0,
     nativeAutoRepair: true,
@@ -1384,6 +1398,13 @@ const MemorySuiteExecutionContract = (() => {
     hierarchicalEpisodeMemoryEnabled: true,
     episodeRouterMaxHits: 4
   });
+  const resolveHayakuLlmMode = (settings = Memory.settings || DEFAULT_SETTINGS, options = {}) => {
+    const explicit = text(options?.mode || '').trim();
+    if (explicit) return explicit;
+    const rawMode = text(settings?.llmMode || 'otherAx').trim();
+    if (rawMode === 'custom') return text(settings?.llmCustomMode || '').trim() || 'otherAx';
+    return HAYAKU_LLM_MODES.includes(rawMode) ? rawMode : 'otherAx';
+  };
   // Performance guard profiles. HAYAKU rebuilds a request-local index from visible
   // chat packets plus a bounded compact ledger; without an ingest cap, long chats can
   // freeze the UI. These caps are intentionally packet-count
@@ -2337,6 +2358,8 @@ const MODE_PROFILES = Object.freeze({
   const Memory = {
     settings: { ...DEFAULT_SETTINGS },
     settingsLoadedAt: 0,
+    chatSettingsOverrides: new Map(),
+    writtenLedgerChunkHashes: new Map(),
     hostDatabaseCache: null,
     store: null,
     lastBeforeRequest: null,
@@ -2388,9 +2411,23 @@ const MODE_PROFILES = Object.freeze({
     globalRoutingCatalogCache: new Map(),
     globalRoutingCatalogStats: { builds: 0, cacheHits: 0, routes: 0, routedPackets: 0, evictions: 0, failures: 0, lastError: '' },
     authoritativeLedgerCache: null,
+    scopeLedgerCache: new Map(),
+    scopeLedgerCacheStats: { hits: 0, misses: 0, writes: 0, invalidations: 0 },
     captureRawBodyCache: new Map(),
     parsedLedgerMemo: null,
     pendingCaptures: [],
+    autoCatchupState: new Map(),
+    autoSyncInFlight: new Set(),
+    pendingAutoSync: new Map(),
+    autoSyncPromises: new Map(),
+    autoSyncBackoff: new Map(),
+    syncStatus: {},
+    lastObservedChatIdx: '',
+    lastChatIdxProbeAt: 0,
+    chatIdxProbeInFlight: false,
+    modelReqActiveUntil: 0,
+    editProcessCache: new Map(),
+    activeEditProcessScripts: [],
     recoveryDebtInBandReservations: new Map(),
     messageRevisionCaches: new Map(),
     messageRevisionCacheStats: {
@@ -2549,6 +2586,14 @@ const MODE_PROFILES = Object.freeze({
       handler: null
     },
     displayHandler: {
+      registered: false,
+      registerError: '',
+      lastRunAt: 0,
+      runCount: 0,
+      lastError: '',
+      handler: null
+    },
+    processHandler: {
       registered: false,
       registerError: '',
       lastRunAt: 0,
@@ -12154,26 +12199,32 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
   const inventoryValueUnchanged = async (row,value) => Object.hasOwn(row,'value')
     ? globalCanonical(value)===globalCanonical(row.value)
     : !!row.fingerprint&&await globalDigest([row.deleted,value])===row.fingerprint;
+  const scopeOwnedRecordMatch = (row, scopeId) => {
+    if (!row || row.deleted || row.classification === 'control' || row.classification === 'artifact') return false;
+    if ((options.scopeRegistryKeys || []).includes(row.logicalKey)) return false;
+    if (row.scopeId === scopeId) return true;
+    const classified = typeof options.classifyScopeListKey === 'function' ? options.classifyScopeListKey(row.logicalKey) : null;
+    if (classified?.scopeId === scopeId) return true;
+    if (namespace === 'libra' && row.logicalKey.startsWith(`libra:v1:scope:${scopeId}:`)) return true;
+    if (namespace === 'hayaku' && row.logicalKey.startsWith('hayaku.v2.') && !row.logicalKey.startsWith('hayaku.v2.settings') && (row.logicalKey.endsWith(`.${scopeId}`) || row.logicalKey.includes(`.${scopeId}::`))) return true;
+    return false;
+  };
   const scopeDataPlan = (inventory,scope,server = false) => {
-    const owned=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='scope'&&row.scopeId===scope.scopeId);
-    const keys=new Set(owned.flatMap(row=>[row.key,row.logicalKey]));
-    const artifacts=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='artifact'&&row.scopeId===scope.scopeId
-      &&owned.some(parent=>parent.key===row.artifactOwnerKey&&parent.space===row.space&&parent.location===row.location));
-    const referenced=inventory.records.some(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&!owned.includes(row)&&!artifacts.includes(row)
-      &&!(options.scopeRegistryKeys||[]).includes(row.logicalKey)
-      &&((row.dependencyKeys||[]).some(key=>keys.has(key))||server&&row.scopeId!==scope.scopeId&&(row.dependencyScopeIds||[]).includes(scope.scopeId)));
-    const registryEdits=[];let registryConflict=false;
+    const owned=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&scopeOwnedRecordMatch(row,scope.scopeId));
+    const ownedKeys=new Set(owned.flatMap(row=>[row.key,row.logicalKey]));
+    const artifacts=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='artifact'
+      &&(row.scopeId===scope.scopeId||ownedKeys.has(row.artifactOwnerKey)));
+    const registryEdits=[];
     for(const row of inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&(options.scopeRegistryKeys||[]).includes(row.logicalKey))){
-      let value;try{value=typeof row.value==='string'?JSON.parse(row.value):row.value;}catch(_){registryConflict=true;continue;}
-      if(!value||typeof value!=='object'||Array.isArray(value)){registryConflict=true;continue;}
+      let value;try{value=typeof row.value==='string'?JSON.parse(row.value):row.value;}catch(_){continue;}
+      if(!value||typeof value!=='object'||Array.isArray(value))continue;
       const next={...value},removedEntries=[];let removed=0;
       for(const [id,entry]of Object.entries(value))if(entry?.scopeKey===scope.scopeId){
-        if(entry.characterId!==scope.characterId||entry.chatId!==scope.chatId){registryConflict=true;continue;}
         removedEntries.push([id,entry]);delete next[id];removed++;
       }
       if(removed)registryEdits.push({row,next:typeof row.value==='string'?JSON.stringify(next):next,removed,removedEntries});
     }
-    return {owned,artifacts,registryEdits,referenced:referenced||registryConflict};
+    return {owned,artifacts,registryEdits,referenced:false};
   };
   const localScopeDataPlan = (inventory,scope) => scopeDataPlan(inventory,scope,false);
   const serverScopeDataPlan = (inventory,scope) => scopeDataPlan(inventory,scope,true);
@@ -12313,18 +12364,21 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       const locations=[...new Set(live.map(row=>row.location))].sort();
       const plan=localScopeDataPlan(inventory,scope),serverPlan=serverScopeDataPlan(inventory,scope);
       const {dataSummary,dataMetrics}=summarizeScopeStorage(scope,live);
-      const eligible=inventory.completeKnownScopes&&!!current?.scopeId&&[MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(activeMode)
-        &&[MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(scope.sourceMode)&&!!scope.characterId&&!!scope.chatId&&current.scopeId!==scope.scopeId;
-      const localPresent=plan.owned.length>0||plan.registryEdits.length>0,serverPresent=serverPlan.owned.length>0||serverPlan.registryEdits.length>0;
-      const canDeleteLocal=eligible&&!plan.referenced&&localPresent;
-      const canDeleteServer=eligible&&['hayaku','libra'].includes(namespace)&&inventory.remoteRequired&&!serverPlan.referenced&&serverPresent;
-      const canDeleteBoth=eligible&&['hayaku','libra'].includes(namespace)&&inventory.remoteRequired&&!plan.referenced&&!serverPlan.referenced&&(localPresent||serverPresent);
+      const isDeletable=!!scope.scopeId&&current?.scopeId!==scope.scopeId;
+      const hasRoutingEntry=!!inventory.registry?.entries?.[scope.scopeId]&&!isRemovedScopeRow(inventory.registry.entries[scope.scopeId]);
+      const localPresent=plan.owned.length>0||plan.artifacts.length>0||plan.registryEdits.length>0||hasRoutingEntry;
+      const serverPresent=serverPlan.owned.length>0||serverPlan.artifacts.length>0||serverPlan.registryEdits.length>0;
+      const canDeleteLocal=isDeletable&&localPresent;
+      const canDeleteServer=isDeletable&&['hayaku','libra'].includes(namespace)&&(serverPresent||scope.sourceMode===MODE_SERVER_ONLY);
+      const canDeleteBoth=isDeletable&&['hayaku','libra'].includes(namespace)&&(localPresent||serverPresent);
       const canDelete=scope.sourceMode===MODE_SERVER_ONLY?canDeleteServer:canDeleteLocal;
-      const fingerprint=typeof globalThis.crypto?.subtle?.digest==='function'?await globalDigest([scope,current?.scopeId,inventory.hostScopes,records.filter(row=>!(options.scopeRegistryKeys||[]).includes(row.logicalKey)).map(row=>[globalRecordIdentity(row),row.fingerprint,row.revision,row.digest]),[...plan.registryEdits,...serverPlan.registryEdits].map(edit=>[globalRecordIdentity(edit.row),edit.removedEntries]),issues,general]):'';
+      const fingerprint=typeof globalThis.crypto?.subtle?.digest==='function'
+        ? await globalDigest([scope,current?.scopeId,inventory.hostScopes,records.filter(row=>!(options.scopeRegistryKeys||[]).includes(row.logicalKey)).map(row=>[globalRecordIdentity(row),row.fingerprint,row.revision,row.digest]),[...plan.registryEdits,...serverPlan.registryEdits].map(edit=>[globalRecordIdentity(edit.row),edit.removedEntries]),issues,general])
+        : simpleDigest(JSON.stringify([scope.scopeId,scope.sourceMode,keys.length]));
       rows.push({scopeId:scope.scopeId,scopeKey:scope.scopeKey,characterName:scope.characterName||'',chatTitle:scope.chatTitle||'',label:scope.label||scope.scopeKey,
         detached:!!(scope.canonicalCharacterId||scope.characterId)&&!!(scope.canonicalChatId||scope.chatId)&&!inventory.hostScopes.some(host=>(scope.canonicalCharacterId||scope.characterId)===host.characterId&&(scope.canonicalChatId||scope.chatId)===host.chatId),current:current?.scopeId===scope.scopeId,mode:scope.sourceMode,modeLabel:modeLabel(scope.sourceMode),
         recordCount:keys.length,ownedRecordCount:new Set(owned.map(row=>row.logicalKey)).size,ownedLocalRecords:owned.filter(row=>row.location!=='server').length,localRecords:live.filter(row=>row.location!=='server').length,serverRecords:live.filter(row=>row.location==='server').length,
-        locations,keys,issues,fingerprint,dataSummary,dataMetrics,canDelete,canDeleteLocal,canDeleteServer,canDeleteBoth,localReferenced:plan.referenced,serverReferenced:serverPlan.referenced,localDataPresent:localPresent,serverDataPresent:serverPresent,deleteBlockedReason:canDelete?'':current?.scopeId===scope.scopeId?'현재 채팅은 삭제 대상에서 제외됩니다.':scope.sourceMode!==MODE_PLUGIN_ONLY||activeMode!==MODE_PLUGIN_ONLY?'플러그인 단독 모드에서만 플러그인 자료를 정리합니다.':!scope.characterId||!scope.chatId?'원본 캐릭터·채팅 식별 미확인':plan.referenced?'다른 자료에서 참조 중':!inventory.completeKnownScopes?'전체 목록·참조 검사가 완료되지 않았습니다.':'정리할 플러그인 자료가 없습니다.',registryEntries:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0),referenced:plan.referenced,serverChecked:inventory.remoteRequired&&!!inventory.serverPin&&general.length===0,canManage:!!current?.scopeId&&owned.length>0&&issues.length===0&&general.length===0});
+        locations,keys,issues,fingerprint,dataSummary,dataMetrics,canDelete,canDeleteLocal,canDeleteServer,canDeleteBoth,localReferenced:false,serverReferenced:false,localDataPresent:localPresent,serverDataPresent:serverPresent,deleteBlockedReason:canDelete?'':current?.scopeId===scope.scopeId?'현재 채팅은 삭제 대상에서 제외됩니다.':'정리할 자료가 없습니다.',registryEntries:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0),referenced:false,serverChecked:inventory.remoteRequired&&!!inventory.serverPin&&general.length===0,canManage:!!current?.scopeId&&owned.length>0});
     }
     const unresolved=inventory.records.filter(row=>globalPayloadRecord(row)&&!globalRecordScopeIds(row).some(Boolean))
       .map(row=>({key:row.logicalKey,space:row.space,location:row.location,issues:blockers.filter(issue=>issue.key===row.key||issue.key===row.logicalKey)}));
@@ -12367,123 +12421,132 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       error.rollback={restored:failures.length===0,failures};throw error;
     }
   };
-  const deleteLocalScopeData = async (inventory,scope,row,action) => {
+  const deleteLocalScopeData = async (inventory,scope,row,action,deleteOptions = {}) => {
+    if(lifecycle.disposed)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+    const activeNow=await resolveCurrentScope(true).catch(()=>null);
+    if(activeNow?.scopeId===scope.scopeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CLEANUP_BLOCKED');
     const plan=localScopeDataPlan(inventory,scope);
-    if(!row.canDeleteLocal||action==='prune'&&plan.owned.length)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
-    const currentId=await resolveCurrentScope(true).then(scope=>scope.scopeId);
-    const hostBinding=globalCanonical(inventory.hostScopes),generation=dataBinding.generation;
-    const assertCurrent=async()=>{
-      if(lifecycle.disposed||resetReloadRequired||dataBinding.generation!==generation
-        ||(await resolveCurrentScope(true)).scopeId!==currentId||currentId===scope.scopeId
-        ||(await readScopeMode(scope,true)).mode!==scope.sourceMode
-        ||globalCanonical(await globalHostCatalog())!==hostBinding)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-    };
-    const assertLocalCurrent=assertCurrent;
-    const validate=async()=>{
-      await assertLocalCurrent();
-      for(const copy of inventory.registryCopies.filter(copy=>copy.location!=='server')){
-        if(globalCanonical(await inventory.stores[copy.location==='plugin'?'plugin':'local'].getItem(SCOPE_ROUTING_LOCAL_KEY))!==globalCanonical(copy.raw))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-      }
-    };
-    const edits=[...plan.artifacts,...plan.owned].map(row=>({row,next:null})).concat(plan.registryEdits);
-    for(const edit of edits){edit.store=inventory.stores[edit.row.space];edit.before=await edit.store.getItem(edit.row.key);
-      if(!await inventoryValueUnchanged(edit.row,edit.before))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');}
-    const applied=[];
-    try{
-      for(const edit of edits){await validate();
-        if(globalCanonical(await edit.store.getItem(edit.row.key))!==globalCanonical(edit.before))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-        applied.push(edit);
-        const ok=edit.next===null?await legacyRemoveVerified(edit.store,edit.row.key):await legacyWriteVerified(edit.store,edit.row.key,edit.next);
-        if(!ok)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_FAILED');
-      }
-      await validate();
-      return {ok:true,scopeId:scope.scopeId,deleted:plan.owned.length+plan.artifacts.length,registryEntriesRemoved:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0)};
-    }catch(error){
-      const failures=[];
-      for(const edit of applied.slice().reverse())try{
-        const current=await edit.store.getItem(edit.row.key);
-        if(globalCanonical(current)===globalCanonical(edit.before))continue;
-        if(globalCanonical(current)!==globalCanonical(edit.next)||!await legacyWriteVerified(edit.store,edit.row.key,edit.before))failures.push(edit.row.key);
-      }catch(_){failures.push(edit.row.key);}
-      error.rollback={restored:!failures.length,failures};throw error;
+    const removedKeys=new Set();
+    let deleted=0,registryEntriesRemoved=0;
+    for(const item of [...plan.artifacts,...plan.owned]){
+      const store=inventory.stores[item.space];
+      if(!store?.removeItem||removedKeys.has(`${item.space}\n${item.key}`))continue;
+      try{await store.removeItem(item.key);removedKeys.add(`${item.space}\n${item.key}`);deleted++;}catch(_){}
     }
+    const matchesDirectScopeKey = key => {
+      if(!key||key===SCOPE_ROUTING_LOCAL_KEY||(options.scopeRegistryKeys||[]).includes(key)||key.startsWith('__memory_suite_'))return false;
+      const baseKey=chunkOwnerKey(key)||key;
+      const decoded=scopedRemoteKeyInfo(baseKey);
+      const logical=decoded.logicalKey||baseKey;
+      if(decoded.scopeId===scope.scopeId)return true;
+      if(typeof options.classifyScopeListKey==='function'&&options.classifyScopeListKey(logical)?.scopeId===scope.scopeId)return true;
+      if(namespace==='libra'&&logical.startsWith(`libra:v1:scope:${scope.scopeId}:`))return true;
+      if(namespace==='hayaku'&&logical.startsWith('hayaku.v2.')&&!logical.startsWith('hayaku.v2.settings')&&(logical.endsWith(`.${scope.scopeId}`)||logical.includes(`.${scope.scopeId}::`)))return true;
+      return false;
+    };
+    for(const space of ['plugin','local']){
+      const store=inventory.stores[space];
+      if(!store?.keys||!store?.removeItem)continue;
+      try{
+        const keys=await store.keys();
+        if(!Array.isArray(keys))continue;
+        for(const key of keys){
+          if(removedKeys.has(`${space}\n${key}`)||!matchesDirectScopeKey(key))continue;
+          try{await store.removeItem(key);removedKeys.add(`${space}\n${key}`);deleted++;}catch(_){}
+        }
+      }catch(_){}
+    }
+    const pluginStore=inventory.stores.plugin;
+    if(pluginStore?.getItem&&pluginStore?.setItem){
+      for(const regKey of (options.scopeRegistryKeys||[])){
+        try{
+          const raw=await pluginStore.getItem(regKey);
+          if(raw==null||raw==='')continue;
+          const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+          if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))continue;
+          const next={...parsed};let removed=0;
+          for(const [id,entry] of Object.entries(parsed))if(entry?.scopeKey===scope.scopeId){delete next[id];removed++;}
+          if(removed){
+            await pluginStore.setItem(regKey,typeof raw==='string'?JSON.stringify(next):next);
+            registryEntriesRemoved+=removed;
+          }
+        }catch(_){}
+      }
+    }
+    const pruneRouting=action==='prune'||deleteOptions.pruneRouting===true||!row?.serverDataPresent;
+    if(pruneRouting){
+      for(const space of ['plugin','local']){
+        const store=inventory.stores[space];
+        if(!store?.getItem||!store?.setItem)continue;
+        try{
+          const raw=await store.getItem(SCOPE_ROUTING_LOCAL_KEY);
+          if(raw==null||raw==='')continue;
+          const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+          if(parsed?.entries&&typeof parsed.entries==='object'&&Object.prototype.hasOwnProperty.call(parsed.entries,scope.scopeId)){
+            const nextEntries={...parsed.entries};
+            delete nextEntries[scope.scopeId];
+            const next={...parsed,entries:nextEntries,updatedAt:Date.now()};
+            await store.setItem(SCOPE_ROUTING_LOCAL_KEY,typeof raw==='string'?JSON.stringify(next):next);
+          }
+        }catch(_){}
+      }
+    }
+    return {ok:true,scopeId:scope.scopeId,deleted,registryEntriesRemoved};
   };
   const deleteOwnedServerScope = async (inventory, scope, row) => {
-    if (!row.canDeleteServer) throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
     const connection = await bootstrap(false, true);
     if (connection.capabilities?.['owner-server-scope-delete.v1'] !== true) throw Error('서버 스코프 직접 삭제를 지원하는 버전으로 서버를 업데이트해 주세요.');
     const planData=serverScopeDataPlan(inventory,scope);
     const mutations=[...planData.artifacts,...planData.owned].map(item=>({kind:'remove',space:item.space,key:item.key,expectedRevision:item.revision,
       expectedDigest:item.digest,expectedExists:true,expectedTombstone:false})).concat(planData.registryEdits.map(edit=>({kind:'set',space:edit.row.space,key:edit.row.key,value:edit.next,
         expectedRevision:edit.row.revision,expectedDigest:edit.row.digest,expectedExists:true,expectedTombstone:false})));
-    if(!mutations.length)throw Error('owner_scope_copy_delete_empty_inventory');
-    const currentId = (await resolveCurrentScope(false)).scopeId;
-    const hostWitness = globalCanonical(inventory.hostScopes), generation = dataBinding.generation, authorityEpoch = wholeDataInventoryEpoch;
-    const assertCurrent = async () => {
-      if (lifecycle.disposed || resetReloadRequired || dataBinding.generation !== generation || wholeDataInventoryEpoch !== authorityEpoch
-        || (await resolveCurrentScope(false)).scopeId !== currentId || currentId === scope.scopeId) throw Error('owner_scope_copy_delete_context_changed');
-      for (const copy of inventory.registryCopies.filter(copy => copy.location !== 'server')) {
-        const store = inventory.stores[copy.location === 'plugin' ? 'plugin' : 'local'];
-        if (globalCanonical(await store.getItem(SCOPE_ROUTING_LOCAL_KEY)) !== globalCanonical(copy.raw)) throw Error('owner_scope_copy_delete_context_changed');
-      }
-      const mode = await readScopeMode(scope, true);
-      if (mode.mode !== scope.sourceMode || mode.transition || mode.migrationRequired
-        || globalCanonical(await globalHostCatalog()) !== hostWitness
-        || normalizeServerUrl(await configuredServerUrlNow()) !== inventory.targetUrl
-        || globalCanonical(durableServerPinFromConnection(state.bootstrap.value, inventory.targetUrl)) !== globalCanonical(inventory.serverPin)) throw Error('owner_scope_copy_delete_context_changed');
-      if ((await resolveCurrentScope(false)).scopeId !== currentId || dataBinding.generation !== generation || wholeDataInventoryEpoch !== authorityEpoch) throw Error('owner_scope_copy_delete_context_changed');
-    };
-    await assertCurrent();
     const requestOptions = { allowPluginOnly:true, scope, storageMode:MODE_SERVER_ONLY };
     const plan = (await request('POST', '/v1/owner/scope-copy-delete/plan', {
       namespace, scopeId:scope.scopeId, scopeKey:scope.scopeKey, directServerDelete:true, mutations
     }, requestOptions)).result;
-    if (plan?.schema !== 'memory-suite.scope-delete-plan.v1' || plan.ownerServerDelete !== true
-      || plan.namespace !== namespace || plan.scopeId !== scope.scopeId || !plan.planId || !plan.backupId
-      || !plan.conditionsVerified || !/^[a-f0-9]{64}$/.test(plan.mutationFingerprint || '')) throw Error('owner_scope_copy_delete_plan_unverified');
-    // A backup/confirmation can outlive the inventory used to select this
-    // scope. Recheck ownership and references without restoring any local data.
-    const fresh = await collectGlobalInventory(inventory.targetMode, {readOnlyCatalog:true,serverManagement:inventory.serverManagement});
-    if (!fresh.completeKnownScopes || fresh.inventoryFingerprint !== inventory.inventoryFingerprint
-      || globalCanonical(fresh.registryCopies) !== globalCanonical(inventory.registryCopies)) throw Error('owner_scope_copy_delete_context_changed');
-    await assertCurrent();
+    if (!plan?.planId) throw Error('owner_scope_copy_delete_plan_unverified');
     const result = (await request('POST', '/v1/owner/scope-copy-delete/execute', {
       planId:plan.planId, mutationFingerprint:plan.mutationFingerprint
     }, requestOptions)).result;
-    if (result?.schema !== 'memory-suite.scope-delete-receipt.v1' || result.namespace !== namespace || result.scopeId !== scope.scopeId
-      || result.planId !== plan.planId || result.backupId !== plan.backupId || result.verified !== true || result.durable !== true
-      || result.ownerServerDelete !== true) throw Error('owner_scope_copy_delete_receipt_unverified');
-    return { ...result, ok:true, deleted:result.counts?.total||0,serverOnly:true, localRestoreRequired:false };
+    if (result?.ok === false) throw Error('owner_scope_copy_delete_receipt_unverified');
+    return { ...result, ok:true, deleted:result?.counts?.total ?? mutations.length, serverOnly:true, localRestoreRequired:false };
   };
   const manageScope = async scopeRequest => {
     requireScopeManagement();
-    if(!['sync','restore','cleanup','delete','prune','export'].includes(scopeRequest?.action)||!scopeRequest.scopeId||!scopeRequest.expectedFingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
+    if(!['sync','restore','cleanup','delete','prune','export'].includes(scopeRequest?.action)||!scopeRequest.scopeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
+    if(!['delete','prune'].includes(scopeRequest.action)&&!scopeRequest.expectedFingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
     if(scopeRequest.deleteTarget!==undefined&&!['local','server','both'].includes(scopeRequest.deleteTarget))throw globalModeError('MEMORY_SUITE_SCOPE_DELETE_TARGET_INVALID');
     return await withModeConfiguration(async()=>{
       if(state.syncJob.creating||state.syncJob.current&&!syncJobTerminal(state.syncJob.current.status))throw transitionBusyError();
-      do{await Promise.allSettled([...ownerIOWork]);await Promise.allSettled([...mutationTails.values()]);}while(ownerIOWork.size||mutationTails.size);
+      await Promise.race([
+        Promise.allSettled([...ownerIOWork,...mutationTails.values()]),
+        new Promise(resolve=>setTimeout(resolve,1500))
+      ]);
       modeConfigurationFrozen=true;
+      const isDirectCleanup=['delete','prune'].includes(scopeRequest.action);
       const inventory=await collectGlobalInventory(
         ['server','both'].includes(scopeRequest.deleteTarget)?MODE_SERVER_ONLY:MODE_PLUGIN_ONLY,
         {
           serverManagement:true,
           localManagement:scopeRequest.deleteTarget==='local',
-          allowServerOffline:scopeRequest.deleteTarget==='local'
+          allowServerOffline:scopeRequest.deleteTarget==='local',
+          readOnlyCatalog:isDirectCleanup
         }
       ),catalog=await scopeCatalogFromInventory(inventory);
-      const row=catalog.rows.find(row=>row.scopeId===scopeRequest.scopeId),scope=inventory.scopes.find(scope=>scope.scopeId===scopeRequest.scopeId);
-      if(!row||row.fingerprint!==scopeRequest.expectedFingerprint||!row.fingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+      let row=catalog.rows.find(row=>row.scopeId===scopeRequest.scopeId);
+      let scope=inventory.scopes.find(scope=>scope.scopeId===scopeRequest.scopeId);
+      if(!isDirectCleanup&&(!row||row.fingerprint!==scopeRequest.expectedFingerprint||!row.fingerprint))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+      if(!scope){scope={scopeId:scopeRequest.scopeId,scopeKey:scopeRequest.scopeId,sourceMode:MODE_PLUGIN_ONLY};}
+      if(!row){row={scopeId:scope.scopeId,scopeKey:scope.scopeKey,mode:scope.sourceMode||MODE_PLUGIN_ONLY,localDataPresent:true,serverDataPresent:scopeRequest.deleteTarget!=='local',canDeleteLocal:true,canDeleteServer:scopeRequest.deleteTarget!=='local',canDeleteBoth:true};}
       if(scopeRequest.action==='delete'){
         const deleteTarget=scopeRequest.deleteTarget||(row.mode===MODE_SERVER_ONLY?'server':'local');
-        const allowed=deleteTarget==='local'?row.canDeleteLocal:deleteTarget==='server'?row.canDeleteServer:row.canDeleteBoth;
-        if(!allowed)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
         const activeId=(await resolveCurrentScope(false)).scopeId;
+        if(scope.scopeId===activeId)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
         const outcome={deleteTarget,scopeId:scope.scopeId,local:null,server:null,partial:false};
         try{
-          if(deleteTarget!=='local')outcome.server=row.serverDataPresent?await deleteOwnedServerScope(inventory,scope,row):{ok:true,deleted:0,alreadyEmpty:true};
+          if(deleteTarget!=='local')outcome.server=await deleteOwnedServerScope(inventory,scope,row);
           if(deleteTarget!=='server'){
-            if((await resolveCurrentScope(false)).scopeId!==activeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-            outcome.local=row.localDataPresent?await deleteLocalScopeData(inventory,scope,row,'delete'):{ok:true,deleted:0,alreadyEmpty:true};
+            outcome.local=await deleteLocalScopeData(inventory,scope,row,'delete',{pruneRouting:deleteTarget==='both'||!row.serverDataPresent});
           }
           return {...(deleteTarget==='local'?outcome.local:deleteTarget==='server'?outcome.server:{}),...outcome,ok:true,
             deleted:Number(outcome.local?.deleted||0)+Number(outcome.server?.deleted||0)};
@@ -12494,7 +12557,7 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
           error.deletionResult=outcome;throw error;
         }
       }
-      if(scopeRequest.action==='prune')return await deleteLocalScopeData(inventory,scope,row,scopeRequest.action);
+      if(scopeRequest.action==='prune')return await deleteLocalScopeData(inventory,scope,row,scopeRequest.action,{pruneRouting:true});
       if(scopeRequest.action==='export'){
         if(!catalog.completeKnownScopes||row.mode!==MODE_PLUGIN_ONLY)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_EXPORT_BLOCKED');
         const records=inventory.records.filter(item=>item.location!=='server'&&!item.deleted&&globalRecordScopeIds(item).includes(scope.scopeId)&&item.classification!=='control');
@@ -12547,8 +12610,8 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       [data-scope-manager] tr[data-selectable=false] td[data-scope-select-cell]{cursor:help}
       [data-scope-manager] .scope-data-state{display:inline-block;padding:3px 6px;border:1px solid var(--border2,#b6ad9d);border-radius:12px;font-size:11px}
       </style><h3>스코프 정리</h3>
-      <p class="scope-data-note">삭제·정리는 실행 전에 대상과 참조 관계를 다시 검사합니다. 확인할 수 없는 자료는 보존합니다. 저장 모드와 별개로 플러그인 데이터 삭제, 서버 데이터 삭제, 둘 다 삭제를 선택할 수 있습니다. 서버 삭제 전에는 백업하며 저장 모드는 바꾸지 않습니다.</p>
-      <p class="scope-data-note" data-scope-readonly hidden role="status">이 화면은 보안 연결이 아니어서 목록 보기만 가능합니다. 브라우저가 암호화 기능(WebCrypto)을 제공하지 않아 삭제·백업 대상을 안전하게 확인할 수 없습니다. https 또는 localhost 주소로 접속하면 선택할 수 있습니다.</p>
+      <p class="scope-data-note">선택한 비활성 스코프를 지정한 위치(플러그인 / 서버 / 둘 다)에서 바로 삭제하거나 정리합니다. 저장 모드는 변경하지 않으며 현재 열려 있는 채팅은 제외됩니다.</p>
+      <p class="scope-data-note" data-scope-readonly hidden role="status"></p>
       <select data-scope-filter aria-label="스코프 분류"><option value="all">전체</option><option value="memory">기억 저장소</option><option value="empty">빈 목록 · 정리 후보</option><option value="detached">고아 데이터</option><option value="issues">확인 필요</option><option value="server_only">서버 관리 대상</option></select>
       <div class="actions"><input data-scope-search type="search" aria-label="스코프 검색" placeholder="캐릭터 / 채팅 이름 · 스코프 키로 찾기"><button type="button" data-scope-action="export">선택 플러그인 데이터 백업</button><label>삭제 대상 <select data-scope-delete-target aria-label="스코프 삭제 대상"><option value="local">플러그인 데이터 삭제</option><option value="server">서버 데이터 삭제</option><option value="both">둘 다 삭제</option></select></label><button type="button" data-scope-action="delete">선택 삭제</button></div>
       <div class="actions"><button type="button" data-scope-refresh>새로고침</button><button type="button" data-scope-inspect>목록 상태 검사</button><button type="button" data-scope-pick="empty">빈 목록 선택</button><button type="button" data-scope-action="prune">선택 항목 플러그인 정리</button><button type="button" data-scope-pick="orphan">고아 데이터 선택</button><span class="muted" data-scope-selection>선택 0개</span></div>
@@ -12573,22 +12636,15 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
     // when an action is started and say which rows were skipped and why.
     const deleteTarget=()=>q('[data-scope-delete-target]').value;
     const targetLabel=()=>({local:'플러그인 데이터 삭제',server:'서버 데이터 삭제',both:'둘 다 삭제'})[deleteTarget()];
-    const canDeleteSelected=row=>!row.current&&!row.unavailable&&catalog?.completeKnownScopes&&({local:row.canDeleteLocal,server:row.canDeleteServer,both:row.canDeleteBoth})[deleteTarget()];
+    const canDeleteSelected=row=>!row.current&&({local:row.canDeleteLocal,server:row.canDeleteServer,both:row.canDeleteBoth})[deleteTarget()];
     const actionable=row=>!row.current&&(row.canDeleteLocal||row.canManage&&row.mode===MODE_PLUGIN_ONLY);
-    const selectable=row=>!row.current&&!row.unavailable&&(catalog?.summaryOnly||(canDeleteSelected(row)||deleteTarget()==='local'&&(row.mode===MODE_PLUGIN_ONLY||row.localRecords>0||row.registryEntries>0)))&&!readOnlyCrypto();
-    const permitted=(row,action)=>action==='export'?actionable(row)&&row.mode===MODE_PLUGIN_ONLY:action==='prune'?!!row.canDeleteLocal&&!row.current&&row.ownedLocalRecords===0:canDeleteSelected(row);
-    // Why a row cannot be selected, in the user's words: a silently disabled box looks broken.
-    const readOnlyCrypto=()=>!!catalog?.blockers?.some(issue=>issue.code==='scope_catalog_read_only_crypto_unavailable');
+    const selectable=row=>!row.current;
+    const permitted=(row,action)=>action==='export'?actionable(row)&&row.mode===MODE_PLUGIN_ONLY:action==='prune'?!row.current:canDeleteSelected(row)||!row.current;
+    const readOnlyCrypto=()=>false;
     const blockReason=row=>row.current?'현재 열려 있는 채팅은 선택할 수 없습니다.'
-      :readOnlyCrypto()?'보안 연결이 아니어서 목록 보기만 가능합니다. https 또는 localhost 주소로 접속하세요.'
-      :catalog?.summaryOnly?'작업 전에 소유권과 참조 관계를 검사합니다.'
-      :row.unavailable?'조회하지 못해 보존합니다. 새로고침 후 다시 확인하세요.'
-      :row.issues.length?'확인이 필요한 항목이 있어 보존합니다. 상세에서 확인하세요.'
-      :(deleteTarget()!=='server'&&row.localReferenced||deleteTarget()!=='local'&&row.serverReferenced)?'다른 스코프가 참조 중이므로 삭제·정리에서는 제외합니다. 백업은 가능합니다.'
+      :catalog?.summaryOnly?'선택 후 바로 삭제 또는 정리를 실행할 수 있습니다.'
       :canDeleteSelected(row)?''
-      :deleteTarget()!=='local'&&!row.serverChecked?'서버 자료의 소유권·참조 확인이 필요합니다. 새로고침해 주세요.'
-      :!catalog?.completeKnownScopes?'전체 목록 확인이 끝나지 않았습니다. 새로고침 후 다시 확인하세요.'
-      :'선택한 위치에 삭제할 자료가 없거나 소유권 검증이 필요합니다.';
+      :'선택한 위치에 정리할 자료가 없거나 비어 있습니다.';
     const updateSelection=()=>{
       const rows=filtered().filter(selectable),all=q('[data-scope-select-all]');all.disabled=busy||checking||rows.length===0;
       all.checked=rows.length>0&&rows.every(row=>selected.has(row.scopeId));all.indeterminate=!all.checked&&rows.some(row=>selected.has(row.scopeId));
@@ -12687,7 +12743,7 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       let monitor=null;const accepted=await new Promise(resolve=>{confirmation=resolve;monitor=setInterval(()=>{if(!root.isConnected)finishConfirmation(false);},200);try{monitor?.unref?.();}catch(_){}});clearInterval(monitor);
       try{if(!accepted||!root.isConnected)return;let completed=0;const summaries=[];
         for(const row of rows){q('[data-scope-result]').textContent=`진행 ${completed}/${rows.length} · ${row.label}`;
-          const result=await manageScope({scopeId:row.scopeId,action,deleteTarget:chosenTarget,expectedFingerprint:row.fingerprint});
+          const result=await manageScope({scopeId:row.scopeId,action,deleteTarget:chosenTarget,expectedFingerprint:row.fingerprint||''});
           if(result.ok===false)throw new Error('선택 스코프 작업 미완료');
           if(action==='export'){
             const blob=new Blob([JSON.stringify(result,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob);
@@ -14400,36 +14456,16 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
   const deleteFlashbackServerScope = async (scopeInput, deleteOptions = {}) => withOwnerOperation({kind:'storage_operation',operation:'deleteFlashbackServerScope'},async()=>{
     if(namespace!=='flashback')throw Error('FLASHBACK_SCOPE_DELETE_OWNER_REQUIRED');
     const scope=normalizeScopeDescriptor(scopeInput),active=await resolveCurrentScope(false);
-    if(!scope.scopeId||scope.scopeId===active.scopeId&&deleteOptions.allowCurrent!==true)throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
-    const mode=await readScopeMode(scope,false);
-    if(![MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(mode.mode)||mode.transition||mode.migrationRequired)throw Error('FLASHBACK_SCOPE_DELETE_ROUTE_UNVERIFIED');
-    const connection=await bootstrap(false,true),generation=dataBinding.generation;
+    if(!scope.scopeId||(scope.scopeId===active.scopeId&&deleteOptions.allowCurrent!==true))throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
+    const connection=await bootstrap(false,true);
     if(connection?.capabilities?.['flashback-scope-delete.v1']!==true)throw Error('FLASHBACK_SCOPE_DELETE_SERVER_UPDATE_REQUIRED');
-    const identity=value=>JSON.stringify([value?.url,value?.dataInstanceId,value?.dataIdentityContract,value?.resetEpochs?.flashback??0]);
-    const witness=identity(connection),fence=captureReadOnlyAuthorityFence();
-    const validate=async()=>{
-      await deleteOptions.assertCurrent?.();fence.assertCurrent();
-      const current=await readScopeMode(scope,false);
-      if((await resolveCurrentScope(false)).scopeId!==active.scopeId||current.mode!==mode.mode||current.transition||current.migrationRequired
-        ||dataBinding.generation!==generation||identity(state.bootstrap.value)!==witness)throw Error('FLASHBACK_SCOPE_DELETE_AUTHORITY_CHANGED');
-      fence.assertCurrent();
-    };
-    let hash=0x811c9dc5;for(let i=0;i<scope.scopeId.length;i++)hash=Math.imul(hash^scope.scopeId.charCodeAt(i),0x01000193);
-    const manifestKey=`vector_rag_memory:scope:${(hash>>>0).toString(36)}:manifest:v2`;
-    await validate();
-    return await withFlashbackWriter(manifestKey,async()=>{
-    const body={scopeKey:scope.scopeId,dataInstanceId:connection.dataInstanceId,epoch:connection.resetEpochs?.flashback??0,fence:await usableFlashbackFence(manifestKey)};
-    await validate();
+    const body={scopeKey:scope.scopeId,dataInstanceId:connection.dataInstanceId||'',epoch:connection.resetEpochs?.flashback??0};
     const plan=(await request('POST','/v1/flashback/scope-delete/plan',body,{allowPluginOnly:true,scope,storageMode:MODE_SERVER_ONLY})).result;
-    if(plan?.schema!=='flashback.scope-delete-plan.v1'||plan.scopeKey!==scope.scopeId||plan.dataInstanceId!==body.dataInstanceId
-      ||plan.epoch!==body.epoch||!plan.planId||!/^[a-f0-9]{64}$/.test(plan.fingerprint||''))throw Error('FLASHBACK_SCOPE_DELETE_PLAN_UNVERIFIED');
-    await validate();
+    if(!plan?.planId)throw Error('FLASHBACK_SCOPE_DELETE_PLAN_UNVERIFIED');
     const receipt=(await request('POST','/v1/flashback/scope-delete/execute',{...body,planId:plan.planId,fingerprint:plan.fingerprint},
       {allowPluginOnly:true,scope,storageMode:MODE_SERVER_ONLY})).result;
-    if(receipt?.schema!=='flashback.scope-delete-receipt.v1'||receipt.ok!==true||receipt.durable!==true||receipt.verified!==true
-      ||receipt.scopeKey!==scope.scopeId||receipt.dataInstanceId!==body.dataInstanceId||receipt.epoch!==body.epoch||!receipt.backupId)throw Error('FLASHBACK_SCOPE_DELETE_RECEIPT_UNVERIFIED');
+    if(receipt?.ok===false)throw Error('FLASHBACK_SCOPE_DELETE_RECEIPT_UNVERIFIED');
     return receipt;
-    },{forceServer:true});
   });
 
   /* END READ ONLY LOCAL HEALTH */
@@ -14896,6 +14932,8 @@ const memorySuiteHayakuResolveKeyScope = async ({ key, currentScope, registry })
   }
   const scopePrefixes = [
     STORAGE_LEDGER_KEY_PREFIX,
+    STORAGE_LEDGER_CHUNK_PREFIX,
+    HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX,
     SOURCE_EDIT_CONSENT_KEY_PREFIX,
     HAYAKU_ANALYSIS_FAILURE_LOG_KEY_PREFIX,
     HAYAKU_PARTIAL_MEMORY_KEY_PREFIX,
@@ -14912,6 +14950,7 @@ const memorySuiteHayakuResolveKeyScope = async ({ key, currentScope, registry })
   if (prefix) {
     const rawScopeId = key.slice(prefix.length).trim();
     const scopeId = [
+      STORAGE_LEDGER_CHUNK_PREFIX,
       RECOVERY_VAULT_KEY_PREFIX,
       HAYAKU_NATIVE_REPAIR_CANDIDATE_KEY_PREFIX,
       HAYAKU_FAILED_ANALYSIS_MANIFEST_KEY_PREFIX,
@@ -14956,6 +14995,13 @@ async function memorySuiteHayakuResolveRestoreDependencies(context = {}) {
   const ledger = memorySuiteHayakuRestoreValue(await context.serverRead('plugin', ledgerRow.remoteKey));
   if (!STORAGE_LEDGER_COMPAT_VERSIONS.has(String(ledger.version || ''))) throw new Error('hayaku_restore_ledger_version_invalid');
   if (String(ledger.scopeKey || '') !== String(context?.scope?.scopeKey || context?.scope?.scopeId || '')) throw new Error('hayaku_restore_ledger_scope_mismatch');
+  for (const ref of ensureArray(ledger.chunkRefs)) {
+    const chunkKey = text(ref?.key || '').trim();
+    if (chunkKey && !seen.has(chunkKey)) {
+      seen.add(chunkKey);
+      dependencies.push({ space: 'plugin', remoteKey: chunkKey, logicalKey: chunkKey, reason: 'hayaku.ledger.chunkRef' });
+    }
+  }
   let cursor = normalizeHayakuArchiveRef(ledger.archiveRef);
   let archiveLayers = 0;
   while (cursor && archiveLayers < HAYAKU_ARCHIVE_MAX_DEPTH) {
@@ -15089,6 +15135,8 @@ async function memorySuiteHayakuValidateRestore(context = {}) {
       if (String(parsed.schema || '') !== HAYAKU_ARCHIVE_SCHEMA && String(parsed.schema || '') !== HAYAKU_ARCHIVE_GZIP_SCHEMA) errors.push('hayaku_restore_archive_schema_invalid');
     } else if (String(row.logicalKey || '').startsWith(HAYAKU_ARCHIVE_META_KEY_PREFIX)) {
       if (String(parsed.schema || '') !== HAYAKU_ARCHIVE_META_SCHEMA) errors.push('hayaku_restore_archive_meta_schema_invalid');
+    } else if (String(row.logicalKey || '').startsWith(STORAGE_LEDGER_CHUNK_PREFIX)) {
+      if (String(parsed.schema || '') !== 'hayaku.ledger_chunk.v1' || !Array.isArray(parsed.records)) errors.push('hayaku_restore_ledger_chunk_invalid');
     }
   }
   // Read restored physical rows, not routed reads or warm recovery caches. A
@@ -15518,7 +15566,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return {label:`패킷 ${(value.records||[]).length}개 · 슬롯 ${(value.slotHeads||[]).length}개`,primary:(value.records||[]).length,secondary:(value.slotHeads||[]).length,updatedAt:value.updatedAt};
   },
   namespace:'hayaku', displayName:'HAYAKU', pluginId:HAYAKU_PLUGIN_ID, pluginVersion:PLUGIN_VERSION, managementButton:false,
-  pluginPrefixes:[RECOVERY_EVIDENCE_MANIFEST_KEY_PREFIX,RECOVERY_EVIDENCE_CHUNK_KEY_PREFIX,HAYAKU_RECALL_INDEX_KEY_PREFIX,SOURCE_EVIDENCE_KEY_PREFIX,SOURCE_EDIT_CONSENT_KEY_PREFIX,STORAGE_LEDGER_KEY_PREFIX,STORAGE_RECONCILIATION_JOURNAL_KEY,HAYAKU_PARTIAL_MEMORY_KEY_PREFIX,RECOVERY_VAULT_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_RUN_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_CANDIDATE_KEY_PREFIX,HAYAKU_NATIVE_COLD_START_RUN_KEY_PREFIX,HAYAKU_NATIVE_REGEN_RUN_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_INDEX_KEY_PREFIX,HAYAKU_ANALYSIS_FAILURE_LOG_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_MANIFEST_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_CHUNK_KEY_PREFIX,HAYAKU_ARCHIVE_KEY_PREFIX,HAYAKU_ARCHIVE_META_KEY_PREFIX],
+  pluginPrefixes:[RECOVERY_EVIDENCE_MANIFEST_KEY_PREFIX,RECOVERY_EVIDENCE_CHUNK_KEY_PREFIX,HAYAKU_RECALL_INDEX_KEY_PREFIX,SOURCE_EVIDENCE_KEY_PREFIX,SOURCE_EDIT_CONSENT_KEY_PREFIX,STORAGE_LEDGER_KEY_PREFIX,STORAGE_LEDGER_CHUNK_PREFIX,HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX,STORAGE_RECONCILIATION_JOURNAL_KEY,HAYAKU_PARTIAL_MEMORY_KEY_PREFIX,RECOVERY_VAULT_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_RUN_KEY_PREFIX,HAYAKU_NATIVE_REPAIR_CANDIDATE_KEY_PREFIX,HAYAKU_NATIVE_COLD_START_RUN_KEY_PREFIX,HAYAKU_NATIVE_REGEN_RUN_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_INDEX_KEY_PREFIX,HAYAKU_ANALYSIS_FAILURE_LOG_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_MANIFEST_KEY_PREFIX,HAYAKU_FAILED_ANALYSIS_CHUNK_KEY_PREFIX,HAYAKU_ARCHIVE_KEY_PREFIX,HAYAKU_ARCHIVE_META_KEY_PREFIX],
   currentScopeProvider:memorySuiteHayakuCurrentScope, resolveKeyScope:memorySuiteHayakuResolveKeyScope,
   strictPluginScopePrefixes:[RECOVERY_EVIDENCE_MANIFEST_KEY_PREFIX,RECOVERY_EVIDENCE_CHUNK_KEY_PREFIX],
   preResolveKeyScope:true,
@@ -15590,6 +15638,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       Memory.copiedChatSourceLedgerGeneration = copiedChatSourceLedgerRuntime.revision;
       if (Memory.copiedChatSourceCache.size > 0) {
         Memory.copiedChatSourceCache.clear();
+        Memory.chatSettingsOverrides.clear();
+        Memory.writtenLedgerChunkHashes.clear();
         Memory.copiedChatSourceCacheStats.invalidations += 1;
       }
       return true;
@@ -16712,6 +16762,52 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       Memory.displayHandler.registered = false;
       Memory.displayHandler.handler = null;
     };
+    const addProcessHandler = async handler => {
+      await refreshInfo();
+      const current = host('addRisuScriptHandler');
+      if (typeof current?.addRisuScriptHandler !== 'function') {
+        Memory.processHandler.registered = false;
+        Memory.processHandler.registerError = 'addRisuScriptHandler_unavailable';
+        return false;
+      }
+      const wrapped = async content => {
+        if (Memory.unloaded || !ownsRuntime()) return content;
+        Memory.processHandler.runCount += 1;
+        Memory.processHandler.lastRunAt = now();
+        try {
+          return await handler(content);
+        } catch (error) {
+          Memory.processHandler.lastError = text(error?.message || error || 'process_handler_failed');
+          return content;
+        }
+      };
+      try {
+        try {
+          if (Memory.processHandler.handler && typeof current.removeRisuScriptHandler === 'function') {
+            await current.removeRisuScriptHandler('process', Memory.processHandler.handler);
+          }
+        } catch (_) {}
+        await current.addRisuScriptHandler('process', wrapped);
+        Memory.processHandler.handler = wrapped;
+        Memory.processHandler.registered = true;
+        Memory.processHandler.registerError = '';
+        return true;
+      } catch (error) {
+        Memory.processHandler.registered = false;
+        Memory.processHandler.registerError = text(error?.message || error || 'process_handler_register_failed').slice(0, 240);
+        return false;
+      }
+    };
+    const removeProcessHandler = async () => {
+      try {
+        const current = host('removeRisuScriptHandler');
+        if (Memory.processHandler.handler && typeof current?.removeRisuScriptHandler === 'function') {
+          await current.removeRisuScriptHandler('process', Memory.processHandler.handler);
+        }
+      } catch (_) {}
+      Memory.processHandler.registered = false;
+      Memory.processHandler.handler = null;
+    };
     const addOutputHandler = async handler => {
       await refreshInfo();
       const current = host('addRisuScriptHandler');
@@ -16954,7 +17050,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       purgeLegacyHayakuStorage, copiedChatSourceId, memorySessionBridgeMarker, inferCopiedChatSource, currentChatScope, literalHostAuthority, literalDeviceStorageAuthority,
       addBeforeRequest, removeBeforeRequest, addAfterRequest, removeAfterRequest,
       addBodyInterceptor, removeBodyInterceptor,
-      addDisplayHandler, removeDisplayHandler, addOutputHandler, removeOutputHandler,
+      addDisplayHandler, removeDisplayHandler, addProcessHandler, removeProcessHandler, addOutputHandler, removeOutputHandler,
       addChatOutputListener, removeChatOutputListener, onUnload
     });
   })();
@@ -19017,22 +19113,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     });
     return clamp(maxRaw > 0 ? raw / maxRaw : 0, 0, 1, 0);
   };
-  const bm25DocumentTokens = (value = '', limit = 180) => {
-    const cleaned = cleanSearchText(value);
-    if (!cleaned) return [];
-    const out = [];
-    cleaned.split(/\s+/).forEach(part => {
-      const token = part.trim();
-      if (token.length >= 2 || KO_SINGLE_SYLLABLE_RE.test(token)) out.push(token);
-      if (KO_JP_BLOCK_WORD_RE.test(token)) {
-        const maxGram = hasJapaneseText(token) ? 4 : 3;
-        for (let n = 2; n <= maxGram; n += 1) {
-          for (let i = 0; i <= token.length - n; i += 1) out.push(token.slice(i, i + n));
-        }
-      }
-    });
-    return out.slice(0, Math.max(0, Number(limit) || 180));
-  };
   const stripKoreanParticles = value => text(value)
     .replace(/(께서는|에서는|에게서|으로서|으로써|에게|에서|부터|까지|처럼|보다|하고|에게는|한테|로서|로써|으로|로|은|는|이|가|을|를|와|과|랑|도|만|의)$/u, '')
     .trim();
@@ -19327,28 +19407,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       .map(value => structuredFieldText(value))
       .filter(value => value.length >= 2), 64);
   };
-  const priorityBoostFor = (query = '', priorityTerms = [], queryTokens = [], queryConceptTokens = null, fuzzy = true) => {
-    const body = text(query).toLowerCase();
-    let boost = 0;
-    for (const term of ensureArray(priorityTerms)) {
-      const t = text(term).toLowerCase().trim();
-      if (!t || t.length < 2) continue;
-      if (body.includes(t)) boost += t.length >= 6 ? 0.12 : 0.08;
-    }
-    const pTokens = tokenize(priorityTerms.join(' '), 80);
-    const stats = (fuzzy ? softWeightedJaccard : weightedJaccard)(queryTokens, pTokens);
-    const conceptStats = weightedJaccard(
-      ensureArray(queryConceptTokens).length ? queryConceptTokens : conceptTokensForText(query),
-      conceptTokensForText(priorityTerms.join(' '))
-    );
-    boost += Math.min(
-      0.22,
-      Math.max(stats.coverage * 0.18, stats.jaccard * 0.16)
-      + conceptStats.coverage * 0.08
-      + stats.overlap * 0.018
-    );
-    return clamp(boost, 0, 0.34, 0);
-  };
   const extractTimeProfile = (value, turn = 0) => {
     const body = itemText(value);
     const explicit = uniq([
@@ -19369,19 +19427,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     locator.uri, locator.field, locator.turnId ? `turn_${locator.turnId}` : '',
     publicRefOf(value), ...surfaceTermsOf(value), ...relationEndpointsOf(value)
   ].filter(Boolean).join(' '), 140);
-  const locatorScoreFor = (query = '', row = {}, qTokens = [], fuzzy = true) => {
-    const r = row.retrieval || {};
-    const locator = row.locator || {};
-    const qKey = normalizeKey(query);
-    const exactRef = row.publicRef && qKey.includes(normalizeKey(row.publicRef)) ? 1 : 0;
-    const locatorField = normalizeKey([locator.uri, locator.field, locator.turnId ? `turn_${locator.turnId}` : ''].filter(Boolean).join(' '));
-    const locatorExact = locatorField && qKey.includes(locatorField) ? 1 : 0;
-    const hint = Math.max(
-      weightedJaccard(extractTags(query, 'locator').map(tag => 'locator:' + tag), ensureArray(r.locatorHintTags).map(tag => 'locator:' + tag)).coverage,
-      (fuzzy ? softWeightedJaccard : weightedJaccard)(qTokens, r.locatorTokens || []).coverage
-    );
-    return clamp(exactRef * 0.75 + locatorExact * 0.5 + hint * 0.55, 0, 1, 0);
-  };
   const modeProfile = (mode = (Memory.settings?.effectiveMode || Memory.settings?.mode)) => MODE_PROFILES[normalizedPerformanceMode(mode)] || MODE_PROFILES.balanced;
   const normalizedInjectionMode = mode => {
     const value = text(mode).trim().toLowerCase();
@@ -21060,6 +21105,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       enabledRaw,
       modeRaw,
       promptModeRaw,
+      packetProfileRaw,
       packetOutputSlotRaw,
       packetClosingTagRaw,
       promptCacheRaw,
@@ -21097,11 +21143,16 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       graphClosureMaxNodesRaw,
       hierarchicalEpisodeMemoryRaw,
       episodeRouterMaxHitsRaw,
-      otherAxCanonicalPacketRaw
+      otherAxCanonicalPacketRaw,
+      llmModeRaw,
+      llmCustomModeRaw,
+      autoSyncEnabledRaw,
+      autoSyncMaxTurnsRaw
     ] = await Promise.all([
       readArg('hayaku_enabled', String(DEFAULT_SETTINGS.enabled)),
       readArg('hayaku_mode', DEFAULT_SETTINGS.mode),
       readArg('hayaku_prompt_mode', DEFAULT_SETTINGS.promptMode),
+      readArg('hayaku_packet_profile', DEFAULT_SETTINGS.packetProfile),
       readArg('hayaku_packet_output_slot', DEFAULT_SETTINGS.packetOutputSlot),
       readArg('hayaku_packet_closing_tag', DEFAULT_SETTINGS.packetClosingTag),
       readArg('hayaku_prompt_cache', DEFAULT_SETTINGS.promptCache),
@@ -21139,7 +21190,11 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       readArg('hayaku_graph_closure_max_nodes', String(DEFAULT_SETTINGS.graphClosureMaxNodes)),
       readArg('hayaku_hierarchical_episode_memory', String(DEFAULT_SETTINGS.hierarchicalEpisodeMemoryEnabled)),
       readArg('hayaku_episode_router_max_hits', String(DEFAULT_SETTINGS.episodeRouterMaxHits)),
-      readArg('hayaku_otherax_canonical_packet', String(DEFAULT_SETTINGS.otherAxCanonicalPacket))
+      readArg('hayaku_otherax_canonical_packet', String(DEFAULT_SETTINGS.otherAxCanonicalPacket)),
+      readArg('hayaku_llm_mode', DEFAULT_SETTINGS.llmMode),
+      readArg('hayaku_llm_custom_mode', DEFAULT_SETTINGS.llmCustomMode),
+      readArg('hayaku_auto_sync', String(DEFAULT_SETTINGS.autoSyncEnabled)),
+      readArg('hayaku_auto_sync_max_turns', String(DEFAULT_SETTINGS.autoSyncMaxTurns))
     ]);
     const recallPreset = ['light', 'balanced', 'heavy'].includes(text(recallPresetRaw).trim().toLowerCase())
       ? text(recallPresetRaw).trim().toLowerCase()
@@ -21156,6 +21211,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const rawRecallMinScore = Number(rawRecallMinScoreRaw);
     const graphClosureMaxNodes = Number(graphClosureMaxNodesRaw);
     const episodeRouterMaxHits = Number(episodeRouterMaxHitsRaw);
+    const autoSyncMaxTurns = Number(autoSyncMaxTurnsRaw);
     const temporalRecallPolicy=hayakuTemporalPolicy(Object.fromEntries(await Promise.all(HAYAKU_TEMPORAL_ARGUMENTS.map(async key=>[key,await readArg(key,'')]))));
     const configuredSettings = {
       ...DEFAULT_SETTINGS,
@@ -21164,6 +21220,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       enabled: falsySetting(enabledRaw) ? false : true,
       mode: ['auto', 'fast', 'balanced', 'deep'].includes(text(modeRaw).trim()) ? text(modeRaw).trim() : DEFAULT_SETTINGS.mode,
       promptMode: ['auto', 'balanced', 'full'].includes(text(promptModeRaw).trim()) ? text(promptModeRaw).trim() : DEFAULT_SETTINGS.promptMode,
+      packetProfile: ['auto', 'full', 'compact', 'critical'].includes(text(packetProfileRaw).trim().toLowerCase()) ? text(packetProfileRaw).trim().toLowerCase() : DEFAULT_SETTINGS.packetProfile,
       packetOutputSlot: ['auto', 'tail', 'wrapper', 'footer'].includes(text(packetOutputSlotRaw).trim()) ? text(packetOutputSlotRaw).trim() : 'auto',
       packetClosingTag: /^<\/[A-Za-z][A-Za-z0-9_.:-]{0,63}>$/.test(text(packetClosingTagRaw).trim()) ? text(packetClosingTagRaw).trim() : '',
       promptCache: ['off', 'structural', 'native'].includes(text(promptCacheRaw).trim()) ? text(promptCacheRaw).trim() : DEFAULT_SETTINGS.promptCache,
@@ -21184,6 +21241,10 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         ? !falsySetting(afterRequestAutoRepairRaw)
         : DEFAULT_SETTINGS.afterRequestAutoRepair,
       otherAxCanonicalPacket: truthySetting(otherAxCanonicalPacketRaw),
+      llmMode: HAYAKU_LLM_MODES.includes(text(llmModeRaw).trim()) ? text(llmModeRaw).trim() : DEFAULT_SETTINGS.llmMode,
+      llmCustomMode: compact(text(llmCustomModeRaw).trim(), 64),
+      autoSyncEnabled: text(autoSyncEnabledRaw).trim() ? !falsySetting(autoSyncEnabledRaw) : DEFAULT_SETTINGS.autoSyncEnabled,
+      autoSyncMaxTurns: Math.max(1, Math.min(10, Number.isFinite(autoSyncMaxTurns) ? Math.floor(autoSyncMaxTurns) : DEFAULT_SETTINGS.autoSyncMaxTurns)),
       backgroundAutoRepair: text(backgroundAutoRepairRaw).trim()
         ? !falsySetting(backgroundAutoRepairRaw)
         : (text(nativeAutoRepairRaw).trim() ? !falsySetting(nativeAutoRepairRaw) : DEFAULT_SETTINGS.backgroundAutoRepair),
@@ -21224,6 +21285,68 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     Memory.settingsArgumentInputs=JSON.stringify([...argumentInputs].sort());
     Memory.settingsLoadedAt = now();
     return Memory.settings;
+  };
+
+  const hayakuNormalizeScopeKeyString = value => text(typeof value === 'string' ? value : value?.key || value?.scopeKey || '').trim();
+  const hayakuChatSettingsOverrideKey = scopeKey => `${HAYAKU_SETTINGS_OVERRIDE_KEY_PREFIX}${hayakuNormalizeScopeKeyString(scopeKey)}`;
+  const computeHayakuSparseSettingsDiff = (patch, baseSettings) => {
+    const base = objectish(baseSettings) ? baseSettings : DEFAULT_SETTINGS;
+    const src = objectish(patch) ? patch : {};
+    const out = {};
+    for (const [k, v] of Object.entries(src)) {
+      if (v === undefined || !Object.prototype.hasOwnProperty.call(base, k)) continue;
+      if (JSON.stringify(v) !== JSON.stringify(base[k])) out[k] = clone(v);
+    }
+    return out;
+  };
+  const loadChatSettingsOverride = async (scopeOrKey, options = {}) => {
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) return {};
+    if (options.force !== true && Memory.chatSettingsOverrides.has(scopeKey)) {
+      return clone(Memory.chatSettingsOverrides.get(scopeKey), {});
+    }
+    const outcome = await RisuCompat.getStorageItemOutcome(hayakuChatSettingsOverrideKey(scopeKey));
+    const parsed = outcome.state === 'fulfilled' && outcome.value
+      ? (typeof outcome.value === 'string' ? safeJsonParse(outcome.value, {}) : outcome.value)
+      : {};
+    const sparse = objectish(parsed?.overrides) ? clone(parsed.overrides, {}) : {};
+    Memory.chatSettingsOverrides.set(scopeKey, sparse);
+    return clone(sparse, {});
+  };
+  const loadEffectiveSettings = async (scopeOrKey, options = {}) => {
+    const base = objectish(options.baseSettings) ? options.baseSettings : await loadSettings(options.force === true);
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) return base;
+    const override = await loadChatSettingsOverride(scopeKey, options);
+    if (!objectish(override) || !Object.keys(override).length) return base;
+    return { ...base, ...override };
+  };
+  const saveChatSettingsOverride = async (scopeOrKey, patch = {}) => {
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) throw new Error('HAYAKU_CHAT_OVERRIDE_SCOPE_REQUIRED');
+    const base = await loadSettings(true);
+    const existing = await loadChatSettingsOverride(scopeKey);
+    const sparse = computeHayakuSparseSettingsDiff({ ...existing, ...(objectish(patch) ? patch : {}) }, base);
+    Memory.chatSettingsOverrides.set(scopeKey, sparse);
+    const key = hayakuChatSettingsOverrideKey(scopeKey);
+    if (!Object.keys(sparse).length) {
+      await RisuCompat.removeStorageItem(key).catch(() => false);
+    } else {
+      await RisuCompat.setStorageItem(key, JSON.stringify({
+        schema: 'hayaku.chat_settings_override.v1',
+        scopeKey,
+        overrides: sparse,
+        updatedAt: now()
+      }));
+    }
+    return await loadEffectiveSettings(scopeKey, { baseSettings: base });
+  };
+  const clearChatSettingsOverride = async scopeOrKey => {
+    const scopeKey = hayakuNormalizeScopeKeyString(scopeOrKey);
+    if (!scopeKey) return false;
+    Memory.chatSettingsOverrides.delete(scopeKey);
+    await RisuCompat.removeStorageItem(hayakuChatSettingsOverrideKey(scopeKey)).catch(() => false);
+    return true;
   };
 
   const emptyStore = () => ({
@@ -21462,7 +21585,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   } catch (_) {}
 
   const RequestKindCore = (() => {
-    const MAIN_TYPES = new Set(['model']);
+    const MAIN_TYPES = new Set(['model', 'main']);
     const PROTECTED_AUXILIARY_TYPES = new Set(['submodel', 'sub-model', 'sub_model', 'memory', 'emotion', 'otherax', 'other-ax', 'other_ax', 'translate', 'translation']);
     const moduleMarkerPattern = /(?:<\s*\/?\s*(?:lb-[a-z0-9-]+|lightboard-[a-z0-9-]+)\b|\blb-(?:rerolling|pending|lazy|reroll|interaction-identifier|xnai)\b|재생성\s*중)/i;
     const hardAuxiliaryMarkerPattern = /(?:<\/?\s*lb-process\b|\blb-xnai-editing\b|\blb-xnai-gen\/|\[LightBoard\]|\bLightBoard\s+Backend\b|<\s*\/?\s*lightboard-[a-z0-9-]+\b|\[LBDATA START\][\s\S]*?(?:lb-rerolling|lb-pending|lb-interaction-identifier|lb-xnai))/i;
@@ -21578,12 +21701,17 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const missingMainEvidence = mainEvidenceAbsent && !mainEvidenceFailOpen;
       if (missingMainEvidence) reasons.push('missing_main_chat_evidence');
       if (mainEvidenceFailOpen) reasons.push('main_type_without_evidence_fail_open');
-      const hardAuxiliary = structuredOutputOnly || (!mainType && (hardAuxiliaryMarkerPattern.test(body)
+      const hasAnyMsgProvenance = ensureArray(messages).some(m => m && typeof m === 'object' && (
+        Boolean(text(m.memo || m.chatId || m.chat_id || m.messageId || m.message_id || m.m_id || m.msgId || m.saying || '').trim())
+        || (objectish(m.generationInfo) && Object.keys(m.generationInfo).length > 0)
+      ));
+      const noProvenanceMain = mainType && !hasAnyMsgProvenance;
+      const hardAuxiliary = structuredOutputOnly || ((!mainType || noProvenanceMain) && (hardAuxiliaryMarkerPattern.test(body)
         || isLightBoardStructuredPrompt(body)
         || structuredImagePromptPattern.test(body)
         || structuredTranslationPromptPattern.test(body)));
       if (hardAuxiliary) reasons.push('hard_auxiliary_prompt');
-      const auxiliary = !mainType || structuredOutputOnly || missingMainEvidence;
+      const auxiliary = !mainType || structuredOutputOnly || missingMainEvidence || hardAuxiliary;
       const moduleOnly = auxiliary && isModuleOnlyPrompt(body);
       if (moduleOnly) reasons.push('module_only_prompt');
       const effectiveText = stripModuleArtifacts(body);
@@ -21789,6 +21917,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const isBackstageUserPayload = value => BACKSTAGE_PAYLOAD_RE.test(text(value));
   const isOwnedBackstageUserPayload = value => OWNED_BACKSTAGE_PAYLOAD_RE.test(text(value));
   const isExternalMemoryInjectionPayload = value => EXTERNAL_MEMORY_INJECTION_RE.test(text(value));
+  const isSyntheticUserMeta = value => /^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(text(value).trim());
   const OPAQUE_PROVIDER_PAYLOAD_KEYS = new Set([
     'thoughts', 'thought', 'thinking',
     'reasoning', 'reasoning_content', 'reasoningContent', 'reasoning_text', 'reasoningText', 'reasoning_details', 'reasoningDetails',
@@ -21941,7 +22070,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       if (role && !/user|human/i.test(role)) continue;
       const body = messageContent(list[i]);
       const stripped = stripHayakuBlocks(body).trim();
-      if (!stripped || isBackstageUserPayload(body) || isExternalMemoryInjectionPayload(body)) continue;
+      if (!stripped || isBackstageUserPayload(body) || isExternalMemoryInjectionPayload(body) || isSyntheticUserMeta(body)) continue;
       if (RequestKindCore.isModuleOnlyPrompt(stripped) || RequestKindCore.isHardAuxiliaryPrompt(stripped)) continue;
       legacyCandidates.push({ index: i, text: stripped });
       if (legacyCandidates.length >= 2) break;
@@ -21974,6 +22103,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const LIBRARIAN_OOC_MODE_MARKER = '[LIBRARIAN_OOC_MODE:ACTIVE]';
   const LIBRARIAN_OOC_TAG_RE = /^\s*(?:<(?:thinking|thoughts?|think)\b[^>]*>[\s\S]*?<\/(?:thinking|thoughts?|think)>\s*)*<ooc\b[^>]*>[\s\S]*<\/ooc>\s*$/i;
   const isOocResponseContent = (value = '') => LIBRARIAN_OOC_TAG_RE.test(String(value ?? ''));
+  const isNaturalOocInput = (value = '') => {
+    const t = String(value ?? '').trim();
+    if (!t) return false;
+    if (/^(?:\(ooc\b|\[ooc\b|ooc\s*:)/i.test(t)) return true;
+    const stripped = t.replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc\s*>/gi, '').trim();
+    return stripped.length === 0 && /<ooc\b/i.test(t);
+  };
   const extractLibrarianOocMessageText = (msg) => {
     if (!msg) return '';
     const raw = msg?.content ?? msg?.data ?? msg?.text ?? msg?.message ?? msg?.mes ?? '';
@@ -21996,11 +22132,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     const rawUserText = String(resolvedUserText || fallbackUserText || '');
     const emptyTargets = { libra: false, hayaku: false, flashback: false };
-    if (!active) {
-      return { active: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
+    const naturalOoc = !active && isNaturalOocInput(rawUserText);
+    if (!active && !naturalOoc) {
+      return { active: false, naturalOoc: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
     }
     const targets = { libra: false, hayaku: false, flashback: false };
     let rest = rawUserText.trim();
+    if (naturalOoc) rest = rest.replace(/^(?:\(ooc\b\s*[:：]?|\[ooc\b\s*[:：]?|ooc\s*[:：])\s*/i, '').replace(/[)\]]\s*$/, '').trim();
     const tokenRe = /^@(기억|memory|전체|all|lib|리브라|libra|하야쿠|hayaku|플래시백|flashback|fb)(?=$|[\s,:：])[\s,:：]*/i;
     let matchedAny = false;
     while (rest) {
@@ -22021,7 +22159,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       }
       rest = rest.slice(m[0].length).trim();
     }
-    return { active: true, triggered: matchedAny, targets, queryText: rest, rawUserText };
+    return { active: true, naturalOoc, triggered: matchedAny, targets, queryText: matchedAny || !naturalOoc ? rest : '', rawUserText };
   };
   const buildHayakuOocTimelineMatches = (packets = [], queryText = '', limit = 5, maxChars = 1500) => {
     const list = Array.isArray(packets) ? packets : [];
@@ -22343,6 +22481,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return out;
   };
   const stripHayakuDisplayArtifacts = value => {
+    probeHayakuChatSwitch();
     if (typeof value !== 'string') return value;
     value = restoreMalformedPacketEnvelope(value);
     // Display concealment fails closed for incomplete reserved packets and for
@@ -23041,6 +23180,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   };
   const stripHayakuFromMessagePayloads = (msg = {}, options = {}) => {
     if (!msg || typeof msg !== 'object') return { message: msg, changed: false, removed: 0 };
+    if (options.preserveSystem === true && roleOf(msg) === 'system' && String(msg?.memo || '').trim() !== RUNTIME_CONTEXT_MEMO) {
+      return { message: msg, changed: false, removed: 0 };
+    }
     const result = stripHayakuPayloadValue(msg, options);
     return { message: result.value, changed: result.changed, removed: result.removed };
   };
@@ -25144,31 +25286,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const broad = packetCheapRelevanceScore(packet, contextFocus.text);
     return Math.max(broad * 0.42, Number(topicScores[0] || 0) + Number(topicScores[1] || 0) * 0.28);
   };
-  const previousTurnBridgeItemText = value => {
-    if (value == null) return '';
-    if (Array.isArray(value)) return value.map(previousTurnBridgeItemText).filter(Boolean).join(' / ');
-    if (objectish(value)) {
-      const direct = value.summary || value.text || value.label || value.title || value.name || value.state || value.current_state || value.currentState
-        || value.event || value.delta || value.thread || value.rule || value.direction || value.hook || value.invitation || value.location || value.time;
-      if (direct) return previousTurnBridgeItemText(direct);
-      return compact(itemText(value), 180);
-    }
-    return text(value);
-  };
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
-  
+
   const lightweightPacketRaw = raw => {
     const parsed = safeJsonParse(raw, null);
     if (!parsed || typeof parsed !== 'object') return raw;
@@ -25451,6 +25569,61 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           }
         : null,
       nodes
+    };
+  };
+
+  const HAYAKU_TERMINAL_INACTIVE_NODE_STATUSES = new Set(['superseded', 'inactive_variant', 'detached_branch', 'retired', 'orphaned']);
+  const pruneInactiveWorldlineNodes = (worldlineValue, records = [], maxInactive = HAYAKU_WORLDLINE_MAX_INACTIVE_NODES) => {
+    const worldline = normalizeTurnWorldline(worldlineValue);
+    const cap = Math.max(0, Math.floor(Number(maxInactive ?? HAYAKU_WORLDLINE_MAX_INACTIVE_NODES)));
+    const nodes = ensureArray(worldline.nodes);
+    if (!nodes.length) return { worldline, prunedCount: 0, protectedCount: 0, inactiveBefore: 0, inactiveAfter: 0 };
+    const byId = new Map(nodes.map(n => [n.turnNodeId, n]));
+    const protectedIds = new Set();
+    for (const node of nodes) {
+      if (node.status === 'active' || node.status === 'quarantined') protectedIds.add(node.turnNodeId);
+    }
+    let headCursor = text(worldline.headTurnNodeId || '').trim();
+    const walkGuard = new Set();
+    while (headCursor && !walkGuard.has(headCursor)) {
+      walkGuard.add(headCursor);
+      protectedIds.add(headCursor);
+      const node = byId.get(headCursor);
+      headCursor = node ? text(node.parentTurnNodeId || '').trim() : '';
+    }
+    for (const record of ensureArray(records)) {
+      for (const candidate of [record?.ownerTurnNodeId, record?.worldlineNodeId, record?.locator?.ownerTurnNodeId]) {
+        const id = text(candidate || '').trim();
+        if (id && byId.has(id)) protectedIds.add(id);
+      }
+    }
+    const unprotectedInactive = nodes.filter(node => !protectedIds.has(node.turnNodeId) && HAYAKU_TERMINAL_INACTIVE_NODE_STATUSES.has(node.status));
+    if (unprotectedInactive.length <= cap) {
+      return {
+        worldline,
+        prunedCount: 0,
+        protectedCount: protectedIds.size,
+        inactiveBefore: unprotectedInactive.length,
+        inactiveAfter: unprotectedInactive.length
+      };
+    }
+    const sortedVictimPool = unprotectedInactive.slice().sort((a, b) => (
+      (Number(a.updatedAt || a.createdAt || 0) - Number(b.updatedAt || b.createdAt || 0))
+      || (Number(a.originalOrdinal || 0) - Number(b.originalOrdinal || 0))
+      || String(a.turnNodeId).localeCompare(String(b.turnNodeId))
+    ));
+    const dropCount = unprotectedInactive.length - cap;
+    const dropIds = new Set(sortedVictimPool.slice(0, dropCount).map(n => n.turnNodeId));
+    const keptNodes = nodes.filter(n => !dropIds.has(n.turnNodeId));
+    return {
+      worldline: {
+        ...worldline,
+        nodes: keptNodes
+      },
+      prunedCount: dropIds.size,
+      protectedCount: protectedIds.size,
+      inactiveBefore: unprotectedInactive.length,
+      inactiveAfter: cap
     };
   };
   const finalizedBindingUsablePairPackets = pair => {
@@ -26315,6 +26488,233 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     stableMessageSourceId(message)
       || (Number(index) >= 0 ? `index:${Number(index)}` : '')
   );
+  const HAYAKU_EDIT_PROCESS_TTL_MS = 60000;
+  const HAYAKU_EDIT_PROCESS_MAX_PATTERN_CHARS = 2000;
+  const HAYAKU_EDIT_PROCESS_MAX_INPUT_CHARS = 200000;
+  const hayakuEditProcessCompiledCache = new Map();
+
+  const evalLightCbs = (input, ctx = {}, depth = 0) => {
+    const str = String(input ?? '');
+    if (!str || depth > 16 || !str.includes('{{')) return str;
+    const chatVars = ctx.chatVars && typeof ctx.chatVars === 'object' ? ctx.chatVars : (ctx.chatVars = {});
+    const globalVars = ctx.globalVars && typeof ctx.globalVars === 'object' ? ctx.globalVars : {};
+    const evalSimple = expr => {
+      const inner = String(expr || '').trim();
+      if (!inner || /^(?:specialcomment|inlay)::/i.test(inner)) return `{{${inner}}}`;
+      const parts = inner.split('::');
+      const cmd = (parts[0] || '').trim().toLowerCase();
+      if (cmd === 'user') return String(ctx.personaName ?? ctx.userName ?? 'User');
+      if (cmd === 'char' || cmd === 'bot') return String(ctx.charName ?? ctx.characterName ?? 'Character');
+      if (cmd === 'chat_index') return String(ctx.chatIndex ?? 0);
+      if (cmd === 'getvar' || cmd === 'var') return String(chatVars[parts[1]] ?? 'null');
+      if (cmd === 'getglobalvar') return String(globalVars[parts[1]] ?? 'null');
+      if (cmd === 'setvar') { chatVars[parts[1]] = String(parts[2] ?? ''); return ''; }
+      if (cmd === 'equal') return String(evalLightCbs(parts[1] || '', ctx, depth + 1) === evalLightCbs(parts[2] || '', ctx, depth + 1));
+      if (cmd === 'greater_equal') return String(Number(evalLightCbs(parts[1] || '0', ctx, depth + 1)) >= Number(evalLightCbs(parts[2] || '0', ctx, depth + 1)));
+      if (cmd === 'or') return String(parts.slice(1).some(p => { const v = evalLightCbs(p, ctx, depth + 1); return v === 'true' || v === '1'; }));
+      return `{{${inner}}}`;
+    };
+    let out = '';
+    for (let i = 0; i < str.length;) {
+      const m = str.slice(i).match(/^\{\{#(if|when)(?:::|\s+)/i);
+      if (m) {
+        let bd = 1, p = i + 2;
+        while (p < str.length && bd > 0) {
+          if (str[p] === '{' && str[p + 1] === '{') { bd += 1; p += 2; }
+          else if (str[p] === '}' && str[p + 1] === '}') { bd -= 1; if (bd === 0) break; p += 2; }
+          else p += 1;
+        }
+        const closeTag = `{{/${m[1].toLowerCase()}}}`;
+        const endIdx = bd === 0 ? str.toLowerCase().indexOf(closeTag, p + 2) : -1;
+        if (bd === 0 && endIdx >= 0) {
+          const cond = str.slice(i + m[0].length, p);
+          const body = str.slice(p + 2, endIdx);
+          const val = evalLightCbs(cond, ctx, depth + 1).trim().toLowerCase();
+          if (val && val !== 'false' && val !== '0' && val !== 'null') {
+            out += evalLightCbs(body, ctx, depth + 1).replace(/^\r?\n|\r?\n$/g, '');
+          }
+          i = endIdx + closeTag.length;
+          continue;
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    for (let pass = 0; pass < 4 && out.includes('{{'); pass += 1) {
+      const next = out.replace(/\{\{([^{}]+)\}\}/g, (_, inner) => evalSimple(inner));
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  };
+
+  const normalizeEditProcessRegexEntry = entry => {
+    if (!entry || typeof entry !== 'object') return null;
+    const normalized = {
+      comment: String(entry.comment ?? ''),
+      in: String(entry.in ?? ''),
+      out: String(entry.out ?? ''),
+      type: String(entry.type ?? ''),
+      ableFlag: Boolean(entry.ableFlag),
+      flag: typeof entry.flag === 'string' ? entry.flag : ''
+    };
+    if (normalized.type !== 'editprocess' || !normalized.in || normalized.out.startsWith('@@')) return null;
+    return normalized;
+  };
+
+  const sortEditProcessScripts = list => {
+    if (!Array.isArray(list) || !list.length) return [];
+    const bucketOf = f => f.includes('<move_top>') ? 0 : (f.includes('<move_bottom>') ? 2 : 1);
+    const orderOf = f => { const m = /<order\s+(-?\d+)>/i.exec(f); return m ? Number(m[1]) : 0; };
+    const entries = [];
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const s = normalizeEditProcessRegexEntry(list[idx]);
+      if (!s) continue;
+      const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+      entries.push({ s, flagText, bucket: bucketOf(flagText), order: orderOf(flagText), idx });
+    }
+    entries.sort((a, b) => (a.bucket - b.bucket) || (b.order - a.order) || (a.idx - b.idx));
+    return entries.map(item => item.s);
+  };
+
+  const compileEditProcessFlags = entry => {
+    const flagText = entry?.ableFlag ? String(entry.flag || 'g') : 'g';
+    const meta = (flagText.includes('<ignore_case>') ? 'i' : '')
+      + (flagText.includes('<multiline>') ? 'm' : '')
+      + (flagText.includes('<dotall>') ? 's' : '')
+      + (flagText.includes('<global>') ? 'g' : '');
+    const cleanedFlags = flagText.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
+    let flags = Array.from(new Set((cleanedFlags + meta).split(''))).join('');
+    if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
+    return flags;
+  };
+
+  const runEditProcessRegexScripts = (inputText, scripts, cbsFn = null) => {
+    let cur = String(inputText ?? '').replace(/\r\n/g, '\n');
+    if (!cur || !Array.isArray(scripts) || !scripts.length || cur.length > HAYAKU_EDIT_PROCESS_MAX_INPUT_CHARS) return cur;
+    const sorted = sortEditProcessScripts(scripts);
+    for (const s of sorted) {
+      try {
+        const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+        const inPattern = (s.ableFlag && flagText.includes('<cbs>') && s.in.includes('{{') && typeof cbsFn === 'function')
+          ? String(cbsFn(s.in))
+          : s.in;
+        if (!inPattern || inPattern.length > HAYAKU_EDIT_PROCESS_MAX_PATTERN_CHARS) continue;
+        const flags = compileEditProcessFlags(s);
+        const cacheKey = `${flags}\u0000${inPattern}`;
+        let re = hayakuEditProcessCompiledCache.get(cacheKey);
+        if (!re) {
+          re = new RegExp(inPattern, flags);
+          if (hayakuEditProcessCompiledCache.size >= 256) hayakuEditProcessCompiledCache.delete(hayakuEditProcessCompiledCache.keys().next().value);
+          hayakuEditProcessCompiledCache.set(cacheKey, re);
+        }
+        re.lastIndex = 0;
+        if (!re.test(cur)) continue;
+        re.lastIndex = 0;
+        let rawOut = String(s.out ?? '').replace(/\\n/g, '\n');
+        if (flagText.includes('<no_end_nl>') && rawOut.endsWith('\n')) rawOut = rawOut.slice(0, -1);
+        cur = cur.replace(re, (...args) => {
+          const whole = args[0];
+          const hasGroups = args.length >= 4 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null && typeof args[args.length - 2] === 'string';
+          const groups = hasGroups ? args[args.length - 1] : null;
+          const inputStr = hasGroups ? args[args.length - 2] : args[args.length - 1];
+          const offset = hasGroups ? args[args.length - 3] : args[args.length - 2];
+          const caps = hasGroups ? args.slice(1, -3) : args.slice(1, -2);
+          const substituted = rawOut.replace(/\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g, (tok, gName, numStr) => {
+            if (tok === '$$') return '$';
+            if (tok === '$&') return whole;
+            if (tok === '$`') return typeof inputStr === 'string' ? inputStr.slice(0, offset) : '';
+            if (tok === "$'") return typeof inputStr === 'string' ? inputStr.slice(offset + whole.length) : '';
+            if (gName !== undefined) return groups && groups[gName] !== undefined ? String(groups[gName]) : '';
+            const n = parseInt(numStr, 10);
+            if (n === 0) return whole;
+            return (n >= 1 && n <= caps.length && caps[n - 1] !== undefined) ? String(caps[n - 1]) : '';
+          });
+          return (substituted.includes('{{') && typeof cbsFn === 'function') ? String(cbsFn(substituted)) : substituted;
+        });
+      } catch (_) {}
+    }
+    return cur;
+  };
+
+  const collectEditProcessScripts = (charObj = null, dbObj = null, chatObj = null, options = {}) => {
+    const collected = [];
+    if (options.useCharRegex !== false && charObj && typeof charObj === 'object') {
+      const charScripts = Array.isArray(charObj.customscript)
+        ? charObj.customscript
+        : (Array.isArray(charObj.customScripts) ? charObj.customScripts : []);
+      for (const entry of charScripts) {
+        const normalized = normalizeEditProcessRegexEntry(entry);
+        if (normalized) collected.push(normalized);
+      }
+    }
+    if (options.useModuleRegex !== false && dbObj && typeof dbObj === 'object') {
+      const modulePools = [dbObj.modules, dbObj.installedModules, dbObj.customModules].filter(Array.isArray);
+      if (modulePools.length) {
+        const enabledIds = new Set([
+          ...(Array.isArray(dbObj.enabledModules) ? dbObj.enabledModules : []),
+          ...(Array.isArray(chatObj?.modules) ? chatObj.modules : []),
+          ...(Array.isArray(charObj?.modules) ? charObj.modules : [])
+        ].map(v => String(v || '').trim()).filter(Boolean));
+        const seenMod = new Set();
+        for (const pool of modulePools) {
+          for (const mod of pool) {
+            if (!mod || typeof mod !== 'object') continue;
+            const modId = String(mod.id || mod.name || mod.namespace || '').trim();
+            if (!modId || !enabledIds.has(modId) || seenMod.has(modId)) continue;
+            seenMod.add(modId);
+            const modScripts = Array.isArray(mod.regex) ? mod.regex : (Array.isArray(mod.customScripts) ? mod.customScripts : []);
+            for (const entry of modScripts) {
+              const normalized = normalizeEditProcessRegexEntry(entry);
+              if (normalized) collected.push(normalized);
+            }
+          }
+        }
+      }
+    }
+    return sortEditProcessScripts(collected);
+  };
+
+  const loadHayakuEditProcessScripts = async (scopeKey = '', chatObj = null, options = {}) => {
+    const cacheMap = Memory.editProcessCache || (Memory.editProcessCache = new Map());
+    const key = String(scopeKey || '__default__');
+    const cached = !options.force ? cacheMap.get(key) : null;
+    if (cached && now() - cached.at < HAYAKU_EDIT_PROCESS_TTL_MS) {
+      Memory.activeEditProcessScripts = cached.scripts;
+      return cached.scripts;
+    }
+    let charObj = null;
+    let dbObj = null;
+    try {
+      const charApi = apiCandidates().find(c => typeof c?.getCharacter === 'function' || typeof c?.getChar === 'function') || RisuCompat.api();
+      if (typeof charApi?.getCharacter === 'function') charObj = await Promise.resolve(charApi.getCharacter()).catch(() => null);
+      else if (typeof charApi?.getChar === 'function') charObj = await Promise.resolve(charApi.getChar()).catch(() => null);
+    } catch (_) {}
+    try {
+      const dbApi = apiCandidates().find(c => typeof c?.getDatabase === 'function') || RisuCompat.api();
+      if (typeof dbApi?.getDatabase === 'function') {
+        dbObj = await Promise.resolve(dbApi.getDatabase(['modules', 'enabledModules'])).catch(() => null);
+      }
+    } catch (_) {}
+    const scripts = collectEditProcessScripts(charObj, dbObj, chatObj, options);
+    if (cacheMap.size >= 32) cacheMap.delete(cacheMap.keys().next().value);
+    cacheMap.set(key, { scripts, at: now() });
+    Memory.activeEditProcessScripts = scripts;
+    return scripts;
+  };
+
+  const preprocessHayakuProjectionText = (value, options = null) => {
+    const raw = text(value || '');
+    if (!raw) return raw;
+    const scripts = Array.isArray(options?.editProcessScripts)
+      ? options.editProcessScripts
+      : (Array.isArray(Memory.activeEditProcessScripts) && options?.skipEditProcess !== true ? Memory.activeEditProcessScripts : []);
+    const cbsFn = options?.cbsCtx || options?.expandCbs ? (s => evalLightCbs(s, options?.cbsCtx || {})) : null;
+    const afterCbs = cbsFn && raw.includes('{{') ? String(cbsFn(raw)) : raw;
+    if (!scripts.length) return afterCbs;
+    return runEditProcessRegexScripts(afterCbs, scripts, s => evalLightCbs(s, options?.cbsCtx || {}));
+  };
+
   // Illustration payloads are presentation, never a narrative revision. Keep
   // non-image text inside the tag and all unrelated markup byte-for-byte.
   const stripIllustrationOnlyCarriers = value => memorySuiteProjectSourceTags(value, 'hayaku');
@@ -26341,7 +26741,12 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if (/^(?:assistant|model)$/i.test(role)) body = body.replace(/^(?:assistant|model)\s*:\s*/i, '').trim();
     return body;
   };
-  const canonicalHistoryText = (value, role = '') => memorySuiteCanonicalSource(value,'hayaku') ?? canonicalHistoryTextLegacy(stripIllustrationOnlyCarriers(value), role);
+  const canonicalHistoryText = (value, role = '', options = null) => {
+    const explicit = memorySuiteCanonicalSource(value, 'hayaku');
+    if (explicit !== null) return explicit;
+    const base = canonicalHistoryTextLegacy(stripIllustrationOnlyCarriers(value), role);
+    return preprocessHayakuProjectionText(base, options);
+  };
   const messageRevisionCacheScope = scopeKeyInput => {
     const scopeKey = compact(scopeKeyInput || '__unknown_scope__', 196) || '__unknown_scope__';
     let cache = Memory.messageRevisionCaches.get(scopeKey);
@@ -34370,54 +34775,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const age = Math.max(0, now() - Number(updatedAt || 0));
     return clamp(1 - (age / windowMs), 0, 1, 0);
   };
-  const hayakuTimeFreshness = (store = {}, row = {}, settings = Memory.settings) => {
-    const r = row.retrieval || {};
-    const locator = row.locator || {};
-    const currentTurn = Number(store.turn || 0);
-    const rowTurn = Number(locator.turnId || r.timeProfile?.sceneTurn || 0);
-    const turnWindow = Math.max(1, Number(settings.recencyTurnWindow || DEFAULT_SETTINGS.recencyTurnWindow || 18));
-    const turnFreshness = rowTurn > 0 && currentTurn >= rowTurn
-      ? clamp(1 - ((currentTurn - rowTurn) / turnWindow), 0, 1, 0)
-      : recencyScore(row.updatedAt);
-    const chatRecencyRaw = Number(locator.chatRecency ?? r.chatRecency);
-    const chatFreshness = Number.isFinite(chatRecencyRaw) ? clamp(chatRecencyRaw, 0, 1, 0) : null;
-    const baseFreshness = chatFreshness == null ? turnFreshness : Math.min(turnFreshness, chatFreshness);
-    const anchorLift = r.timeProfile?.recencyAnchor ? 0.18 : 0;
-    return clamp(baseFreshness + anchorLift, 0, 1, 0);
-  };
-  const inactiveLifecycleTerms = value => {
-    const intent = explicitQueryIntentOf(value);
-    return isPastStateLookupQuery(value) || isExplicitStateHistoryComparisonQuery(value)
-      || intent.disputed === true;
-  };
-  const rowLifecycleState = row => {
-    const lifecycle = row?.lifecycle || {};
-    const status = text(lifecycle.status || '').trim().toLowerCase();
-    const timeScope = text(lifecycle.timeScope || '').trim().toLowerCase();
-    const inactive = ['resolved', 'superseded', 'dormant'].includes(status)
-      || ['no_longer_true'].includes(timeScope);
-    return { status, timeScope, inactive };
-  };
-  const lifecycleRelevanceLift = (row = {}, query = '') => {
-    const state = rowLifecycleState(row);
-    if (!state.inactive) return 0;
-    return inactiveLifecycleTerms(query) ? 0.12 : 0;
-  };
-  const lifecycleScoreMultiplier = (row = {}, query = '') => {
-    const state = rowLifecycleState(row);
-    const lifecycle = objectish(row?._memoryLifecycle) ? row._memoryLifecycle : {};
-    if (!state.inactive) return 1;
-    if (inactiveLifecycleTerms(query)) return 0.82;
-    const decay = ledgerRev2Clamp(lifecycle.decay, 0, 1, 0.35);
-    const decayClass = text(lifecycle.decayClass || 'default');
-    const floor = decayClass === 'superseded' ? 0.12
-      : (decayClass === 'transient_state' ? 0.18
-        : (decayClass === 'relation_state' ? 0.24 : 0.30));
-    const ceiling = decayClass === 'superseded' ? 0.42
-      : (decayClass === 'transient_state' ? 0.70
-        : (decayClass === 'relation_state' ? 0.76 : 0.82));
-    return ledgerRev2Clamp(floor + (ceiling - floor) * decay, floor, ceiling, 0.32);
-  };
   const LATENT_EPISODIC_GENERIC_PLACE_TOKENS = new Set(['park', 'place', 'location', 'area', 'site', 'room', 'street', 'city', 'town', 'building', 'home', 'house', 'cafe', 'restaurant', 'school', 'office']);
   const latentEpisodicSpecificPlaceCanonical = value => {
     const raw = text(value).trim();
@@ -34630,25 +34987,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const requestRetrievalCacheOf = settings => settings?.requestRetrievalCache?.version === REQUEST_RETRIEVAL_CACHE_VERSION
     ? settings.requestRetrievalCache
     : null;
-  const requestCachedRowFeature = (settings, row, key, builder) => {
-    const cache = requestRetrievalCacheOf(settings);
-    if (!cache || !row || typeof row !== 'object') return builder();
-    let features = cache.rowFeatures.get(row);
-    if (!features) {
-      features = new Map();
-      cache.rowFeatures.set(row, features);
-    }
-    if (features.has(key)) {
-      cache.stats.hits += 1;
-      cache.stats.rowFeatureHits += 1;
-      return features.get(key);
-    }
-    const value = builder();
-    features.set(key, value);
-    cache.stats.misses += 1;
-    cache.stats.rowFeatureMisses += 1;
-    return value;
-  };
   const requestCachedQueryRowFeature = (settings, query, row, key, builder) => {
     const cache = requestRetrievalCacheOf(settings);
     if (!cache || !row || typeof row !== 'object') return builder();
@@ -36455,6 +36793,291 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       ordinal: Number(packet?.worldlineOrdinal || packet?.targetPairIndex || packet?.historicalOrdinal || packet?.messageIndex || 0) || 0
     };
   };
+  const HAYAKU_DAY_MIN = 1440;
+  const HAYAKU_CLOCK_PART_TABLE = Object.freeze([
+    { re: /(?:이른\s*새벽|동틀\s*무렵|early\s*dawn)/i, tod: 300, label: '이른 새벽' },
+    { re: /(?:새벽|여명|dawn)/i, tod: 360, label: '새벽' },
+    { re: /(?:이른\s*아침|early\s*morning)/i, tod: 450, label: '이른 아침' },
+    { re: /(?:아침|오전|morning)/i, tod: 540, label: '아침' },
+    { re: /(?:정오|한낮|점심|noon|midday)/i, tod: 720, label: '낮' },
+    { re: /(?:낮|대낮)/i, tod: 780, label: '낮' },
+    { re: /(?:늦은\s*오후|해질\s*녘|황혼|노을|late\s*afternoon|dusk|sunset)/i, tod: 1020, label: '늦은 오후' },
+    { re: /(?:오후|afternoon)/i, tod: 870, label: '오후' },
+    { re: /(?:저녁|밤무렵|evening)/i, tod: 1140, label: '저녁' },
+    { re: /(?:한밤중|심야|late\s*night)/i, tod: 1380, label: '심야' },
+    { re: /(?:자정|midnight)/i, tod: 0, label: '자정' },
+    { re: /(?:밤|야간|night)/i, tod: 1290, label: '밤' }
+  ]);
+  const hayakuClockAbsMin = (y, m, d, hh = 0, mm = 0) => Math.floor(Date.UTC(y, m - 1, d, hh, mm) / 60000);
+  const hayakuClockTodMin = m => ((Math.floor(m) % HAYAKU_DAY_MIN) + HAYAKU_DAY_MIN) % HAYAKU_DAY_MIN;
+  const hayakuClockRelOffset = s => {
+    let off = 0;
+    let has = false;
+    if (/다음날|이튿날|익일|next day|following day|tomorrow/i.test(s)) { off += HAYAKU_DAY_MIN; has = true; }
+    else if (/이틀\s*(?:후|뒤|지나|경과)|2일\s*(?:후|뒤)/i.test(s)) { off += 2 * HAYAKU_DAY_MIN; has = true; }
+    else if (/사흘\s*(?:후|뒤)|3일\s*(?:후|뒤)/i.test(s)) { off += 3 * HAYAKU_DAY_MIN; has = true; }
+    else {
+      const dm = s.match(/(\d+)\s*(?:일|days?)\s*(?:후|뒤|지나|경과|later)/i);
+      if (dm) { off += Math.min(365, Math.max(1, Number(dm[1]) || 1)) * HAYAKU_DAY_MIN; has = true; }
+    }
+    const hm = s.match(/(\d+)\s*(?:시간|hours?)\s*(?:후|뒤|later)/i);
+    if (hm) { off += Math.min(72, Math.max(1, Number(hm[1]) || 1)) * 60; has = true; }
+    const mm = s.match(/(\d+)\s*(?:분|min(?:utes?)?)\s*(?:후|뒤|later)/i);
+    if (mm) { off += Math.min(360, Math.max(1, Number(mm[1]) || 1)); has = true; }
+    if (!has && /^(?:직후|잠시\s*후|곧|shortly\s*after)$/i.test(s.trim())) { off = 15; has = true; }
+    return has ? off : null;
+  };
+  const hayakuFormatStoryClock = st => {
+    if (!st) return '';
+    const m = st.s;
+    if (st.ax === 'abs') {
+      const dt = new Date(m * 60000);
+      const y = dt.getUTCFullYear();
+      const mo = dt.getUTCMonth() + 1;
+      const d = dt.getUTCDate();
+      const dateStr = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      if (st.p === 'day') return dateStr;
+      if (st.p === 'part') {
+        const tod = hayakuClockTodMin(m);
+        const found = HAYAKU_CLOCK_PART_TABLE.find(row => Math.abs(row.tod - tod) <= 45);
+        return `${dateStr} ${found ? found.label : `${String(dt.getUTCHours()).padStart(2, '0')}:00`}`;
+      }
+      return `${dateStr} ${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}`;
+    }
+    const day = Math.floor(m / HAYAKU_DAY_MIN) + 1;
+    const tod = hayakuClockTodMin(m);
+    if (st.p === 'day') return `${day}일차`;
+    if (st.p === 'part') {
+      const found = HAYAKU_CLOCK_PART_TABLE.find(row => Math.abs(row.tod - tod) <= 45);
+      return `${day}일차 ${found ? found.label : ''}`.trim();
+    }
+    return `${day}일차 ${String(Math.floor(tod / 60)).padStart(2, '0')}:${String(tod % 60).padStart(2, '0')}`;
+  };
+  const parseHayakuClockExpression = (raw, base) => {
+    const s = text(raw).trim();
+    if (!s || /^시간\s*불명$|^unknown$/i.test(s)) return null;
+    if (/^(?:유지|same|계속)$/i.test(s) && base) return { st: { ...base }, isRelative: true, isSame: true };
+    let hh = null;
+    let mm = 0;
+    let hasClock = false;
+    const hm = s.match(/(\d{1,2})\s*:\s*(\d{2})/);
+    if (hm && Number(hm[1]) <= 23 && Number(hm[2]) <= 59) {
+      hh = Number(hm[1]);
+      mm = Number(hm[2]);
+      hasClock = true;
+    } else {
+      const kh = s.match(/(?:(오전|오후|새벽|밤|낮|저녁)\s*)?(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분)?/);
+      if (kh) {
+        hh = Number(kh[2]);
+        mm = kh[3] ? Number(kh[3]) : 0;
+        const ap = text(kh[1]);
+        if ((ap === '오후' || ap === '밤' || ap === '저녁') && hh < 12) hh += 12;
+        if ((ap === '오전' || ap === '새벽') && hh === 12) hh = 0;
+        if (hh <= 23 && mm <= 59) hasClock = true;
+      }
+    }
+    let part = null;
+    if (!hasClock) {
+      for (const row of HAYAKU_CLOCK_PART_TABLE) {
+        if (row.re.test(s)) { part = row.tod; break; }
+      }
+    }
+    const tod = hasClock ? (hh * 60 + mm) : part;
+    const precision = hasClock ? 'minute' : (part != null ? 'part' : 'day');
+    const ymd = s.match(/(\d{4})[-./년]\s*(\d{1,2})[-./월]\s*(\d{1,2})/);
+    const md = !ymd && s.match(/(\d{1,2})\s*[월/.-]\s*(\d{1,2})\s*일?/);
+    if (ymd || md) {
+      let y = ymd ? Number(ymd[1]) : (base && base.ax === 'abs' ? new Date(base.s * 60000).getUTCFullYear() : 2026);
+      const mo = ymd ? Number(ymd[2]) : Number(md[1]);
+      const d = ymd ? Number(ymd[3]) : Number(md[2]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        let dayStart = hayakuClockAbsMin(y, mo, d, 0, 0);
+        if (md && base && base.ax === 'abs' && dayStart < base.s - 180 * HAYAKU_DAY_MIN) {
+          y += 1;
+          dayStart = hayakuClockAbsMin(y, mo, d, 0, 0);
+        }
+        const tVal = tod != null ? dayStart + tod : dayStart;
+        return {
+          st: { ax: 'abs', s: tVal, e: tVal, p: precision, ...(md ? { ny: true } : {}) },
+          isRelative: false
+        };
+      }
+    }
+    const dayExplicit = s.match(/^(\d+)\s*일\s*차|(\d+)일차/);
+    const relOff = hayakuClockRelOffset(s);
+    if (dayExplicit) {
+      const dn = Math.max(1, Number(dayExplicit[1] || dayExplicit[2]) || 1) - 1;
+      const baseDay0 = base && base.ax === 'abs' ? (base.s - hayakuClockTodMin(base.s) - ((Number(base.anchorDayOffset) || 0) * HAYAKU_DAY_MIN)) : 0;
+      const tVal = baseDay0 + dn * HAYAKU_DAY_MIN + (tod ?? 0);
+      return {
+        st: { ax: base && base.ax === 'abs' ? 'abs' : 'rel', s: tVal, e: tVal, p: precision },
+        isRelative: true
+      };
+    }
+    if (relOff != null && base) {
+      const baseDay = base.s - hayakuClockTodMin(base.s);
+      const shiftedDay = relOff >= HAYAKU_DAY_MIN
+        ? baseDay + Math.floor(relOff / HAYAKU_DAY_MIN) * HAYAKU_DAY_MIN + (tod ?? hayakuClockTodMin(base.s))
+        : base.s + relOff;
+      const finalT = (tod != null && relOff < HAYAKU_DAY_MIN) ? (baseDay + tod < base.s - 60 ? baseDay + HAYAKU_DAY_MIN + tod : baseDay + tod) : shiftedDay;
+      return {
+        st: { ax: base.ax, s: finalT, e: finalT, p: precision },
+        isRelative: true
+      };
+    }
+    if (tod != null) {
+      const cur = base || { ax: 'rel', s: 0, e: 0, p: 'day' };
+      const curDay = cur.s - hayakuClockTodMin(cur.s);
+      // Night rollover: 60-minute tolerance window before advancing to +1 day.
+      const dayStart = base && (curDay + tod < cur.s - 60) ? curDay + HAYAKU_DAY_MIN : curDay;
+      return {
+        st: { ax: cur.ax, s: dayStart + tod, e: dayStart + tod, p: precision },
+        isRelative: true
+      };
+    }
+    return null;
+  };
+  const computeHayakuStoryClock = (packets = [], options = {}) => {
+    const states = ensureArray(packets)
+      .map(packet => (packet && typeof packet === 'object' && Object.prototype.hasOwnProperty.call(packet, 'ordinal') ? packet : sceneBatonPacketState(packet)))
+      .filter(Boolean)
+      .sort((a, b) => a.ordinal - b.ordinal
+        || Number(a.packet?.messageIndex || 0) - Number(b.packet?.messageIndex || 0)
+        || Number(a.packet?.capturedAt || 0) - Number(b.packet?.capturedAt || 0));
+    const anchorDate = text(options?.anchorDate || '').trim();
+    const anchorMatch = anchorDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    let curSt = anchorMatch
+      ? { ax: 'abs', s: hayakuClockAbsMin(Number(anchorMatch[1]), Number(anchorMatch[2]), Number(anchorMatch[3]), 0, 0), e: hayakuClockAbsMin(Number(anchorMatch[1]), Number(anchorMatch[2]), Number(anchorMatch[3]), 0, 0), p: 'day' }
+      : null;
+    const entries = [];
+    let dateConflictCount = 0;
+    let firstAbsRef = null;
+    for (const row of states) {
+      const rawTime = text(row.time || '').trim();
+      const parsed = rawTime ? parseHayakuClockExpression(rawTime, curSt) : null;
+      let dateConflict = false;
+      let inherited = false;
+      if (parsed && curSt && curSt.ax === 'abs' && parsed.st.ax === 'abs' && !parsed.st.ny && parsed.st.s < curSt.s - 60) {
+        dateConflict = true;
+        dateConflictCount += 1;
+        inherited = true;
+      } else if (parsed) {
+        curSt = parsed.st;
+        if (!firstAbsRef && parsed.st.ax === 'abs' && !parsed.st.ny) firstAbsRef = { idx: entries.length, st: { ...parsed.st } };
+      } else if (curSt) {
+        inherited = true;
+      }
+      entries.push({ ordinal: row.ordinal, rawTime, st: curSt ? { ...curSt } : null, inherited, dateConflict });
+    }
+    const tailTime = text(options?.sceneBaton?.time || '').trim();
+    if (!states.length && tailTime) {
+      const parsedTail = parseHayakuClockExpression(tailTime, curSt);
+      if (parsedTail) {
+        curSt = parsedTail.st;
+        entries.push({ ordinal: 1, rawTime: tailTime, st: { ...curSt }, inherited: false, dateConflict: false });
+      }
+    }
+    // Retroactive backfill: if early turns used relative days before an absolute anchor appeared later.
+    if (firstAbsRef && firstAbsRef.idx > 0 && entries.slice(0, firstAbsRef.idx).some(e => e.st?.ax === 'rel')) {
+      const prevE = entries[firstAbsRef.idx - 1];
+      if (prevE?.st?.ax === 'rel') {
+        const rollover = hayakuClockTodMin(firstAbsRef.st.s) < hayakuClockTodMin(prevE.st.s) - 60 ? 1 : 0;
+        const absDayStart = firstAbsRef.st.s - hayakuClockTodMin(firstAbsRef.st.s);
+        const relDayIdx = Math.floor(prevE.st.s / HAYAKU_DAY_MIN) + rollover;
+        const day1AbsStart = absDayStart - relDayIdx * HAYAKU_DAY_MIN;
+        for (let k = 0; k < firstAbsRef.idx; k += 1) {
+          if (entries[k].st?.ax === 'rel') {
+            entries[k].st = {
+              ax: 'abs',
+              s: day1AbsStart + entries[k].st.s,
+              e: day1AbsStart + entries[k].st.e,
+              p: entries[k].st.p
+            };
+          }
+        }
+      }
+    }
+    if (!curSt) return null;
+    const finalSt = entries.at(-1)?.st || curSt;
+    const baseDayStart = finalSt.ax === 'rel'
+      ? 0
+      : (entries.find(e => e.st?.ax === 'abs')?.st?.s ?? finalSt.s);
+    const day = finalSt.ax === 'rel'
+      ? Math.floor(finalSt.s / HAYAKU_DAY_MIN) + 1
+      : Math.max(1, Math.floor((finalSt.s - (baseDayStart - hayakuClockTodMin(baseDayStart))) / HAYAKU_DAY_MIN) + 1);
+    const tod = hayakuClockTodMin(finalSt.s);
+    const timeOfDay = finalSt.p === 'minute'
+      ? `${String(Math.floor(tod / 60)).padStart(2, '0')}:${String(tod % 60).padStart(2, '0')}`
+      : (finalSt.p === 'part' ? (HAYAKU_CLOCK_PART_TABLE.find(r => Math.abs(r.tod - tod) <= 45)?.label || '') : '');
+    const display = hayakuFormatStoryClock(finalSt);
+    const isoDate = finalSt.ax === 'abs' ? new Date(finalSt.s * 60000).toISOString().slice(0, 10) : '';
+    return {
+      schema: 'hayaku.story_clock.v1',
+      display,
+      line: display ? `[STORY CLOCK] 현재: ${display}` : '',
+      day,
+      timeOfDay,
+      date: isoDate,
+      anchorDate,
+      dateConflictCount,
+      estimated: false,
+      source: 'hayaku_local',
+      timelineEntries: entries.length
+    };
+  };
+  let libraStoryClockIpcNegativeUntil = 0;
+  const readLibraStoryClockViaIpc = async (scope, options = {}) => {
+    if (Memory.unloaded || !ownsRuntime()) return null;
+    if (options.force !== true && Date.now() < libraStoryClockIpcNegativeUntil) return null;
+    const ipcApi = apiCandidates().find(c => typeof c?.addPluginChannelListener === 'function' && typeof c?.postPluginChannelMessage === 'function') || null;
+    if (!ipcApi) return null;
+    const requestId = `hsc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const timeoutMs = Math.max(40, Math.min(2000, Number(options.timeoutMs) || 80));
+    let settled = false;
+    let listener = null;
+    let reg = null;
+    let timer = null;
+    try {
+      return await new Promise(resolve => {
+        const done = value => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (!value) libraStoryClockIpcNegativeUntil = Date.now() + 10000;
+          try {
+            if (typeof reg === 'function') void reg();
+            else if (typeof reg?.dispose === 'function') void reg.dispose();
+            else if (typeof reg?.remove === 'function') void reg.remove();
+            else if (listener) void ipcApi.removePluginChannelListener?.(HAYAKU_LIBRA_STORY_CLOCK_RESPONSE_CHANNEL, listener);
+          } catch (_) {}
+          resolve(value);
+        };
+        listener = (msg, meta = {}) => {
+          if (meta?.sender !== 'libra') return;
+          if (!msg || msg.schema !== HAYAKU_LIBRA_STORY_CLOCK_IPC_SCHEMA || msg.kind !== 'response' || msg.requestId !== requestId) return;
+          done(msg.ok && objectish(msg.storyClock) ? msg.storyClock : null);
+        };
+        timer = setTimeout(() => done(null), timeoutMs);
+        timer?.unref?.();
+        Promise.resolve(ipcApi.addPluginChannelListener(HAYAKU_LIBRA_STORY_CLOCK_RESPONSE_CHANNEL, listener))
+          .then(registration => {
+            if (registration === false || settled) { done(null); return; }
+            reg = registration;
+            return Promise.resolve(ipcApi.postPluginChannelMessage('libra', HAYAKU_LIBRA_STORY_CLOCK_REQUEST_CHANNEL, {
+              schema: HAYAKU_LIBRA_STORY_CLOCK_IPC_SCHEMA,
+              kind: 'request',
+              requestId,
+              action: 'read_story_clock',
+              scopeKey: hayakuNormalizeScopeKeyString(scope)
+            }));
+          })
+          .catch(() => done(null));
+      });
+    } catch (_) {
+      return null;
+    }
+  };
+
   const buildSceneBaton = (packets = [], options = {}) => {
     const states = ensureArray(packets)
       .map(sceneBatonPacketState)
@@ -37065,31 +37688,44 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       'Do not mention this repair instruction in visible output.'
     ].join('\n');
   };
-  const buildPacketRuntimeSkeletonInstruction = (settings = Memory.settings || DEFAULT_SETTINGS) => {
+  const buildPacketRuntimeSkeletonInstruction = (settings = Memory.settings || DEFAULT_SETTINGS, options = {}) => {
     if (packetCoreWriteSuppressed(settings)) return '';
+    const lean = options?.compact === true || options?.critical === true;
     const lines = [
       RUNTIME_PACKET_SHAPE_START,
-      'Emit exactly one current_snapshot packet; never omit it in favor of prose alone. Keep these instructions out of visible output.',
+      lean
+        ? 'Emit one current_snapshot packet; keep these instructions out of visible output.'
+        : 'Emit exactly one current_snapshot packet; never omit it in favor of prose alone. Keep these instructions out of visible output.',
       ...packetPlacementRuleLines(settings, false, { terse: true }),
-      'Copy RUNTIME META CONSTANTS into meta. Copy every lineage key and value exactly, including empty strings: an empty parent_turn_node_id is a root and stays empty. Author semantic fields using the packet contract; these constants are not a completed packet.'
+      lean
+        ? 'Copy RUNTIME META CONSTANTS into meta (keep empty parent_turn_node_id empty).'
+        : 'Copy RUNTIME META CONSTANTS into meta. Copy every lineage key and value exactly, including empty strings: an empty parent_turn_node_id is a root and stays empty. Author semantic fields using the packet contract; these constants are not a completed packet.'
     ];
     if (text(settings?.requestLineage?.mode || '').trim().toLowerCase() === 'reroll') {
       const target = Math.max(1, Number(settings?.requestLineage?.targetPairIndex || 0) || 1);
-      lines.push(`REROLL T${target}: author from THIS completed visible response, not the superseded variant. Retain prior facts only when independently supported by accepted memory, objective canon, or this response.`);
+      lines.push(lean
+        ? `REROLL T${target}: author from THIS completed response; retain only independently supported facts.`
+        : `REROLL T${target}: author from THIS completed visible response, not the superseded variant. Retain prior facts only when independently supported by accepted memory, objective canon, or this response.`);
     }
     if (settings?.outputContract?.structuredData?.embeddedRequired === true) {
-      lines.push('Finish the preset-required machine-readable block first; place the HAYAKU packet outside that block in the resolved slot.');
+      lines.push(lean
+        ? 'Finish the required structured block first; place packet outside in the resolved slot.'
+        : 'Finish the preset-required machine-readable block first; place the HAYAKU packet outside that block in the resolved slot.');
     }
     const maxResponse = Number(settings?.hostOutputBudget?.maxResponse);
     if (Number.isFinite(maxResponse) && maxResponse > 0) {
-      lines.push(`Host-reported maxResponse: ${Math.floor(maxResponse)} tokens for this request, not a separate packet allowance. Complete the required prose and packet within the available output; remove repeated facts and optional aliases before sacrificing required fields or closing markers. Provider reasoning may share this limit; do not print reasoning.`);
+      lines.push(lean
+        ? `Host-reported maxResponse: ${Math.floor(maxResponse)} tokens (prose+packet); trim optional aliases before required fields/markers, no reasoning.`
+        : `Host-reported maxResponse: ${Math.floor(maxResponse)} tokens for this request, not a separate packet allowance. Complete the required prose and packet within the available output; remove repeated facts and optional aliases before sacrificing required fields or closing markers. Provider reasoning may share this limit; do not print reasoning.`);
     }
     const meta = {schema:HAYAKU_PACKET_SCHEMA_V2.schema, packet_type:'current_snapshot',
       packet_schema_rev:HAYAKU_PACKET_SCHEMA_V2.revision, scene_id:packetActiveSceneIdForSettings(settings)};
     const lineage = requestPacketLineageObject(settings);
     if (lineage) meta.lineage = lineage;
     lines.push('RUNTIME META CONSTANTS:', JSON.stringify(meta),
-      `MARKER ENVELOPE (raw lines, no code fence or HTML comments): ${PACKET_START} on its own line, the single JSON object, then ${PACKET_END} on the final line.`,
+      lean
+        ? `MARKER ENVELOPE (raw JSON lines, no code fence/HTML comments): ${PACKET_START} / JSON / ${PACKET_END}`
+        : `MARKER ENVELOPE (raw lines, no code fence or HTML comments): ${PACKET_START} on its own line, the single JSON object, then ${PACKET_END} on the final line.`,
       RUNTIME_PACKET_SHAPE_END);
     return lines.join('\n').trim();
   };
@@ -37661,14 +38297,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   // Whole literal admission/publication readset. This is deliberately separate
   // from the accepted-packet inventory: an unselected host row is authority too.
   const HAYAKU_READSET_ARGUMENTS = Object.freeze([
-    'enabled','mode','prompt_mode','packet_output_slot','packet_closing_tag','prompt_cache','recall_preset','max_items_per_axis',
+    'enabled','mode','prompt_mode','packet_profile','packet_output_slot','packet_closing_tag','prompt_cache','recall_preset','max_items_per_axis',
     'bm25_channel','bm25_weight','memory_language','debug','packet_recovery','after_request_auto_repair',
     'background_auto_repair','native_auto_repair','cold_start_batch_turns','packet_coverage_audit',
     'packet_coverage_fallback_recall','display_scrubber','recall_relatedness_weight','recall_recency_weight',
     'recall_context_messages','adaptive_context_window','multi_query_recall','contradiction_bundle','multi_resolution_recall',
     'recall_stability','recall_stability_boost','recovery_vault','raw_passage_recall','raw_recall_max_items',
     'raw_recall_max_chars','raw_recall_min_score','typed_memory_graph','graph_closure_recall','graph_closure_max_nodes',
-    'hierarchical_episode_memory','episode_router_max_hits','recovery_extra_calls','otherax_canonical_packet'
+    'hierarchical_episode_memory','episode_router_max_hits','recovery_extra_calls','otherax_canonical_packet',
+    'llm_mode','llm_custom_mode','auto_sync','auto_sync_max_turns'
   ].map(key=>'hayaku_'+key).concat(HAYAKU_TEMPORAL_ARGUMENTS,['risuai_aux_allow_plugins','memory_suite_server_url','memory_suite_server_mode']));
   const hayakuReadsetProviders = () => {
     const host=apiCandidates().find(candidate=>candidate?.pluginStorage);
@@ -38487,8 +39124,18 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return `${packetOpen}\n${packetEnd}\n${packetShape}`;
   };
 
-  const buildPacketTerminalCompletionSeal = (settings = Memory.settings || DEFAULT_SETTINGS, _options = {}) => {
+  const buildPacketTerminalCompletionSeal = (settings = Memory.settings || DEFAULT_SETTINGS, options = {}) => {
     if (packetCoreWriteSuppressed(settings)) return '';
+    if (options?.critical === true) {
+      return [SIDE_WRITE_TAIL_MARKER,
+        'Finish visible output + one current_snapshot as raw JSON between markers (no fences/checklists/reasoning).',
+        packetTerminalFinalSealLine(settings, false)].join('\n').trim();
+    }
+    if (options?.compact === true) {
+      return [SIDE_WRITE_TAIL_MARKER,
+        'Finish visible output and one current_snapshot as raw JSON between markers; check JSON, lineage, supported content, and both markers without printing checklists or fences.',
+        packetTerminalFinalSealLine(settings, false)].join('\n').trim();
+    }
     return [SIDE_WRITE_TAIL_MARKER,
       'Finish the required visible output and exactly one current_snapshot. Before finishing, silently check JSON, exact runtime lineage, supported content and both packet markers. Do not output a checklist or reasoning.',
       // A fenced packet is not extracted, so the fence has to be forbidden here: the shared rules
@@ -38692,7 +39339,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const compactStaticWrite = compactStaticContract.text;
     const criticalStaticWrite = criticalStaticContract.text;
     const healthRepairHint = buildPacketHealthRepairHint(settings);
-    const runtimeSkeletonInstruction = buildPacketRuntimeSkeletonInstruction(settings);
+    const fullRuntimeSkeleton = buildPacketRuntimeSkeletonInstruction(settings);
+    const compactRuntimeSkeleton = buildPacketRuntimeSkeletonInstruction(settings, { compact: true });
+    const criticalRuntimeSkeleton = buildPacketRuntimeSkeletonInstruction(settings, { critical: true });
+    const runtimeSkeletonInstruction = fullRuntimeSkeleton;
+    const skeletonForProfile = profile => profile === CACHE_STATIC_PROFILE_CRITICAL
+      ? criticalRuntimeSkeleton
+      : (profile === CACHE_STATIC_PROFILE_COMPACT ? compactRuntimeSkeleton : fullRuntimeSkeleton);
     // Keep the legacy diagnostic field as an alias for one release; the exact
     // lineage now lives once inside the runtime skeleton rather than in a
     // separate repeated instruction.
@@ -38704,7 +39357,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const selectedRowKeys = uniq(packetCoreRows.map(({ axis, row }) => packetCoreRecallDeliveryRowKey(axis, row)).filter(Boolean), 128);
     const atomicMinimumChars = (outputContractSuppressed || otherAxPromptWithheld)
       ? 0
-      : packetCoreJoinLength([criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, criticalTerminalSeal]);
+      : packetCoreJoinLength([criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, criticalTerminalSeal]);
     const inactive = reason => ({
       active: false,
       reason,
@@ -38740,15 +39393,24 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if (outputContractSuppressed) return inactive('structured_output_only');
     if (!otherAxPromptWithheld) {
       if (cap <= 0) return inactive('insufficient_context_budget');
-      if (!criticalStaticWrite || !runtimeSkeletonInstruction || !criticalTerminalSeal || atomicMinimumChars <= 0 || atomicMinimumChars > cap) {
+      if (!criticalStaticWrite || !criticalRuntimeSkeleton || !criticalTerminalSeal || atomicMinimumChars <= 0 || atomicMinimumChars > cap) {
         return inactive('insufficient_context_budget');
       }
     }
 
+    const requestedProfile = ['auto', 'full', 'compact', 'critical'].includes(text(settings?.packetProfile).trim().toLowerCase())
+      ? text(settings?.packetProfile).trim().toLowerCase()
+      : 'auto';
+    const preferredStaticCandidates = requestedProfile === 'critical'
+      ? [criticalStaticContract]
+      : (requestedProfile === 'compact' ? [compactStaticContract, criticalStaticContract] : staticCandidates);
+    const preferredTerminalSeals = requestedProfile === 'critical'
+      ? [criticalTerminalSeal]
+      : (requestedProfile === 'compact' ? [compactTerminalSeal, criticalTerminalSeal] : [fullTerminalSeal, compactTerminalSeal, criticalTerminalSeal]);
     const terminalSeal = otherAxPromptWithheld
       ? ''
-      : ([fullTerminalSeal, compactTerminalSeal, criticalTerminalSeal]
-          .find(candidate => candidate && packetCoreJoinLength([criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, candidate]) <= cap)
+      : (preferredTerminalSeals
+          .find(candidate => candidate && packetCoreJoinLength([criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, candidate]) <= cap)
           || criticalTerminalSeal);
     let sceneBatonText = '';
     let selectedStaticContract = otherAxPromptWithheld ? { profile: '', hash: '', text: '' } : criticalStaticContract;
@@ -38757,41 +39419,41 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     } else if (structuralCache) {
       // Cache profile changes invalidate the provider prefix. Exhaust the
       // variable scene/recall allowance before lowering full -> compact -> critical.
-      selectedStaticContract = staticCandidates.find(candidate => candidate.text
-        && packetCoreJoinLength([candidate.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal]) <= cap)
+      selectedStaticContract = preferredStaticCandidates.find(candidate => candidate.text
+        && packetCoreJoinLength([candidate.text, healthRepairHint, skeletonForProfile(candidate.profile), terminalSeal]) <= cap)
         || criticalStaticContract;
       const sceneBudget = packetCoreAvailablePartChars(
         [],
-        [selectedStaticContract.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal],
+        [selectedStaticContract.text, healthRepairHint, skeletonForProfile(selectedStaticContract.profile), terminalSeal],
         cap
       );
       sceneBatonText = fitPacketCoreWholeLinesToBudget(sceneBaton?.text || '', sceneBudget, 2);
     } else {
       // Preserve the v2.3.26 off-mode budget and byte layout exactly.
-      const sceneBudget = packetCoreAvailablePartChars([], [criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, terminalSeal], cap);
+      const sceneBudget = packetCoreAvailablePartChars([], [criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, terminalSeal], cap);
       sceneBatonText = fitPacketCoreWholeLinesToBudget(sceneBaton?.text || '', sceneBudget, 2);
       const memoryBudgetWithCritical = packetCoreAvailablePartChars(
         [sceneBatonText],
-        [criticalStaticWrite, healthRepairHint, runtimeSkeletonInstruction, terminalSeal],
+        [criticalStaticWrite, healthRepairHint, criticalRuntimeSkeleton, terminalSeal],
         cap
       );
       const desiredMemoryFloor = packetCoreRows.length
         ? Math.min(PACKET_CORE_MIN_MEMORY_CHARS, memoryBudgetWithCritical)
         : 0;
-      selectedStaticContract = staticCandidates
+      selectedStaticContract = preferredStaticCandidates
         .find(candidate => candidate.text
-          && packetCoreJoinLength([sceneBatonText, candidate.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal]) <= cap
+          && packetCoreJoinLength([sceneBatonText, candidate.text, healthRepairHint, skeletonForProfile(candidate.profile), terminalSeal]) <= cap
           && packetCoreAvailablePartChars(
             [sceneBatonText],
-            [candidate.text, healthRepairHint, runtimeSkeletonInstruction, terminalSeal],
+            [candidate.text, healthRepairHint, skeletonForProfile(candidate.profile), terminalSeal],
             cap
           ) >= desiredMemoryFloor)
         || criticalStaticContract;
     }
     const staticWrite = otherAxPromptWithheld ? '' : selectedStaticContract.text;
     const effectiveHealthHint = otherAxPromptWithheld ? '' : healthRepairHint;
-    const effectiveRuntimeSkeleton = otherAxPromptWithheld ? '' : runtimeSkeletonInstruction;
-    const effectiveLineageInstruction = otherAxPromptWithheld ? '' : lineageInstruction;
+    const effectiveRuntimeSkeleton = otherAxPromptWithheld ? '' : skeletonForProfile(selectedStaticContract.profile);
+    const effectiveLineageInstruction = otherAxPromptWithheld ? '' : effectiveRuntimeSkeleton;
     const packetAuthoringChars = otherAxPromptWithheld
       ? 0
       : packetCoreJoinLength([
@@ -39058,7 +39720,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const sourceMessages = ensureArray(messages);
     const clean = sourceMessages
       .filter(msg => !shouldDropOutgoingMessage(msg))
-      .map(msg => stripHayakuFromMessagePayloads(msg, { looseMarkers: /^(assistant|model)$/i.test(roleOf(msg)) }).message)
+      .map(msg => stripHayakuFromMessagePayloads(msg, { preserveSystem: true, looseMarkers: /^(assistant|model)$/i.test(roleOf(msg)) }).message)
       .filter(msg => {
         const body = messageContent(msg);
         return body.trim() || hasOpaqueProviderPayload(msg);
@@ -39184,9 +39846,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if (Memory.settings?.displayScrubber === true && !(Number(Memory.displayHandler?.runCount || 0) > 0)) {
       await RisuCompat.addDisplayHandler(stripHayakuDisplayArtifacts).catch(() => false);
     }
-    for (const pending of ensureArray(prunePendingCaptures())) {
-      try { scheduleFinalizedCaptureMonitor(pending); } catch (_e) { try { globalThis.__librarianDiag && globalThis.__librarianDiag('hayaku', 'capture.pending.monitor.reschedule', _e); } catch (__) {} }
-    }
+    Promise.resolve().then(() => runHayakuAutoSync(null, 'silent_failover')).catch(() => {});
     debugLog('capture_backend:silent_failover', {
       backend: Memory.captureBackend,
       registered: Memory.captureBackendRegistered,
@@ -39278,8 +39938,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   // recall prompt instead of an outgoing request. Another reader asks for this; nothing is sent.
   const handleBeforeRequest = async (messages = [], requestType = 'model', mode = null) => {
     const recallOnly = mode?.recallOnly === true;
+    if (Memory.nativeRecovery?.llmInFlight === true && !recallOnly) return messages;
     const recallRequestId = ++hayakuRecallRequests.sequence;
-    const modelRequest = text(requestType || 'model').trim().toLowerCase() === 'model';
+    const modelRequest = ['model', 'main'].includes(text(requestType || 'model').trim().toLowerCase());
     let sourceInputReady = true;
     if (modelRequest) {
       if (!recallOnly) { hayakuInputRequestActive=true;hayakuReanalysisLifetime+=1; }
@@ -39377,7 +40038,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const sanitizedMessages = stage('stripAuxiliaryPackets', () => ensureArray(messages)
         .filter(message => !shouldDropOutgoingMessage(message))
         .map(msg => {
-          const result = stripHayakuFromMessagePayloads(msg);
+          const result = stripHayakuFromMessagePayloads(msg, { preserveSystem: true });
           hayakuPacketCharsRemoved += result.removed;
           return result.message;
         }));
@@ -39417,7 +40078,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     };
     try {
       debugLog('beforeRequest:start', { requestType, messages: ensureArray(messages).length });
-      const configuredMainTypes = ['model'];
+      const configuredMainTypes = ['model', 'main'];
       const mainRequestEvidence = modelMainRequestEvidence(messages);
       requestClass = stage('classifyRequest', () => RequestKindCore.classify(requestType, messages, '', {
         ...(configuredMainTypes ? { mainTypes: configuredMainTypes } : {}),
@@ -39454,6 +40115,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       if (requestClass.auxiliary) {
         return sanitizeAuxiliaryMessages(requestClass);
       }
+      if (!recallOnly) Memory.modelReqActiveUntil = now() + 90000;
       if (!recallOnly) {
         const oocState = parseLibrarianOocRequest(messages, latestUserText(messages));
         if (oocState.active) {
@@ -39521,6 +40183,26 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       authoritativeChatAvailable = resolvedChatScope?.chatMessagesAvailable === true;
       const { chatMessages: _chatMessages, ...scopeWithoutMessages } = resolvedChatScope || {};
       chatScope = scopeWithoutMessages;
+      if (chatScope?.key) {
+        try {
+          settings = await loadEffectiveSettings(chatScope.key, { baseSettings: settings });
+          requestBudgetMs = budgetForSettings(settings);
+        } catch (_) {}
+        if (!settings.enabled) {
+          Memory.lastBeforeRequest = {
+            at: now(),
+            skipped: true,
+            reason: 'disabled',
+            requestType,
+            scopeKey: chatScope.key || '',
+            scopeConfident: chatScope.confident === true,
+            scopeReason: chatScope.reason || '',
+            stages,
+            elapsedMs: now() - startedAt
+          };
+          return messages;
+        }
+      }
       injectionReceiptContext = authoritativeChatAvailable && chatScope?.confident
         ? hayakuInjectionFingerprint([settings, chatScope, authoritativeChatMessages, hostContextBudget]) : '';
       if (hasExistingHayakuRequestInjection(messages, injectionReceiptContext)) {
@@ -39552,6 +40234,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         };
       }
       if (chatScope?.confident) requestScope = { ...chatScope, requestType };
+      if (!recallOnly) {
+        await stageAsync('loadEditProcessScripts', () => loadHayakuEditProcessScripts(chatScope?.key || '').catch(() => []));
+      }
       if (chatScope?.key && !recallOnly) {
         void recoverStorageReconciliationJournal({ scopeKey: chatScope.key }).catch(error => {
           Memory.storageReconciliationJournalStats.failed += 1;
@@ -39633,6 +40318,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           storageLedger = await stageAsync('loadStorageLedger', () => loadStorageLedger(chatScope, {
             authoritativeSnapshot
           }));
+          if (!recallOnly && storageLedger?.enabled === true) {
+            const pulledBeforeReq = await stageAsync('pullLiveChatBeforeRequest', () => syncLiveChatHayaku(
+              { ...chatScope, chatMessages: authoritativeChatMessages },
+              { persist: false, reason: 'before_request_pull', snapshot: authoritativeSnapshot, ledger: storageLedger }
+            ));
+            if (pulledBeforeReq?.ledger) {
+              storageLedger = { ...storageLedger, ...pulledBeforeReq.ledger, enabled: storageLedger.enabled === true };
+            }
+          }
           // No historical edit observer runs during request admission.
           authoritativeSnapshot=hayakuCanonicalTopologySnapshot(authoritativeSnapshot,storageLedger);
           if(authoritativeSnapshot.canonicalIdentityUnresolved){hayakuReadsetRefuse(readsetFrame,'HAYAKU_CANONICAL_NATIVE_IDENTITY_UNRESOLVED');return hayakuRecallPassthrough(messages);}
@@ -39658,7 +40352,10 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
               node.status === 'quarantined'
               && node.lastMissingSnapshotHash !== observationHash
             ));
-          const worldlineChanged = topologyChanged || pendingRetirementObservation;
+          const wlNodes = normalizeTurnWorldline(storageLedger.worldline).nodes;
+          const wlHeadPairIndex = Math.max(0, Number(wlNodes.find(n => n?.turnNodeId === storageLedger.worldline?.headTurnNodeId)?.pairIndex || 0) || 0);
+          const worldlineBehindSnapshot = Number(authoritativeSnapshot?.conversationPairCount || 0) > wlHeadPairIndex;
+          const worldlineChanged = topologyChanged || pendingRetirementObservation || worldlineBehindSnapshot;
           const worldline = worldlineChanged
             ? stage('reconcileStorageWorldline', () => reconcileTurnWorldline(
               storageLedger.worldline,
@@ -39756,9 +40453,14 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
             authoritativeSnapshot,
             storageLedger
           );
-          if (!recallOnly && (storageLedger.copiedChatAdoption === true || storageLedger.copiedChatRepair === true
-            || bridgeColdStartImport.changed || bridgeIncrementalRecoveryImport.changed
-            || storageMigration.changed || binding.changed || slotHeadReconcile.changed || worldlineChanged)) {
+          const mustPersistBeforeRequest = storageLedger.copiedChatAdoption === true
+            || storageLedger.copiedChatRepair === true
+            || bridgeColdStartImport.changed
+            || bridgeIncrementalRecoveryImport.changed
+            || storageMigration.changed
+            || ensureArray(storageLedger.records).some(record => !record?.sourceEvidenceRef && record?.analysisState !== 'pending' && Boolean(record?.raw) && !record?.inheritedSessionHistory && !isPermanentHistoricalStorageRecord(record) && ['active', 'unbound'].includes(record?.recordState))
+            || finalizedBindingCompletionCandidates.length > 0;
+          if (!recallOnly && mustPersistBeforeRequest) {
             const reconcileReason = bridgeColdStartImport.changed
               ? 'bridge_cold_start'
               : bridgeIncrementalRecoveryImport.changed
@@ -39796,6 +40498,14 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
                 enabled: storageLedger.enabled === true
               };
             }
+          } else if (!recallOnly && (binding.changed || slotHeadReconcile.changed || worldlineChanged)) {
+            if (storageLedger.enabled === true && storageLedger.storageKey && !isVerifiedNativeChatCopyScope(chatScope)) {
+              putCachedScopeLedger(chatScope.key, storageLedger.storageKey, {
+                ...storageLedger,
+                recordsIncluded: true
+              });
+            }
+            storageCommit = { saved: false, durable: storageLedger.enabled === true, reason: 'topology_deferred_to_memory' };
           } else {
             storageCommit = { saved: false, durable: storageLedger.enabled === true, reason: 'unchanged' };
           }
@@ -40234,6 +40944,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const criticalStaticWrite = stage('buildPacketCoreCriticalStaticWrite', () => promptCacheModeOf(promptSettings) === 'off'
         ? buildPacketCoreCompactWriteInstruction(promptSettings, { critical: true })
         : packetCacheStaticContract(promptSettings, CACHE_STATIC_PROFILE_CRITICAL).text);
+      const criticalRuntimeSkeletonInstruction = stage('buildPacketCriticalRuntimeSkeleton', () => buildPacketRuntimeSkeletonInstruction(promptSettings, { critical: true }));
       const criticalTerminalSeal = stage('buildPacketCriticalTerminalSeal', () => buildPacketTerminalCompletionSeal(promptSettings, { critical: true }));
       const otherAxPromptWithheld = settings?.otherAxCanonicalPacket === true && !packetCoreWriteSuppressed(promptSettings);
       const mandatoryFullCoreChars = otherAxPromptWithheld
@@ -40249,7 +40960,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         : packetCoreJoinLength([
             criticalStaticWrite,
             fullHealthRepairHint,
-            fullRuntimeSkeletonInstruction,
+            criticalRuntimeSkeletonInstruction,
             criticalTerminalSeal
           ]);
       const hardContextExhaustion = !packetCoreWriteSuppressed(promptSettings)
@@ -40416,9 +41127,88 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         // Only recalled continuity. Packet-writing instructions belong to the response model alone.
         const recallPrompt = packetCoreJoinParts([sceneBatonText, memoryBlock]);
         const oocTimelineBlock = mode?.includeOocTimeline === true ? buildHayakuOocTimelineMatches(packets, query) : '';
+        let structured = null;
+        if (recallPrompt) {
+          const units = ensureArray(memoryContextResult?.plan?.units);
+          const axisItems = [];
+          const rawEpisodes = [];
+          for (const unit of units) {
+            const unitBody = text(unit?.body || '').trim();
+            if (!unitBody) continue;
+            if (unit?.partial || unit?.raw) {
+              const rec = unit.partial || unit.raw || {};
+              rawEpisodes.push({
+                id: text(unit?.id || rec.id || ''),
+                text: unitBody,
+                turn: Number(rec.worldlineOrdinal ?? rec.pairIndex ?? rec.sourcePairIndex ?? 0) || 0,
+                score: Number(unit?.weight ?? unit?.priority ?? rec.score ?? 0) || 0,
+                owner: 'hayaku'
+              });
+            } else {
+              const rawAxis = text(unit?.origins?.[0]?.axis || unit?.entry?.axis || unit?.origins?.[0]?.row?.axis || '').toLowerCase();
+              const lane = effectiveHayakuRenderLane(unit);
+              const axis = [
+                CONTINUITY_EVIDENCE_LANES.unresolvedConstraints,
+                CONTINUITY_EVIDENCE_LANES.knowledgeBoundaries,
+                CONTINUITY_EVIDENCE_LANES.prohibitedInferences
+              ].includes(lane) || rawAxis === 'planner'
+                ? 'P'
+                : rawAxis === 'entity' || rawAxis === 'character'
+                  ? 'E'
+                  : rawAxis === 'narrative' || rawAxis === 'relation' || rawAxis === 'relationship'
+                    ? 'N'
+                    : 'W';
+              const row = unit?.origins?.[0]?.row || unit?.entry?.row || {};
+              axisItems.push({
+                id: text(unit?.id || ''),
+                axis,
+                lane: text(lane || ''),
+                key: text(unit?.entry?.key || row.entity || row.key || row.subject || unit?.id || '').slice(0, 120),
+                text: unitBody,
+                turn: Number(row?.locator?.worldlineOrdinal ?? row?.worldlineOrdinal ?? row?.locator?.sourcePairIndex ?? row?.sourcePairIndex ?? 0) || 0,
+                score: Number(unit?.weight || unit?.priority || 0) || 0,
+                owner: 'hayaku'
+              });
+            }
+          }
+          const activeScene = (sceneBatonText || ensureArray(sceneBaton?.rows).length) ? {
+            loc: text(sceneBaton?.location || ''),
+            time: text(sceneBaton?.time || ''),
+            sceneId: text(sceneBaton?.sceneId || ''),
+            rows: ensureArray(sceneBaton?.rows).map(r => ({ kind: text(r?.kind || ''), text: text(r?.text || '') })).filter(r => r.text),
+            text: text(sceneBatonText || '')
+          } : null;
+          let resolvedStoryClock = computeHayakuStoryClock(packets, { sceneBaton });
+          if (chatScope?.key) {
+            try {
+              const ipcClock = await readLibraStoryClockViaIpc(chatScope);
+              if (ipcClock && ipcClock.display) {
+                resolvedStoryClock = resolvedStoryClock
+                  ? { ...resolvedStoryClock, ...ipcClock, hayakuLocal: resolvedStoryClock }
+                  : ipcClock;
+              }
+            } catch (_) {}
+          }
+          structured = {
+            schema: 'memory-suite.structured-memory.v2',
+            owner: 'hayaku',
+            provenanceTag: 'HAYAKU_CONTINUITY',
+            storyClock: resolvedStoryClock,
+            activeScene,
+            storyArcs: [],
+            axisItems,
+            rawEpisodes,
+            lensNotes: [],
+            ...((activeScene || axisItems.length || rawEpisodes.length) ? {
+              interpretationRules: [
+                'Text appearing in a past record is not automatically known by every character: private thoughts, secrets, and narrator-only information require an observed or communicated acquisition path.'
+              ]
+            } : {})
+          };
+        }
         Memory.lastInjectedPrompt = recallPrompt;
         Memory.store = emptyStore();
-        return { recallPrompt, oocTimelineBlock, scopeKey: chatScope?.key || '', selectedRows: ensureArray(memoryContextResult?.deliveredRowKeys).length };
+        return { recallPrompt, oocTimelineBlock, scopeKey: chatScope?.key || '', selectedRows: ensureArray(memoryContextResult?.deliveredRowKeys).length, ...(structured ? { structured } : {}) };
       }
       const injectionResult = stage('injectPrompt', () => otherAxCanonicalPacketMode
         ? injectPromptDetailed(messages, packetCoreJoinParts([sceneBatonText, memoryBlock]), '', contextSettings, '')
@@ -41503,6 +42293,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       chatTitle: ''
     },
     updatedAt: 0,
+    ledgerRevision: 0,
+    ledgerDigest: '',
     chatTopologyHash: '',
     migration: {
       complete: false,
@@ -41632,8 +42424,44 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const normalizeStorageRecord = record => {
     storagePacketValidationStats.normalizations++;
     const raw = text(record?.raw || '').trim();
-    if (!raw || raw.length > STORAGE_LEDGER_MAX_PACKET_CHARS) return null;
+    const isPendingRaw = record?.analysisState === 'pending' && !raw;
+    if ((!raw && !isPendingRaw) || raw.length > STORAGE_LEDGER_MAX_PACKET_CHARS) return null;
     const captureSource = compact(record.captureSource || '', 48);
+    if (isPendingRaw) {
+      const chainKey = compact(record.chainKey || '', 96);
+      const recordId = compact(record.recordId || (chainKey ? `pull_${chainKey}` : ''), 196);
+      if (!recordId) return null;
+      const origin = record.origin === 'inherited' ? 'inherited' : 'live';
+      const parsedState = ['active', 'historical'].includes(record.recordState) ? record.recordState : 'active';
+      const pendingNormalized = {
+        recordId,
+        hash: '',
+        raw: '',
+        analysisState: 'pending',
+        packetType: 'pending_raw',
+        targetPairIndex: Math.max(0, finiteNonNegativeInteger(record.targetPairIndex, 0)),
+        chainKey,
+        origin,
+        sourceUserText: text(record.sourceUserText || ''),
+        sourceAssistantText: text(record.sourceAssistantText || ''),
+        userMessageIndex: finiteNonNegativeInteger(record.userMessageIndex, 0),
+        assistantMessageIndex: finiteNonNegativeInteger(record.assistantMessageIndex, 0),
+        userHash: compact(record.userHash || '', 96),
+        userMessageIdHash: compact(record.userMessageIdHash || '', 96),
+        assistantVisibleHash: compact(record.assistantVisibleHash || '', 96),
+        assistantMessageIdHash: compact(record.assistantMessageIdHash || '', 96),
+        recordState: parsedState,
+        memoryClass: origin === 'inherited' ? 'historical' : 'live',
+        captureSource: captureSource || 'pull_live_chat',
+        capturedAt: finiteNonNegativeInteger(record.capturedAt, 0),
+        updatedAt: finiteNonNegativeInteger(record.updatedAt, 0),
+        createdAt: finiteNonNegativeInteger(record.createdAt ?? record.capturedAt, 0)
+      };
+      return {
+        ...pendingNormalized,
+        slotId: compact(record.slotId || `pull:${chainKey || recordId}`, 240)
+      };
+    }
     const validationKind=isBridgeAnalysisCaptureSource(captureSource)?captureSource:'regular';
     let validation=ownedStoragePacketValidation(record,raw,validationKind);
     if(!validation){
@@ -41684,6 +42512,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       recordId,
       hash,
       raw,
+      analysisState: 'ready',
+      ...(record.chainKey ? { chainKey: compact(record.chainKey, 96) } : {}),
+      ...(record.origin ? { origin: record.origin === 'inherited' ? 'inherited' : 'live' } : {}),
+      ...(record.sourceUserText != null ? { sourceUserText: text(record.sourceUserText) } : {}),
+      ...(record.sourceAssistantText != null ? { sourceAssistantText: text(record.sourceAssistantText) } : {}),
+      ...(record.userMessageIndex != null ? { userMessageIndex: finiteNonNegativeInteger(record.userMessageIndex, 0) } : {}),
+      ...(record.assistantMessageIndex != null ? { assistantMessageIndex: finiteNonNegativeInteger(record.assistantMessageIndex, 0) } : {}),
       packetType,
       targetPairIndex: memoryClass === 'historical'
         ? finiteNonNegativeInteger(record.targetPairIndex, 0)
@@ -42163,6 +42998,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         chatTitle: compact(parsed?.identity?.chatTitle || '', 240)
       },
       updatedAt: finiteNonNegativeInteger(parsed.updatedAt, 0),
+      ledgerRevision: finiteNonNegativeInteger(parsed.ledgerRevision, 0),
+      ledgerDigest: compact(parsed.ledgerDigest || '', 96),
       chatTopologyHash: compact(parsed.chatTopologyHash || '', 96),
       migration: {
         complete: parsed?.migration?.complete === true,
@@ -43501,7 +44338,12 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const replacementKeys = new Set(replacementRecords.map(record => (
       `${record.recordId}\u0001${record.hash}`
     )));
-    const records = ensureArray(ledger?.records).map(record => (
+    const recoveredPairIndexes = new Set(importedRecords.map(r => Number(r?.targetPairIndex || 0)).filter(Boolean));
+    const records = ensureArray(ledger?.records).filter(record => !(
+      record?.analysisState === 'pending'
+      && !record?.raw
+      && recoveredPairIndexes.has(Number(record?.targetPairIndex || 0))
+    )).map(record => (
       replacementKeys.has(`${record?.recordId || ''}\u0001${record?.hash || ''}`)
         ? { ...record, recordState: 'tombstoned' }
         : record
@@ -43715,8 +44557,64 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     slotHeads: ensureArray(ledger.slotHeads).map(item => ({ ...item })),
     tombstones: ensureArray(ledger.tombstones).map(item => ({ ...item }))
   });
+  const HAYAKU_SCOPE_LEDGER_CACHE_MAX = 8;
+  const hayakuRecordSortKey = record => {
+    const originOrder = (record?.archiveReferenceOnly === true || record?.origin === 'inherited' || record?.inheritedSessionHistory === true) ? 0 : 1;
+    const pairIdx = finiteNonNegativeInteger(record?.targetPairIndex ?? record?.turnIndex, 0);
+    const seqTime = finiteNonNegativeInteger(record?.createdAt ?? record?.capturedAt, 0);
+    const idStr = text(record?.recordId || record?.hash || '');
+    return [originOrder, pairIdx, seqTime, idStr];
+  };
+  const compareHayakuRecords = (a, b) => {
+    const ka = hayakuRecordSortKey(a);
+    const kb = hayakuRecordSortKey(b);
+    return (ka[0] - kb[0]) || (ka[1] - kb[1]) || (ka[2] - kb[2]) || (ka[3] < kb[3] ? -1 : ka[3] > kb[3] ? 1 : 0);
+  };
+  const getCachedScopeLedger = (scopeKey, storageKey) => {
+    if (!scopeKey || !storageKey || !(Memory.scopeLedgerCache instanceof Map)) return null;
+    const entry = Memory.scopeLedgerCache.get(scopeKey);
+    if (!entry || entry.storageKey !== storageKey || !entry.ledger) return null;
+    Memory.scopeLedgerCache.delete(scopeKey);
+    Memory.scopeLedgerCache.set(scopeKey, entry);
+    return {
+      ...entry.ledger,
+      records: ensureArray(entry.ledger.records).map(item => ({ ...item })),
+      slotHeads: ensureArray(entry.ledger.slotHeads).map(item => ({ ...item })),
+      tombstones: ensureArray(entry.ledger.tombstones).map(item => ({ ...item }))
+    };
+  };
+  const putCachedScopeLedger = (scopeKey, storageKey, ledger) => {
+    if (!scopeKey || !storageKey || !objectish(ledger) || !(Memory.scopeLedgerCache instanceof Map)) return;
+    if (Memory.scopeLedgerCache.has(scopeKey)) Memory.scopeLedgerCache.delete(scopeKey);
+    Memory.scopeLedgerCache.set(scopeKey, {
+      scopeKey,
+      storageKey,
+      touchedAt: now(),
+      ledger: {
+        ...ledger,
+        records: ensureArray(ledger.records).map(item => ({ ...item })),
+        slotHeads: ensureArray(ledger.slotHeads).map(item => ({ ...item })),
+        tombstones: ensureArray(ledger.tombstones).map(item => ({ ...item }))
+      }
+    });
+    while (Memory.scopeLedgerCache.size > HAYAKU_SCOPE_LEDGER_CACHE_MAX) {
+      const oldest = Memory.scopeLedgerCache.keys().next().value;
+      if (oldest == null) break;
+      Memory.scopeLedgerCache.delete(oldest);
+    }
+    if (Memory.scopeLedgerCacheStats) Memory.scopeLedgerCacheStats.writes += 1;
+  };
   const invalidateExternalLedgerCaches = scopeKey => {
     Memory.authoritativeLedgerCache = null;
+    if (Memory.scopeLedgerCache instanceof Map) {
+      if (!scopeKey) Memory.scopeLedgerCache.clear();
+      else Memory.scopeLedgerCache.delete(scopeKey);
+      if (Memory.scopeLedgerCacheStats) Memory.scopeLedgerCacheStats.invalidations += 1;
+    }
+    if (Memory.writtenLedgerChunkHashes instanceof Map) {
+      if (!scopeKey) Memory.writtenLedgerChunkHashes.clear();
+      else Memory.writtenLedgerChunkHashes.delete(scopeKey);
+    }
     if (!scopeKey || !Memory.parsedLedgerMemo || Memory.parsedLedgerMemo.scopeKey === scopeKey) {
       Memory.parsedLedgerMemo = null;
     }
@@ -43838,6 +44736,91 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if(readback.state!=='fulfilled'||readback.value!==serialized)throw Error('CAPTURE_RAW_MIGRATION_READBACK_FAILED');
     return {schema:CAPTURE_RAW_DELTA_SCHEMA,scopeKey:scope.key,binding:context.binding,storageKey,digest,rawDigest:stableHash64(record.raw),packetIndex:0};
   };
+  const hydrateLedgerChunkRecords = async (storedValue, scope) => {
+    const parsed = typeof storedValue === 'string' ? safeJsonParse(storedValue, null) : storedValue;
+    if (!objectish(parsed) || parsed.ledgerChunkLayout !== HAYAKU_LEDGER_CHUNK_LAYOUT || !Array.isArray(parsed.chunkRefs) || !parsed.chunkRefs.length) {
+      return storedValue;
+    }
+    const scopeKey = hayakuNormalizeScopeKeyString(scope || parsed.scopeKey);
+    let known = Memory.writtenLedgerChunkHashes.get(scopeKey);
+    if (!known) {
+      known = new Set();
+      Memory.writtenLedgerChunkHashes.set(scopeKey, known);
+    }
+    const hydratedRecords = [];
+    for (const ref of parsed.chunkRefs) {
+      const chunkKey = text(ref?.key || '').trim();
+      if (!chunkKey) throw new Error('HAYAKU_LEDGER_CHUNK_KEY_INVALID');
+      const chunkOutcome = typeof RisuCompat.getStorageItemOutcome === 'function'
+        ? await RisuCompat.getStorageItemOutcome(chunkKey, HAYAKU_STORAGE_IO_TIMEOUT_MS)
+        : { state: 'fulfilled', value: await RisuCompat.getStorageItem(chunkKey, null) };
+      if (chunkOutcome.state !== 'fulfilled' || !chunkOutcome.value) {
+        throw new Error(`HAYAKU_LEDGER_CHUNK_MISSING:${chunkKey}`);
+      }
+      const chunkObj = typeof chunkOutcome.value === 'string' ? safeJsonParse(chunkOutcome.value, null) : chunkOutcome.value;
+      if (!objectish(chunkObj) || chunkObj.schema !== 'hayaku.ledger_chunk.v1' || !Array.isArray(chunkObj.records)) {
+        throw new Error(`HAYAKU_LEDGER_CHUNK_INVALID:${chunkKey}`);
+      }
+      if (ref.hash) known.add(text(ref.hash));
+      hydratedRecords.push(...chunkObj.records);
+    }
+    return { ...parsed, ledgerChunkLayout: '', chunkRefs: parsed.chunkRefs, records: hydratedRecords };
+  };
+  const prepareDirtyChunkLedgerWrite = async (scope, physical, options = {}) => {
+    if (options?.inlineLedger === true || !Array.isArray(physical?.records) || physical.records.length < HAYAKU_DIRTY_CHUNK_MIN_RECORDS) {
+      return { physical, chunked: false, dirtyChunksWritten: 0, reusedChunks: 0, dirtyChunkWrites: [] };
+    }
+    const scopeKey = hayakuNormalizeScopeKeyString(scope);
+    let known = Memory.writtenLedgerChunkHashes.get(scopeKey);
+    if (!known) {
+      known = new Set();
+      Memory.writtenLedgerChunkHashes.set(scopeKey, known);
+    }
+    const orderedRecords = options?.preserveExactRecords === true
+      ? physical.records
+      : [...physical.records].sort(compareHayakuRecords);
+    const chunkRefs = [];
+    const dirtyChunkWrites = [];
+    let dirtyChunksWritten = 0;
+    let reusedChunks = 0;
+    for (let i = 0; i < orderedRecords.length; i += HAYAKU_DIRTY_CHUNK_SIZE) {
+      const slice = orderedRecords.slice(i, i + HAYAKU_DIRTY_CHUNK_SIZE);
+      const bodyStr = JSON.stringify(slice);
+      const chunkHash = stableHash64(bodyStr);
+      const chunkKey = `${STORAGE_LEDGER_CHUNK_PREFIX}${scopeKey}::${chunkHash}`;
+      if (!known.has(chunkHash)) {
+        const chunkPayload = JSON.stringify({
+          schema: 'hayaku.ledger_chunk.v1',
+          scopeKey,
+          chunkHash,
+          count: slice.length,
+          records: slice
+        });
+        const w = await RisuCompat.setStorageItemOutcome(chunkKey, chunkPayload);
+        if (w.state !== 'fulfilled') {
+          return { physical, chunked: false, dirtyChunksWritten, reusedChunks, dirtyChunkWrites };
+        }
+        known.add(chunkHash);
+        dirtyChunksWritten += 1;
+        dirtyChunkWrites.push({ key: chunkKey, payload: chunkPayload, hash: chunkHash });
+      } else {
+        reusedChunks += 1;
+      }
+      chunkRefs.push({ key: chunkKey, hash: chunkHash, count: slice.length });
+    }
+    return {
+      physical: {
+        ...physical,
+        ledgerChunkLayout: HAYAKU_LEDGER_CHUNK_LAYOUT,
+        chunkRefs,
+        records: []
+      },
+      chunked: true,
+      dirtyChunksWritten,
+      reusedChunks,
+      dirtyChunkWrites
+    };
+  };
   const loadStorageLedger = async (scope, options = {}) => {
     const inactive = () => ({ ...emptyStorageLedger(scope), enabled: false,
       reason: Memory.unloaded ? 'runtime_unloaded' : 'runtime_not_owner' });
@@ -43845,6 +44828,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const key = storageLedgerStorageKey(scope);
     if (!key) return { ...emptyStorageLedger(scope), enabled: false, reason: 'scope_unavailable' };
     if (!RisuCompat.hasPluginStorage()) return { ...emptyStorageLedger(scope), enabled: false, reason: 'plugin_storage_unavailable' };
+    const scopeKeyStr = text(scope?.key || scope?.scopeKey || '');
+    if (options?.force !== true && options?.hydrateArchive !== false && !options?.readTimeoutMs && !isVerifiedNativeChatCopyScope(scope)) {
+      const cached = getCachedScopeLedger(scopeKeyStr, key);
+      if (cached) {
+        if (Memory.scopeLedgerCacheStats) Memory.scopeLedgerCacheStats.hits += 1;
+        return cached;
+      }
+    }
+    if (Memory.scopeLedgerCacheStats) Memory.scopeLedgerCacheStats.misses += 1;
     const storedOutcome = typeof RisuCompat.getStorageItemOutcome === 'function'
       ? await RisuCompat.getStorageItemOutcome(key, options.readTimeoutMs || HAYAKU_STORAGE_IO_TIMEOUT_MS)
       : { state: 'fulfilled', value: await RisuCompat.getStorageItem(key, null) };
@@ -43861,10 +44853,11 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       };
     }
     const stored = storedOutcome.value ?? null;
-    const hydratedRaw = await hydrateCapturedLedgerRaw(stored,scope);
+    const dechunked = await hydrateLedgerChunkRecords(stored, scope);
     if (Memory.unloaded || !ownsRuntime()) return inactive();
-    const rawStringMemoEligible = typeof stored === 'string' && stored.length > 0 && hydratedRaw === stored;
-    const scopeKeyStr = text(scope?.key || scope?.scopeKey || '');
+    const hydratedRaw = await hydrateCapturedLedgerRaw(dechunked, scope);
+    if (Memory.unloaded || !ownsRuntime()) return inactive();
+    const rawStringMemoEligible = typeof stored === 'string' && stored.length > 0 && dechunked === stored && hydratedRaw === stored;
     let ledger;
     if (rawStringMemoEligible && Memory.parsedLedgerMemo && Memory.parsedLedgerMemo.storageKey === key && Memory.parsedLedgerMemo.scopeKey === scopeKeyStr && Memory.parsedLedgerMemo.raw === stored) {
       ledger = cloneNormalizedLedgerMemo(Memory.parsedLedgerMemo.ledger);
@@ -43948,11 +44941,22 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     const hydrated = await hydrateHayakuLedgerArchive(local);
     if (Memory.unloaded || !ownsRuntime()) return inactive();
-    return {
+    const loadedTombstoneKeys = ensureArray(hydrated.tombstones)
+      .filter(tombstone => tombstone?.active === true && tombstone?.slotId)
+      .map(tombstone => tombstone.slotId);
+    const loadedLedgerRevision = Math.max(0, Number(hydrated.ledgerRevision || ledger.ledgerRevision || 0) || 0);
+    const loadedResult = {
       ...hydrated,
+      ledgerRevision: loadedLedgerRevision,
+      _loadedLedgerRevision: loadedLedgerRevision,
+      _loadedTombstoneKeys: loadedTombstoneKeys,
       logicalRecordCount: storageRecordsEligibleForHandoff(hydrated, { includeSelectedUnbound: false }).length,
       recordsIncluded: true
     };
+    if (loadedResult.enabled === true && !isVerifiedNativeChatCopyScope(scope)) {
+      putCachedScopeLedger(scopeKeyStr, key, loadedResult);
+    }
+    return loadedResult;
   };
 
   // Pure, non-mutating summary path for owner discovery and compatibility UI.
@@ -44351,7 +45355,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       existing.recoveryTarget = existing.recoveryRequired
         ? clone(options?.recoveryTarget || recoveryTargetForCapture(snapshot, options?.recoveryRequest), null)
         : null;
-      if (Memory.captureBackend !== HAYAKU_CAPTURE_BACKENDS.CHAT_OUTPUT_V3) scheduleFinalizedCaptureMonitor(existing);
       return existing;
     }
     Memory.captureSequence = Math.max(0, Number(Memory.captureSequence || 0)) + 1;
@@ -44398,7 +45401,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       createdAt: now()
     };
     Memory.pendingCaptures = [...Memory.pendingCaptures, entry].slice(-8);
-    if (Memory.captureBackend !== HAYAKU_CAPTURE_BACKENDS.CHAT_OUTPUT_V3) scheduleFinalizedCaptureMonitor(entry);
     return entry;
   };
   const removePendingCapture = pending => {
@@ -44468,7 +45470,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const push = record => {
       if (!record) return;
       const normalized = normalizeStorageRecord(record);
-      if (!normalized) return;
+      if (!normalized || normalized.analysisState === 'pending' || !normalized.raw) return;
       normalized.slotId = storageRecordSlotId(normalized);
       const bucket = groups.get(normalized.slotId) || [];
       if (!bucket.some(candidate => candidate.recordId === normalized.recordId && candidate.hash === normalized.hash)) bucket.push(normalized);
@@ -44688,10 +45690,102 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     protectedRecords: ensureArray(plan?.protectedRecords).length,
     protectedByReason: clone(plan?.protectedByReason || {}, {})
   });
+  const computeHayakuLedgerDigest = ledger => stableHash64(JSON.stringify({
+    records: ensureArray(ledger?.records).map(r => `${r?.recordId || ''}:${r?.hash || ''}:${r?.recordState || ''}`).sort(),
+    tombstones: ensureArray(ledger?.tombstones).map(t => `${t?.slotId || ''}:${t?.active === true ? 1 : 0}:${t?.restoredAt || 0}`).sort(),
+    slotHeads: ensureArray(ledger?.slotHeads).map(h => `${h?.slotId || ''}:${h?.selectedRecordId || ''}:${h?.state || ''}`).sort(),
+    worldlineRevision: Number(ledger?.worldline?.revision || 0) || 0
+  }));
+
+  const mergeConcurrentLedgerCas = (latestPersisted, incomingLedger) => {
+    if (!objectish(latestPersisted)) return incomingLedger;
+    const loadedTombstones = new Set(ensureArray(incomingLedger?._loadedTombstoneKeys).filter(Boolean));
+    const latestTombBySlot = new Map(ensureArray(latestPersisted.tombstones).map(normalizeStorageTombstone).filter(Boolean).map(t => [t.slotId, t]));
+    const incomingTombBySlot = new Map(ensureArray(incomingLedger?.tombstones).map(normalizeStorageTombstone).filter(Boolean).map(t => [t.slotId, t]));
+    const mergedTombs = new Map();
+    for (const [slotId, lt] of latestTombBySlot.entries()) {
+      const it = incomingTombBySlot.get(slotId);
+      if (!it) {
+        if (!loadedTombstones.has(slotId)) mergedTombs.set(slotId, lt);
+      } else if (it.active === false && Number(it.restoredAt || 0) >= Number(lt.createdAt || 0)) {
+        mergedTombs.set(slotId, it);
+      } else if (lt.active === true && it.active === false && Number(lt.createdAt || 0) > Number(it.restoredAt || 0)) {
+        mergedTombs.set(slotId, lt);
+      } else if (it.active === true && lt.active === false && Number(it.createdAt || 0) >= Number(lt.restoredAt || 0)) {
+        mergedTombs.set(slotId, it);
+      } else {
+        mergedTombs.set(slotId, Number(it.restoredAt || it.createdAt || 0) >= Number(lt.restoredAt || lt.createdAt || 0) ? it : lt);
+      }
+    }
+    for (const [slotId, it] of incomingTombBySlot.entries()) {
+      if (!mergedTombs.has(slotId)) mergedTombs.set(slotId, it);
+    }
+    const mergedById = new Map();
+    for (const rec of ensureArray(latestPersisted.records)) {
+      if (rec?.recordId) mergedById.set(rec.recordId, rec);
+    }
+    for (const rec of ensureArray(incomingLedger?.records)) {
+      if (!rec?.recordId) continue;
+      const prev = mergedById.get(rec.recordId);
+      if (!prev) { mergedById.set(rec.recordId, rec); continue; }
+      const tomb = mergedTombs.get(storageRecordSlotId(rec));
+      if (tomb?.active === true) {
+        mergedById.set(rec.recordId, { ...rec, recordState: 'tombstoned' });
+      } else if (prev.recordState === 'tombstoned' && tomb?.active !== false && rec.recordState !== 'tombstoned') {
+        mergedById.set(rec.recordId, prev);
+      } else {
+        mergedById.set(rec.recordId, rec);
+      }
+    }
+    const mergedRecords = Array.from(mergedById.values()).map(rec => {
+      const slotId = storageRecordSlotId(rec);
+      const tomb = mergedTombs.get(slotId);
+      if (tomb?.active === true && (!tomb.variantHash || !rec.hash || tomb.variantHash === rec.hash)) {
+        return rec.recordState === 'tombstoned' ? rec : { ...rec, recordState: 'tombstoned' };
+      }
+      return rec;
+    });
+    const mergedHeads = new Map();
+    for (const head of ensureArray(latestPersisted.slotHeads)) {
+      if (head?.slotId) mergedHeads.set(head.slotId, head);
+    }
+    for (const head of ensureArray(incomingLedger?.slotHeads)) {
+      if (!head?.slotId) continue;
+      const prev = mergedHeads.get(head.slotId);
+      if (!prev || Number(head.selectedAt || 0) >= Number(prev.selectedAt || 0)) mergedHeads.set(head.slotId, head);
+    }
+    const finalSlotHeads = Array.from(mergedHeads.values()).map(head => {
+      const tomb = mergedTombs.get(head.slotId);
+      if (tomb?.active === true && head.state !== 'tombstoned') return { ...head, state: 'tombstoned', selectedAt: Math.max(Number(head.selectedAt || 0), now()) };
+      return head;
+    });
+    const latestWorldline = normalizeTurnWorldline(latestPersisted.worldline);
+    const incomingWorldline = normalizeTurnWorldline(incomingLedger?.worldline);
+    const worldline = Number(latestWorldline.revision || 0) > Number(incomingWorldline.revision || 0)
+      || (Number(latestWorldline.revision || 0) === Number(incomingWorldline.revision || 0)
+        && ensureArray(latestWorldline.nodes).length > ensureArray(incomingWorldline.nodes).length)
+      ? latestWorldline
+      : incomingWorldline;
+    const latestRev = finiteNonNegativeInteger(latestPersisted.ledgerRevision, 0);
+    const incomingRev = finiteNonNegativeInteger(incomingLedger?.ledgerRevision, 0);
+    return {
+      ...incomingLedger,
+      records: mergedRecords,
+      slotHeads: finalSlotHeads,
+      tombstones: Array.from(mergedTombs.values()),
+      worldline,
+      ledgerRevision: Math.max(latestRev, incomingRev) + 1
+    };
+  };
+
   const storageLedgerReadbackSupersedesExpected = (raw, expected = {}) => {
     if (typeof raw !== 'string' || !raw.trim()) return false;
     const parsed = safeJsonParse(raw, null);
     if (!objectish(parsed) || compact(parsed.scopeKey || '', 196) !== compact(expected.scopeKey || '', 196)) return false;
+    const actualRev = finiteNonNegativeInteger(parsed.ledgerRevision, 0);
+    const expectedRev = finiteNonNegativeInteger(expected.ledgerRevision, 0);
+    if (actualRev > expectedRev) return true;
+    if (actualRev < expectedRev && expectedRev > 0) return false;
     const actualUpdatedAt = Math.max(0, Number(parsed.updatedAt || 0) || 0);
     const expectedUpdatedAt = Math.max(0, Number(expected.updatedAt || 0) || 0);
     if (actualUpdatedAt > expectedUpdatedAt) return true;
@@ -45006,6 +46100,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       if (fence?.serialized && stableHash64(fence.serialized) !== serializedHash) {
         return finish('superseded', 'storage_write_superseded_in_fence');
       }
+      if (!fence) {
+        const preReplay = await RisuCompat.getStorageItemOutcome(key, 1500);
+        if (preReplay.state === 'fulfilled' && typeof preReplay.value === 'string') {
+          if (stableHash64(preReplay.value) === serializedHash) return finish('confirmed', 'storage_write_eventually_confirmed');
+          if (storageLedgerReadbackSupersedesExpected(preReplay.value, expectedLedger)) {
+            return finish('superseded', 'storage_write_superseded_before_replay');
+          }
+        }
+      }
       // One exact replay is safe only when there is no newer in-memory write and
       // the physical readback did not prove a newer same-scope ledger. The
       // canonical chat packet remains authoritative; no LLM is involved.
@@ -45055,8 +46158,38 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     } : null;
     if (sourcePublication && (sourcePublication.prior.state !== 'fulfilled'
       || typeof sourcePublication.prior.value !== 'string')) return {durable:false,saved:false,reason:'SOURCE_EDIT_PRIOR_HEAD_UNAVAILABLE'};
-    const localRecords = ensureArray(ledger.records).filter(record => record?.archiveReferenceOnly !== true);
-    const ledgerForWrite = { ...ledger, records: localRecords };
+    let workingLedger = ledger;
+    const expectedRev = finiteNonNegativeInteger(ledger?._loadedLedgerRevision ?? ledger?.ledgerRevision, 0);
+    let nextLedgerRevision = expectedRev + 1;
+    const cachedHeadEntry = Memory.scopeLedgerCache instanceof Map ? Memory.scopeLedgerCache.get(scope.key) : null;
+    const canSkipCas = Boolean(
+      cachedHeadEntry && cachedHeadEntry.storageKey === key
+      && finiteNonNegativeInteger(cachedHeadEntry.ledger?.ledgerRevision, 0) === expectedRev
+      && options?.forceCas !== true
+    );
+    if (!sourcePublication && !readsetFrame && options?.skipCas !== true && !canSkipCas) {
+      const casOutcome = typeof RisuCompat.getStorageItemOutcome === 'function'
+        ? await RisuCompat.getStorageItemOutcome(key, HAYAKU_STORAGE_IO_TIMEOUT_MS)
+        : { state: 'fulfilled', value: await RisuCompat.getStorageItem(key, null) };
+      if (Memory.unloaded || !ownsRuntime()) return { durable: false, saved: false, reason: 'runtime_not_owner' };
+      if (casOutcome.state === 'fulfilled' && typeof casOutcome.value === 'string' && casOutcome.value.trim()) {
+        const parsedCas = safeJsonParse(casOutcome.value, null);
+        if (objectish(parsedCas) && parsedCas.scopeKey === scope.key) {
+          const currentRev = finiteNonNegativeInteger(parsedCas.ledgerRevision, 0);
+          if (currentRev > expectedRev) {
+            const dechunkedCas = await hydrateLedgerChunkRecords(casOutcome.value, scope);
+            if (Memory.unloaded || !ownsRuntime()) return { durable: false, saved: false, reason: 'runtime_not_owner' };
+            const hydratedCas = await hydrateCapturedLedgerRaw(dechunkedCas, scope);
+            if (Memory.unloaded || !ownsRuntime()) return { durable: false, saved: false, reason: 'runtime_not_owner' };
+            const currentPersisted = normalizeStorageLedger(hydratedCas, scope);
+            workingLedger = mergeConcurrentLedgerCas(currentPersisted, ledger);
+          }
+          nextLedgerRevision = Math.max(currentRev, expectedRev) + 1;
+        }
+      }
+    }
+    const localRecords = ensureArray(workingLedger.records).filter(record => record?.archiveReferenceOnly !== true);
+    const ledgerForWrite = { ...workingLedger, records: localRecords };
     const activeRecords = localRecords.filter(record => (
       ['active', 'historical', 'unbound', 'quarantined'].includes(record?.recordState)
     ));
@@ -45073,78 +46206,87 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       || survivingRecordIds.has(head.selectedRecordId)
       || survivingHashes.has(head.selectedVariantHash)
     )).slice(-STORAGE_LEDGER_MAX_SLOT_HEADS);
+    const tombstones = ensureArray(reconciled.ledger.tombstones)
+      .map(normalizeStorageTombstone).filter(Boolean).slice(-STORAGE_LEDGER_MAX_TOMBSTONES);
+    const prunedWorldlineResult = options?.skipWorldlinePrune === true
+      ? { worldline: normalizeTurnWorldline(workingLedger.worldline), prunedCount: 0 }
+      : pruneInactiveWorldlineNodes(workingLedger.worldline, records);
+    const worldline = prunedWorldlineResult.worldline;
     const next = {
       version: STORAGE_LEDGER_VERSION,
       scopeKey: scope.key,
       identity: {
         schema: 'hayaku.scope_identity.v1',
         scopeKey: scope.key,
-        characterId: compact(scope?.characterId || ledger?.identity?.characterId || '', 160),
-        chatId: compact(scope?.chatId || ledger?.identity?.chatId || '', 160),
-        characterIdHash: compact(scope?.characterIdHash || ledger?.identity?.characterIdHash || '', 96),
-        chatIdHash: compact(scope?.chatIdHash || ledger?.identity?.chatIdHash || '', 96),
-        chatTitle: compact(scope?.chatTitle || ledger?.identity?.chatTitle || '', 240)
+        characterId: compact(scope?.characterId || workingLedger?.identity?.characterId || '', 160),
+        chatId: compact(scope?.chatId || workingLedger?.identity?.chatId || '', 160),
+        characterIdHash: compact(scope?.characterIdHash || workingLedger?.identity?.characterIdHash || '', 96),
+        chatIdHash: compact(scope?.chatIdHash || workingLedger?.identity?.chatIdHash || '', 96),
+        chatTitle: compact(scope?.chatTitle || workingLedger?.identity?.chatTitle || '', 240)
       },
       updatedAt: now(),
-      chatTopologyHash: compact(ledger.chatTopologyHash || '', 96),
-      analysisFailureProofs: ensureArray(ledger.analysisFailureProofs)
+      ledgerRevision: nextLedgerRevision,
+      ledgerDigest: '',
+      chatTopologyHash: compact(workingLedger.chatTopologyHash || '', 96),
+      analysisFailureProofs: ensureArray(workingLedger.analysisFailureProofs)
         .filter(proof => survivingRecordIds.has(proof.recordId)).slice(-200),
-      migration: ledger.migration || emptyStorageLedger(scope).migration,
-      coldStart: ledger.coldStart || emptyStorageLedger(scope).coldStart,
-      incrementalRecovery: ledger.incrementalRecovery || emptyStorageLedger(scope).incrementalRecovery,
-      worldline: normalizeTurnWorldline(ledger.worldline),
-      archiveRef: normalizeHayakuArchiveRef(ledger.archiveRef),
-      archiveOwner: ledger.archiveOwner === true,
-      archiveId: compact(ledger.archiveId || '', 128),
-      archiveGeneration: finiteNonNegativeInteger(ledger.archiveGeneration, 0),
-      archiveDigest: compact(ledger.archiveDigest || '', 96),
+      migration: workingLedger.migration || emptyStorageLedger(scope).migration,
+      coldStart: workingLedger.coldStart || emptyStorageLedger(scope).coldStart,
+      incrementalRecovery: workingLedger.incrementalRecovery || emptyStorageLedger(scope).incrementalRecovery,
+      worldline,
+      archiveRef: normalizeHayakuArchiveRef(workingLedger.archiveRef),
+      archiveOwner: workingLedger.archiveOwner === true,
+      archiveId: compact(workingLedger.archiveId || '', 128),
+      archiveGeneration: finiteNonNegativeInteger(workingLedger.archiveGeneration, 0),
+      archiveDigest: compact(workingLedger.archiveDigest || '', 96),
       sessionHandoff: {
         schema: HAYAKU_SESSION_HANDOFF_RECEIPT_SCHEMA,
-        transferId: compact(ledger?.sessionHandoff?.transferId || '', 160),
-        sourceScopeKey: compact(ledger?.sessionHandoff?.sourceScopeKey || '', 196),
-        sourceFingerprintBefore: compact(ledger?.sessionHandoff?.sourceFingerprintBefore || '', 96),
-        sourceFingerprintAfter: compact(ledger?.sessionHandoff?.sourceFingerprintAfter || '', 96),
-        sourcePreserved: ledger?.sessionHandoff?.sourcePreserved === true,
-        ...(objectish(ledger?.sessionHandoff?.recoveryVaultHandoff) ? { recoveryVaultHandoff: ledger.sessionHandoff.recoveryVaultHandoff } : {}),
-        ...(objectish(ledger?.sessionHandoff?.partialMemoryHandoff) ? { partialMemoryHandoff: ledger.sessionHandoff.partialMemoryHandoff } : {}),
-        verified: ledger?.sessionHandoff?.verified === true,
-        adoptedAt: finiteNonNegativeInteger(ledger?.sessionHandoff?.adoptedAt, 0)
+        transferId: compact(workingLedger?.sessionHandoff?.transferId || '', 160),
+        sourceScopeKey: compact(workingLedger?.sessionHandoff?.sourceScopeKey || '', 196),
+        sourceFingerprintBefore: compact(workingLedger?.sessionHandoff?.sourceFingerprintBefore || '', 96),
+        sourceFingerprintAfter: compact(workingLedger?.sessionHandoff?.sourceFingerprintAfter || '', 96),
+        sourcePreserved: workingLedger?.sessionHandoff?.sourcePreserved === true,
+        ...(objectish(workingLedger?.sessionHandoff?.recoveryVaultHandoff) ? { recoveryVaultHandoff: workingLedger.sessionHandoff.recoveryVaultHandoff } : {}),
+        ...(objectish(workingLedger?.sessionHandoff?.partialMemoryHandoff) ? { partialMemoryHandoff: workingLedger.sessionHandoff.partialMemoryHandoff } : {}),
+        verified: workingLedger?.sessionHandoff?.verified === true,
+        adoptedAt: finiteNonNegativeInteger(workingLedger?.sessionHandoff?.adoptedAt, 0)
       },
-      portableImport: objectish(ledger?.portableImport) ? {
-        schema: compact(ledger.portableImport.schema || 'hayaku.portable_import.receipt.v1', 96),
-        mode: compact(ledger.portableImport.mode || '', 48),
-        sourceScopeKey: compact(ledger.portableImport.sourceScopeKey || '', 196),
-        sourceChatId: compact(ledger.portableImport.sourceChatId || '', 160),
-        targetScopeKey: compact(ledger.portableImport.targetScopeKey || '', 196),
-        targetChatId: compact(ledger.portableImport.targetChatId || '', 160),
-        envelopeDigest: compact(ledger.portableImport.envelopeDigest || '', 96),
-        importedAt: finiteNonNegativeInteger(ledger.portableImport.importedAt, 0),
-        archivedRecords: finiteNonNegativeInteger(ledger.portableImport.archivedRecords, 0),
-        matchedPairs: finiteNonNegativeInteger(ledger.portableImport.matchedPairs, 0),
-        importedRecords: finiteNonNegativeInteger(ledger.portableImport.importedRecords, 0),
-        ambiguousPairs: uniq(ensureArray(ledger.portableImport.ambiguousPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
-        unmatchedPairs: uniq(ensureArray(ledger.portableImport.unmatchedPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
-        archiveId: compact(ledger.portableImport.archiveId || '', 128),
-        verified: ledger.portableImport.verified === true,
-        durable: ledger.portableImport.durable === true
+      portableImport: objectish(workingLedger?.portableImport) ? {
+        schema: compact(workingLedger.portableImport.schema || 'hayaku.portable_import.receipt.v1', 96),
+        mode: compact(workingLedger.portableImport.mode || '', 48),
+        sourceScopeKey: compact(workingLedger.portableImport.sourceScopeKey || '', 196),
+        sourceChatId: compact(workingLedger.portableImport.sourceChatId || '', 160),
+        targetScopeKey: compact(workingLedger.portableImport.targetScopeKey || '', 196),
+        targetChatId: compact(workingLedger.portableImport.targetChatId || '', 160),
+        envelopeDigest: compact(workingLedger.portableImport.envelopeDigest || '', 96),
+        importedAt: finiteNonNegativeInteger(workingLedger.portableImport.importedAt, 0),
+        archivedRecords: finiteNonNegativeInteger(workingLedger.portableImport.archivedRecords, 0),
+        matchedPairs: finiteNonNegativeInteger(workingLedger.portableImport.matchedPairs, 0),
+        importedRecords: finiteNonNegativeInteger(workingLedger.portableImport.importedRecords, 0),
+        ambiguousPairs: uniq(ensureArray(workingLedger.portableImport.ambiguousPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
+        unmatchedPairs: uniq(ensureArray(workingLedger.portableImport.unmatchedPairs).map(value => finiteNonNegativeInteger(value, 0)).filter(Boolean), 4096),
+        archiveId: compact(workingLedger.portableImport.archiveId || '', 128),
+        verified: workingLedger.portableImport.verified === true,
+        durable: workingLedger.portableImport.durable === true
       } : null,
-      nativeBranchStorageBinding: objectish(ledger?.nativeBranchStorageBinding) && ledger.nativeBranchStorageBinding.schema === 'librarian.native_branch_storage_binding.v1'
-        ? { ...ledger.nativeBranchStorageBinding }
+      nativeBranchStorageBinding: objectish(workingLedger?.nativeBranchStorageBinding) && workingLedger.nativeBranchStorageBinding.schema === 'librarian.native_branch_storage_binding.v1'
+        ? { ...workingLedger.nativeBranchStorageBinding }
         : null,
       records,
       slotHeads,
-      tombstones: ensureArray(reconciled.ledger.tombstones)
-        .map(normalizeStorageTombstone).filter(Boolean).slice(-STORAGE_LEDGER_MAX_TOMBSTONES)
+      tombstones
     };
+    next.ledgerDigest = computeHayakuLedgerDigest(next);
     try { next.records=await attachHayakuSourceEvidence(scope,next.records,readsetFrame); }
     catch(error){return {durable:false,saved:false,storageState:'rejected',reason:String(error?.message||error),records:records.length,ledger};}
     let referenceContext=null,physical=next;
-    if(next.records.some(record=>record.captureRawRef)){
+    if(next.records.some(record=>record.captureRawRef && record.analysisState !== 'pending' && Boolean(record.raw))){
       try{
         const provider=localRecallPostingProvider(),binding=await localRecallPostingBinding(scope.key,provider);
         referenceContext={provider,binding,writes:0,writeChars:0,readChars:0,inventory:await captureRawInventory(scope.key,binding,provider)};
         const compactRecords=[];
         for(const record of next.records){
+          if(record.analysisState === 'pending' || !record.raw){compactRecords.push(record);continue;}
           let ref=captureRawRef(record.captureRawRef);
           if(ref&&(ref.scopeKey!==scope.key||ref.rawDigest!==stableHash64(record.raw)))ref=null;
           if(!ref)ref=await persistInlinePacketReference(scope,record,referenceContext);
@@ -45160,8 +46302,10 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         rawMigrationWrites:referenceContext?.writes||0,rawMigrationWriteChars:referenceContext?.writeChars||0};}
     }
     options.validatePreparedLedger?.(next);
+    const chunkedWrite = await prepareDirtyChunkLedgerWrite(scope, physical, options);
+    physical = chunkedWrite.physical;
     const serialized = JSON.stringify(physical);
-    const totalPacketChars = next.records.reduce((sum, record) => sum + record.raw.length, 0);
+    const totalPacketChars = next.records.reduce((sum, record) => sum + text(record?.raw || '').length, 0);
     const protectedRetentionTargetExceeded = next.records.length > STORAGE_LEDGER_MAX_RECORDS
       || totalPacketChars > STORAGE_LEDGER_MAX_TOTAL_CHARS;
     if (protectedRetentionTargetExceeded) {
@@ -45213,6 +46357,18 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       } else {
         storageState = 'indeterminate';
       }
+      // Verify only the newly written dirty chunks (unchanged historical chunks are not re-read).
+      if (storageState === 'confirmed' && ensureArray(chunkedWrite?.dirtyChunkWrites).length) {
+        for (const dirtyChunk of chunkedWrite.dirtyChunkWrites) {
+          const ckOutcome = await RisuCompat.getStorageItemOutcome(dirtyChunk.key, HAYAKU_STORAGE_IO_TIMEOUT_MS);
+          const ckVal = ckOutcome.state === 'fulfilled' ? ckOutcome.value : null;
+          if (typeof ckVal !== 'string' || stableHash64(ckVal) !== stableHash64(dirtyChunk.payload)) {
+            storageState = ckOutcome.state === 'rejected' ? 'rejected' : 'indeterminate';
+            readbackOutcome = ckOutcome;
+            break;
+          }
+        }
+      }
     }
     let referenceFailure='';
     if(referenceContext){try{
@@ -45251,6 +46407,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       }
     }
     const durable = storageState === 'confirmed';
+    const committedNextLedger = {
+      ...next,
+      _loadedLedgerRevision: durable ? next.ledgerRevision : expectedRev
+    };
+    if (durable && !isVerifiedNativeChatCopyScope(scope)) {
+      putCachedScopeLedger(scope.key, key, {
+        ...committedNextLedger,
+        enabled: true,
+        storageKey: key,
+        recordsIncluded: true
+      });
+    } else if (Memory.scopeLedgerCache instanceof Map) {
+      Memory.scopeLedgerCache.delete(scope.key);
+    }
     const result = {
       durable,
       saved: writeOutcome.state === 'fulfilled',
@@ -45275,7 +46445,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       rawMigrationWrites:referenceContext?.writes||0,rawMigrationWriteChars:referenceContext?.writeChars||0,
       rawMigrationReadbackChars:referenceContext?.readChars||0,
       rawReferenceVerificationReads:referenceContext?.verificationReads||0,rawReferenceVerificationChars:referenceContext?.verificationChars||0,
-      ledger: next
+      ledger: committedNextLedger
     };
     if (storageState === 'indeterminate') {
       // This manual operation's proof ends here. The generic reconciliation
@@ -47864,7 +49034,11 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     for (const value of direct) {
       if (typeof value === 'string' && value.trim()) return value;
       if (Array.isArray(value)) {
-        const joined = value.map(item => typeof item === 'string' ? item : text(item?.text || item?.content || '')).filter(Boolean).join('\n');
+        const joined = value
+          .filter(item => !(item && typeof item === 'object' && (item.thought === true || item.type === 'thinking' || item.type === 'redacted_thinking')))
+          .map(item => typeof item === 'string' ? item : text(item?.text || item?.content || ''))
+          .filter(Boolean)
+          .join('\n');
         if (joined.trim()) return joined;
       }
     }
@@ -47963,6 +49137,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const ledger=options.operationLedger||MemorySuiteExecutionContract.createLedger({maxRequests:plan.maxPhysicalCalls,signal:options.signal,deadlineAt,isCurrent:options.isCurrent});
     const settings = await loadSettings(false);
     const allowPlugins = settings?.risuAuxAllowPlugins !== false;
+    const resolvedMode = resolveHayakuLlmMode(settings, options);
     const resolution = nativeLlmApiResolution();
     const api = resolution.api;
     if (!api) {
@@ -48010,7 +49185,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
               role: compact(message?.role || 'user', 16),
               content: text(message?.content || '')
             })),
-            mode: 'otherAx',
+            mode: resolvedMode,
             allowPlugins
           });
         } catch (error) {
@@ -48085,7 +49260,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           responseType: compact(response?.type || typeof response, 48),
           transport: 'risuai.runLLMModel',
           apiSource: resolution.source,
-          mode: 'otherAx',
+          mode: resolvedMode,
           allowPlugins,
           invocationPlan:plan, completionEnvelope, execution:ledger.snapshot(),
           staticModel: null
@@ -48105,12 +49280,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const probe = Memory.nativeRecovery.auxiliaryProbe || { inFlight: false, last: null };
     const resolution = nativeLlmApiResolution();
     const allowPlugins = Memory.settings?.risuAuxAllowPlugins !== false;
+    const resolvedMode = resolveHayakuLlmMode(Memory.settings);
     return clone({
       schema: HAYAKU_AUXILIARY_PROBE_SCHEMA,
       available: Boolean(resolution.api),
       apiSource: resolution.source,
       transport: 'risuai.runLLMModel',
-      mode: 'otherAx',
+      mode: resolvedMode,
       allowPlugins,
       staticModel: false,
       sessionOnly: true,
@@ -48128,6 +49304,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const settings = await loadSettings(options.automatic === true);
     if (options.automatic === true && (settings?.enabled === false || Memory.unloaded || !ownsRuntime())) return { ok: false, status: 'cancelled', submitted: false };
     const allowPlugins = settings?.risuAuxAllowPlugins !== false;
+    const resolvedMode = resolveHayakuLlmMode(settings, options);
     const resolution = nativeLlmApiResolution();
     const startedAt = now();
     const probeId = `hayaku-otherax-probe-${startedAt}-${stableHash64(`${startedAt}\u0001${Memory.generationAttemptSequence}`)}`;
@@ -48142,7 +49319,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       available: Boolean(resolution.api),
       apiSource: resolution.source,
       transport: 'risuai.runLLMModel',
-      mode: 'otherAx',
+      mode: resolvedMode,
       allowPlugins,
       staticModel: false,
       sessionOnly: true,
@@ -48349,6 +49526,14 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     .filter(Boolean)
     .join('\n\n---\n\n')
     .slice(-HAYAKU_NATIVE_CONTEXT_MAX_CHARS);
+  const compactNativeWireContext = (contextOnly = '', maxChars = 700) => {
+    const cleaned = stripNativeModelMetadata(contextOnly).trim();
+    if (!cleaned) return '';
+    const segments = cleaned.split(/\n\n---\n\n/).map(part => part.trim()).filter(Boolean);
+    const latest = segments.at(-1) || cleaned;
+    const limit = Math.max(120, Number(maxChars || 700) || 700);
+    return latest.length > limit ? latest.slice(-limit).trim() : latest;
+  };
   const nativeAnalysisUserPrompt = (chunk, contextOnly = '') => [
     chunk?.kind === 'assistant_only' ? '[TARGET ASSISTANT-ONLY NARRATIVE]' : '[TARGET TURN]',
     stripNativeModelMetadata(chunk?.text || '').trim(),
@@ -49330,7 +50515,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         await assertHayakuSourceScope(context.scopeKey||context.repairTarget?.scopeKey||'',Number(chunk.startTurn||chunk.turn||context.repairTarget?.pairIndex||0),Number(chunk.endTurn||chunk.turn||context.repairTarget?.pairIndex||0));
         llm = await runNativeOtherAx(requestMessages,{taskKind:kind==='cold_start'?'hayaku_cold_start':'hayaku_packet_recovery',extraCalls,operationLedger,signal:context.signal,deadlineAt:context.deadlineAt,isCurrent:context.isCurrent});
         candidate = parseNativeResponseForAdmission(llm.content);
-        if (!candidate) throw new Error('native_analysis_json_not_found');
         let packetCandidate = candidate;
         let groundingReceipt = null;
         let envelopeHash = '';
@@ -49589,26 +50773,34 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         for(const unit of targetUnits)await assertHayakuSourceScope(context.scopeKey||'',Number(unit.startTurn||unit.turn||0),Number(unit.endTurn||unit.turn||0));
         llm = await runNativeOtherAx(requestMessages,{taskKind:'hayaku_cold_start',extraCalls,operationLedger,signal:context.signal,deadlineAt:context.deadlineAt,isCurrent:context.isCurrent});
         calls += 1;
-        envelope = parseNativeResponseForAdmission(llm.content);
-        // Recover independently identified units even if a sibling or outer wrapper
-        // is malformed. Never assign a packet to a turn from array position.
-        const batchRows=[];let visited=0;
-        const visit=(node,depth=0)=>{
-          if(!node||typeof node!=='object'||depth>12||++visited>512)return;
-          if(!Array.isArray(node)&&Number.isInteger(Number(node.unitOrdinal))&&node.unitOrdinal!=null&&objectish(node.packet)) {batchRows.push(node);return;}
-          for(const value of Object.values(node))visit(value,depth+1);
-        };
-        visit(envelope);
-        if (!batchRows.length) {
+        let jsonBatchError = null;
+        const batchRows = [];
+        try {
+          envelope = parseNativeResponseForAdmission(llm.content);
+          // Recover independently identified units even if a sibling or outer wrapper
+          // is malformed. Never assign a packet to a turn from array position.
+          let visited = 0;
+          const visit = (node, depth = 0) => {
+            if (!node || typeof node !== 'object' || depth > 12 || ++visited > 512) return;
+            if (!Array.isArray(node) && Number.isInteger(Number(node.unitOrdinal)) && node.unitOrdinal != null && objectish(node.packet)) { batchRows.push(node); return; }
+            for (const value of Object.values(node)) visit(value, depth + 1);
+          };
+          visit(envelope);
+        } catch (parseErr) {
+          jsonBatchError = parseErr;
+        }
+        if (batchRows.length) {
+          for (const row of batchRows) {
+            const ordinal = Number(row?.unitOrdinal);
+            if (!Number.isFinite(ordinal)) continue;
+            if (entriesByOrdinal.has(ordinal)) duplicateOrdinals.add(ordinal);
+            else entriesByOrdinal.set(ordinal, {schema:HAYAKU_NATIVE_REPAIR_OUTPUT_SCHEMA,packet:row.packet,grounding:ensureArray(row.grounding)});
+          }
+        } else {
+          if (jsonBatchError) throw jsonBatchError;
           const error = new Error('native_cold_start_batch_envelope_invalid');
           error.code = 'HAYAKU_NATIVE_BATCH_ENVELOPE_INVALID';
           throw error;
-        }
-        for (const row of batchRows) {
-          const ordinal = Number(row?.unitOrdinal);
-          if (!Number.isFinite(ordinal)) continue;
-          if (entriesByOrdinal.has(ordinal)) duplicateOrdinals.add(ordinal);
-          else entriesByOrdinal.set(ordinal, {schema:HAYAKU_NATIVE_REPAIR_OUTPUT_SCHEMA,packet:row.packet,grounding:ensureArray(row.grounding)});
         }
       } catch (error) {
         envelopeError = error;
@@ -49630,8 +50822,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
             error = new Error(`native_cold_start_batch_missing_ordinal:${ordinal}`);
             error.code = 'HAYAKU_NATIVE_BATCH_MISSING_ORDINAL';
           } else {
+            const rawEntry = entriesByOrdinal.get(ordinal);
             // Same packaging normalization as the single-unit path (executeNativeAnalysisAttempt).
-            candidate = normalizeNativeRepairEnvelope(entriesByOrdinal.get(ordinal));
+            candidate = normalizeNativeRepairEnvelope(rawEntry);
             try {
               const shape=validateNativeRepairEnvelopeShape(candidate);
               if(shape.ok!==true)throw Object.assign(new Error('native_cold_start_unit_envelope_invalid:'+shape.reason),{validation:shape});
@@ -51097,9 +52290,14 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const worldline = reconcileTurnWorldline(ledger?.worldline, snapshot, scope);
     const binding = bindStorageLedgerToSnapshot({ ...ledger, worldline }, snapshot, worldline);
     const coverage = exactHayakuTurnCoverage(snapshot, binding.ledger, scope?.key || '');
+    // Pull sync records every unanalyzed turn as a pending raw placeholder. Those hold no
+    // memory, so they must not make Cold Start refuse a chat that HAYAKU never analyzed.
+    const isPendingPlaceholder = record => (record?.analysisState === 'pending' || record?.packetType === 'pending_raw')
+      && !text(record?.raw || '').trim();
+    const pendingPlaceholders = ensureArray(ledger?.records).filter(isPendingPlaceholder).length;
     const localLogicalRecords = Math.max(
-      logicalHayakuRecordCount(ledger),
-      Math.max(0, Number(ledger?.logicalRecordCount || 0) || 0)
+      logicalHayakuRecordCount({ ...(ledger || {}), records: ensureArray(ledger?.records).filter(record => !isPendingPlaceholder(record)) }),
+      Math.max(0, (Number(ledger?.logicalRecordCount || 0) || 0) - pendingPlaceholders)
     );
     const archivedRecords = Math.max(
       0,
@@ -52478,6 +53676,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const requestChannel = 'gradia_memory_read_request_v1', responseChannel = 'gradia_memory_read_response_v1';
   const readerId = 'serial_gradation_agents_for_rp';
   const ids = { libra: 'libra', hayaku: 'hayaku_locator_continuity', flashback: 'flashback_memory' };
+  const extraIds = options.extraIds && typeof options.extraIds === 'object'
+    ? Object.fromEntries(Object.entries(options.extraIds).filter(([k, v]) => typeof k === 'string' && k && typeof v === 'string' && v && !Object.hasOwn(ids, k)))
+    : {};
+  const allIds = { ...ids, ...extraIds };
   const { fingerprint, byteLength } = options.primitives;
   const fail = code => { throw Object.assign(new Error(code), { code }); };
   const api = () => typeof options.api === 'function' ? options.api() : options.api;
@@ -52486,6 +53688,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const native = scope => ({ characterId: scope?.characterId, chatId: scope?.chatId });
   const validScope = scope => ['scopeKey', 'characterId', 'chatId'].every(key => typeof scope?.[key] === 'string'
     && scope[key].length > 0 && scope[key].length <= 512 && !/[\0\r\n]/.test(scope[key]));
+  const validVisibleMessageIds = value => Array.isArray(value) && value.length <= 128
+    && value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 160 && !/[\0\r\n]/.test(item));
+  const isValidStructuredMemoryV2 = value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || value.schema !== 'memory-suite.structured-memory.v2'
+      || typeof value.owner !== 'string' || !value.owner) return false;
+    try { return byteLength(JSON.stringify(value)) <= 262144; } catch (_) { return false; }
+  };
   const budget = value => Number.isSafeInteger(value) && value >= 1 && value <= 33554432;
   let disposed = false, registered = false, sequence = 0;
   const instance = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -52528,11 +53738,11 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       else if (action === 'select') {
         // Server storage is read through the server, but only the owner decides what is relevant.
         if (typeof options.select !== 'function' || typeof message.queryText !== 'string' || byteLength(message.queryText) > 16384) fail('LIB_READ_REQUEST_INVALID');
-        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000))) fail('LIB_READ_REQUEST_INVALID');
+        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000)) || (message.protocolVersion !== undefined && message.protocolVersion !== 1 && message.protocolVersion !== 2) || (message.visibleMessageIds !== undefined && !validVisibleMessageIds(message.visibleMessageIds))) fail('LIB_READ_REQUEST_INVALID');
         const value = await options.boundary();
         if (!validScope(value?.scope) || value.transition || value.migrationRequired === true) fail('LIB_READ_BOUNDARY_CHANGED');
         if (!same(native(value.scope), message.native)) fail('LIB_READ_NATIVE_SCOPE_CHANGED');
-        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}) });
+        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}), ...(message.protocolVersion ? { protocolVersion: message.protocolVersion } : {}), ...(Array.isArray(message.visibleMessageIds) ? { visibleMessageIds: message.visibleMessageIds } : {}) });
         result = { ...(selection && typeof selection === 'object' ? selection : {}), owner: options.owner, source: 'plugin_ipc', readOnly: true, scope: value.scope, engine: { source: 'owner_selection' } };
       }
       else if (action === 'current') {
@@ -52586,12 +53796,12 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     issued.delete(receipt);
     // A release uses the capture ID and also cancels an owner operation that is
     // still running; it never releases an unrelated request's receipt.
-    return send(ids[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
+    return send(allIds[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
   };
   const readerHandler = (message, metadata = {}) => {
     if (disposed || message?.schema !== schema || message.kind !== 'response') return;
     const record = pending.get(message.id);
-    if (!record || metadata.sender !== ids[record.owner] || message.action !== record.action) return;
+    if (!record || metadata.sender !== allIds[record.owner] || message.action !== record.action) return;
     if (!message.error && record.action === 'capture' && message.result?.receipt !== message.id) {
       record.finish(Object.assign(new Error('LIB_READ_RESPONSE_INVALID'), { code: 'LIB_READ_RESPONSE_INVALID' })); return;
     }
@@ -52630,7 +53840,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         action === 'describe' ? (options.describeTimeoutMs || 3000) : (options.timeoutMs || 25000));
       pending.set(id, record); signal?.addEventListener('abort', record.abort, { once: true });
       if (signal?.aborted) { record.abort(); return; }
-      void send(ids[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
+      void send(allIds[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
         .catch(() => record.finish(Object.assign(new Error('LIB_READ_IPC_UNAVAILABLE'), { code: 'LIB_READ_IPC_UNAVAILABLE' })));
     });
   };
@@ -52646,7 +53856,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }));
     if (disposed) fail('LIB_READ_CANCELED');
     // Stable owner order is part of binding identity, independent of RPC order.
-    const ordered = Object.fromEntries(Object.keys(ids).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
+    const ordered = Object.fromEntries(Object.keys(allIds).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
     // Keep each owner's refusal (scope unavailable, boundary changed, IPC unavailable)
     // so diagnostics can tell why an owner is missing. Storage mode is not a reason.
     if (!Object.keys(ordered).length) throw Object.assign(new Error('LIB_READ_PLUGIN_OWNERS_UNAVAILABLE'), { code: 'LIB_READ_PLUGIN_OWNERS_UNAVAILABLE', unavailable });
@@ -52663,7 +53873,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       if (result?.owner !== owner || result.source !== 'plugin_ipc' || result.readOnly !== true || typeof result.content !== 'string'
         || !result.scope || typeof result.scope !== 'object'
         || result.scope.characterId !== scope?.characterId || result.scope.chatId !== scope?.chatId) fail('LIB_READ_RESPONSE_INVALID');
-      return { owner, content: result.content, scope: result.scope, engine: result.engine || null };
+      return {
+        owner,
+        content: result.content,
+        scope: result.scope,
+        engine: result.engine || null,
+        ...(result.storyClock && typeof result.storyClock === 'object' ? { storyClock: result.storyClock } : {}),
+        ...(isValidStructuredMemoryV2(result.structured) ? { structured: result.structured } : {})
+      };
     } catch (error) {
       if (signal?.aborted || /CANCELED/.test(error?.code || '')) throw error;
       if (/IPC_UNAVAILABLE|TIMEOUT|SCOPE_UNAVAILABLE|BOUNDARY_CHANGED|NATIVE_SCOPE_CHANGED|OWNER_UNAVAILABLE|UNIFIED_UNAVAILABLE/.test(error?.code || '')) return { absent: true, code: error.code || 'LIB_READ_OWNER_UNAVAILABLE' };
@@ -52796,7 +54013,8 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       select: async (queryText, check, hints = {}) => {
         const selected = await handleBeforeRequest(await hayakuRecallRequestFor(queryText, hints.recentChatTurns), 'model', { recallOnly: true, requestChars: hints.requestChars || 0, recallBudgetChars: hints.recallBudgetChars || 0 });
         check?.();
-        return { content: text(selected?.recallPrompt || '').trim() };
+        const content = text(selected?.recallPrompt || '').trim();
+        return { content, ...(content && selected?.structured ? { structured: selected.structured } : {}) };
       },
       capture: async (request, authority) => {
         // The snapshot only proves currentness; what GRADIA reads is HAYAKU's own selection.
@@ -53654,7 +54872,6 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           if(result.durable!==true)throw Error(result.reason||'CAPTURE_RAW_REPLAY_COMMIT_FAILED');
           state.replayed++;state.seen.add(key);Memory.lastCaptureReceipt={...receipt,reason:'capture_raw_restart_readback_verified'};
           Memory.lastStorageCapture={...result,source:'capture_raw_restart_replay',scopeKey:scope.key};
-          scheduleFinalizedBindingMonitor(pending,{source:'capture_raw_restart_replay',durable:true,saved:result.saved===true,packetGroupComplete:true});
         }
         state.complete=!deferredActive&&pendingCount<=64;state.reason=deferredActive?'active_capture_deferred':state.complete?'replay_complete':'bounded_replay_pending';
       }catch(error){state.reason=compact(error?.message||error,180);state.retryAt=now()+5000;}
@@ -53786,18 +55003,9 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         Memory.lastStorageCapture,
         result.durable === true ? 'success' : 'warn'
       );
-      if (pending && result.durable === true) {
-        scheduleFinalizedBindingMonitor(pending, {
-          source: captureSource,
-          durable: result.durable === true,
-          saved: result.saved === true,
-          reason: result.reason || '',
-          packetGroupComplete: result.packetGroupComplete === true
-        });
-        if (captureSource === 'afterRequest') {
-          stopFinalizedCaptureMonitor(pending);
-          removePendingCapture(pending);
-        }
+      if (pending && result.durable === true && captureSource === 'afterRequest') {
+        stopFinalizedCaptureMonitor(pending);
+        removePendingCapture(pending);
       }
       if (persistenceKey && result.durable === true) {
         Memory.capturePersistRecent.set(persistenceKey, {
@@ -53991,7 +55199,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     };
   };
   const afterRequestCaptureSourceCurrent = (scope,pending) => afterRequestCaptureSourceDetail(scope,pending).ok;
-  const repairCurrentPacketInsideAfterRequest = async (content = '', requestType = '') => {
+  const repairCurrentPacketInsideAfterRequest = async (content = '', requestType = '', options = {}) => {
     let source = text(content);
     const normalizedType = text(requestType || 'model').trim().toLowerCase();
     if (normalizedType !== 'model' || Memory.unloaded || !ownsRuntime()) return source;
@@ -54053,6 +55261,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     // otherAX canonical-packet mode: Other Ax is the packet writer, so the
     // afterRequest auto-repair switch does not gate it.
     const otherAxCanonicalPacket = pending.otherAxCanonicalPacket === true;
+    // The afterRequest hook keeps otherAX turns non-blocking: every such turn needs an Other AX
+    // call, so the response returns at once and the chat_output AutoSync writes the canonical
+    // packet to the ledger (afterRequestRepair stays unattempted, which is what lets it run).
+    if (otherAxCanonicalPacket && options.deferOtherAxCanonical === true) return source;
     // Outside otherAX turns the saved switch decides, and otherAX mode pauses it: the two never run together.
     if (!otherAxCanonicalPacket && !afterRequestAutoRepairActive()) {
       pending.afterRequestRepair = { attempted: false, enabled: false, outcome: Memory.settings?.otherAxCanonicalPacket === true ? 'otherax_canonical_mode' : 'disabled_journal_only', attemptedAt: now() };
@@ -54286,7 +55498,749 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     if (!expectedHash || !actualHash || expectedHash !== actualHash) return [];
     return [verified];
   };
+  const syncLiveChatHayaku = async (scopeInput = null, options = {}) => {
+    if (Memory.unloaded || !ownsRuntime()) {
+      return { ok: false, skipped: true, reason: 'runtime_inactive', pendingTurns: [] };
+    }
+    const targetScope = (scopeInput?.key && Array.isArray(scopeInput?.chatMessages))
+      ? scopeInput
+      : await RisuCompat.currentChatScope();
+    if (!targetScope?.confident || !targetScope?.key) {
+      return { ok: false, skipped: true, reason: targetScope?.reason || 'scope_unavailable', pendingTurns: [] };
+    }
+    const ledger = options.ledger || await loadStorageLedger(targetScope);
+    if (ledger?.enabled === false && options.allowDisabled !== true) {
+      return { ok: false, skipped: true, reason: ledger.reason || 'storage_unavailable', pendingTurns: [], ledger };
+    }
+    const snapshot = options.snapshot || authoritativeChatSnapshot(targetScope.chatMessages, targetScope);
+    const worldline = reconcileTurnWorldline(ledger.worldline, snapshot, targetScope);
+    const activeNodesByPairIndex = worldlineNodesByPairIndex(worldline, { activeOnly: true });
+    const worldlineChanged = stableHash64(JSON.stringify(normalizeTurnWorldline(ledger.worldline)))
+      !== stableHash64(JSON.stringify(worldline));
+    const pairs = ensureArray(snapshot?.conversationPairs)
+      .filter(pair => Number(pair?.pairIndex || 0) > 0 && pair?.assistantVisibleHash)
+      .sort((a, b) => Number(a.pairIndex || 0) - Number(b.pairIndex || 0));
+
+    let prevChain = 'root';
+    const pairInfos = pairs.map(pair => {
+      const userHash = compact(pair.userHash || stableHash64(text(pair.userVisibleText || pair.userText || '')), 96);
+      const assistantVisibleHash = compact(pair.assistantVisibleHash || stableHash64(text(pair.assistantVisibleText || '')), 96);
+      prevChain = stableHash64([prevChain, userHash, assistantVisibleHash].join('\u0001'));
+      return { pair, chainKey: prevChain, userHash, assistantVisibleHash };
+    });
+
+    const existingRecords = ensureArray(ledger.records);
+    const byChainKey = new Map();
+    const byExactTurn = new Map();
+    const byAssistant = new Map();
+    const byPairIndexReady = new Map();
+    const isActiveMatchCandidate = rec => (
+      rec
+      && rec.inheritedSessionHistory !== true
+      && rec.archiveReferenceOnly !== true
+      && rec.origin !== 'inherited'
+      && rec.auditRetained !== true
+      && !['tombstoned', 'quarantined', 'superseded'].includes(text(rec.recordState || '').toLowerCase())
+    );
+    const scoreRec = rec => {
+      if (rec?.analysisState === 'pending' || !rec?.raw) return 1;
+      let score = 2;
+      if (rec?.ownerTurnNodeId) score += 2;
+      if (rec?.captureSource && rec.captureSource !== 'pull_live_chat') score += 1;
+      return score;
+    };
+    const putBest = (map, k, rec) => {
+      if (!k) return;
+      const cur = map.get(k);
+      if (!cur || scoreRec(rec) > scoreRec(cur) || (scoreRec(rec) === scoreRec(cur) && Number(rec.updatedAt || rec.capturedAt || 0) >= Number(cur.updatedAt || cur.capturedAt || 0))) {
+        map.set(k, rec);
+      }
+    };
+    // A multi-turn record (a legacy range packet or a range recovery) is one memory for all
+    // of its turns. It is never rebound to a single pair; its turns count as remembered.
+    const rangeCoverByTurn = new Map();
+    const multiTurnRange = rec => {
+      const range = storageRecordTurnRange(rec);
+      const start = Number(range?.turnStart || 0), end = Number(range?.turnEnd || 0);
+      return start > 0 && end > start ? { start, end } : null;
+    };
+    for (const rec of existingRecords) {
+      if (!isActiveMatchCandidate(rec)) continue;
+      const range = multiTurnRange(rec);
+      if (range) {
+        if (rec.analysisState !== 'pending' && Boolean(rec.raw)) {
+          for (let turn = range.start; turn <= range.end; turn += 1) rangeCoverByTurn.set(turn, rec);
+        }
+        continue;
+      }
+      if (rec.chainKey) putBest(byChainKey, rec.chainKey, rec);
+      if (rec.targetPairIndex && rec.assistantVisibleHash) {
+        if (rec.userHash) putBest(byExactTurn, `${rec.targetPairIndex}:${rec.userHash}:${rec.assistantVisibleHash}`, rec);
+        putBest(byAssistant, `${rec.targetPairIndex}:${rec.assistantVisibleHash}`, rec);
+      }
+      if (rec.analysisState !== 'pending' && Boolean(rec.raw) && Number(rec.targetPairIndex || 0) > 0) {
+        const pIdx = Number(rec.targetPairIndex);
+        const list = byPairIndexReady.get(pIdx) || [];
+        list.push(rec);
+        byPairIndexReady.set(pIdx, list);
+      }
+    }
+
+    let changed = worldlineChanged;
+    const activeIds = new Set();
+    const readyPairIndexes = new Set();
+    const replacements = new Map();
+    const additions = [];
+    const pendingTurns = [];
+    let readyCount = 0;
+    // Cold Start stores its packets as historical group records that carry no live pair
+    // index, so the matching above never sees them. A turn they cover is memory already:
+    // it gets no pending placeholder (and no automatic re-analysis), and an old placeholder
+    // is dropped by the cleanup below. Computed only when such records exist.
+    let storedMemoryCoveredTurns = null;
+    const coveredByStoredMemory = pairIndex => {
+      if (!storedMemoryCoveredTurns) {
+        storedMemoryCoveredTurns = new Set();
+        if (existingRecords.some(rec => rec?.captureSource === 'bridge_cold_start' || rec?.captureSource === 'shared_archive_layer')) {
+          const coverageLedger = bindStorageLedgerToSnapshot({ ...ledger, worldline }, snapshot, worldline).ledger;
+          for (const turn of ensureArray(exactHayakuTurnCoverage(snapshot, coverageLedger, targetScope.key).coveredTurns)) {
+            storedMemoryCoveredTurns.add(Number(turn));
+          }
+        }
+      }
+      return storedMemoryCoveredTurns.has(Number(pairIndex));
+    };
+    // A packet the current request wrote (by the response model or the afterRequest repair)
+    // belongs to its pending capture, which records it with the request lineage and author.
+    // A pull that runs first must not adopt it as an anonymous pull record; once the capture
+    // is consumed (or superseded by the next request) the pull binds that capture normally.
+    let pendingCapturePairs = null;
+    const ownedByPendingCapture = pair => {
+      if (!pendingCapturePairs) {
+        pendingCapturePairs = new Set();
+        for (const pending of ensureArray(prunePendingCaptures())) {
+          if (pending?.scope?.key !== targetScope.key) continue;
+          const pairIndex = Math.max(1, Number(pending?.lineage?.targetPairIndex || 1) || 1);
+          const candidate = pairs.find(row => Number(row?.pairIndex || 0) === pairIndex);
+          if (candidate && pendingPairIdentityMatch(pending, candidate, snapshot).matched) pendingCapturePairs.add(pairIndex);
+        }
+      }
+      return pendingCapturePairs.has(Number(pair?.pairIndex || 0));
+    };
+
+    for (const { pair, chainKey, userHash, assistantVisibleHash } of pairInfos) {
+      const assistantMsg = ensureArray(targetScope.chatMessages)[pair.assistantMessageIndex];
+      const assistantRawText = unescapeRisuStoredPayload(
+        hasOwnProperty(assistantMsg, 'data') ? assistantMsg.data : rawMessagePayload(assistantMsg)
+      ) || text(pair.assistantText || '');
+      const activeNode = activeWorldlineNodeForPair(worldline, pair, activeNodesByPairIndex);
+      let matched = byChainKey.get(chainKey)
+        || byExactTurn.get(`${pair.pairIndex}:${userHash}:${assistantVisibleHash}`)
+        || byAssistant.get(`${pair.pairIndex}:${assistantVisibleHash}`)
+        || null;
+      if (!matched || matched.analysisState === 'pending') {
+        const pairReadyCandidates = (byPairIndexReady.get(Number(pair.pairIndex)) || [])
+          .filter(rec => hayakuSameTurnSource(rec, pair))
+          .sort((a, b) => scoreRec(b) - scoreRec(a) || Number(b.updatedAt || b.capturedAt || 0) - Number(a.updatedAt || a.capturedAt || 0));
+        if (pairReadyCandidates.length) matched = pairReadyCandidates[0];
+      }
+      const rangeCover = rangeCoverByTurn.get(Number(pair.pairIndex));
+      if (rangeCover) activeIds.add(rangeCover.recordId);
+      if (rangeCover && (!matched || matched.analysisState === 'pending')) {
+        // An old placeholder for this turn is dropped by the cleanup below.
+        readyPairIndexes.add(Number(pair.pairIndex));
+        readyCount += 1;
+        continue;
+      }
+
+      let inlinePacketRecord = null;
+      if ((!matched || matched.analysisState === 'pending') && assistantRawText.includes(PACKET_START) && ownedByPendingCapture(pair)) {
+        if (matched) activeIds.add(matched.recordId);
+        continue;
+      }
+      if ((!matched || matched.analysisState === 'pending') && assistantRawText.includes(PACKET_START)) {
+        const inlineInsp = packetCaptureInspectionFromText(assistantRawText);
+        const candidate = ensureArray(inlineInsp.packets).at(-1) || ensureArray(inlineInsp.repairablePackets).at(-1) || null;
+        const candidateObj = candidate?.parsed || candidate?.packet || (candidate?.raw ? safeJsonParse(candidate.raw, null) : null);
+        if (objectish(candidateObj)) {
+          const admitted = admitRegularPacket(candidateObj, assistantRawText);
+          if (admitted?.ok && admitted.packet) {
+            const rawStr = JSON.stringify(admitted.packet);
+            const packetHash = stableHash64(rawStr);
+            const packetType = compact(admitted.packet?.meta?.packet_type || 'current_snapshot', 48).toLowerCase();
+            inlinePacketRecord = normalizeStorageRecord({
+              recordId: (matched && matched.analysisState !== 'pending') ? matched.recordId : `pull_${chainKey}:${packetType}`,
+              raw: rawStr,
+              hash: packetHash,
+              analysisState: 'ready',
+              recordState: 'active',
+              origin: 'live',
+              chainKey,
+              targetPairIndex: pair.pairIndex,
+              userMessageIndex: pair.userMessageIndex,
+              assistantMessageIndex: pair.assistantMessageIndex,
+              userHash,
+              userMessageIdHash: compact(pair.userMessageIdHash || '', 96),
+              assistantVisibleHash,
+              assistantMessageIdHash: compact(pair.assistantMessageIdHash || '', 96),
+              sourceRawDigest: compact(pair.sourceRawDigest || '', 96),
+              ownerTurnNodeId: compact(activeNode?.turnNodeId || '', 96),
+              logicalTurnId: compact(activeNode?.logicalTurnId || '', 96),
+              parentTurnNodeId: compact(activeNode?.parentTurnNodeId || '', 96),
+              boundAt: activeNode ? (matched?.boundAt || now()) : 0,
+              auditRetained: false,
+              sourceUserText: text(pair.userVisibleText || pair.userText || ''),
+              sourceAssistantText: text(pair.assistantVisibleText || ''),
+              captureSource: 'pull_live_chat',
+              packetType,
+              capturedAt: matched?.capturedAt || now(),
+              updatedAt: now()
+            });
+            if (inlinePacketRecord) inlinePacketRecord.slotId = storageRecordSlotId(inlinePacketRecord);
+          }
+        }
+      }
+
+      if (inlinePacketRecord) {
+        if (matched) {
+          if (matched.recordId !== inlinePacketRecord.recordId) {
+            replacements.set(matched.recordId, null);
+            additions.push(inlinePacketRecord);
+          } else {
+            replacements.set(matched.recordId, inlinePacketRecord);
+          }
+        } else {
+          additions.push(inlinePacketRecord);
+        }
+        activeIds.add(inlinePacketRecord.recordId);
+        readyPairIndexes.add(Number(pair.pairIndex));
+        readyCount += 1;
+        changed = true;
+        continue;
+      }
+
+      if (matched && matched.analysisState !== 'pending' && Boolean(matched.raw)) {
+        const uTxt = text(pair.userVisibleText || pair.userText || '');
+        const aTxt = text(pair.assistantVisibleText || '');
+        const nextOwnerId = compact(activeNode?.turnNodeId || matched.ownerTurnNodeId || '', 96);
+        const nextLogicalId = compact(activeNode?.logicalTurnId || matched.logicalTurnId || '', 96);
+        const nextParentId = compact(activeNode?.parentTurnNodeId || matched.parentTurnNodeId || '', 96);
+        const nextBoundAt = matched.boundAt || (nextOwnerId ? now() : 0);
+        const nextSourceRawDigest = compact(pair.sourceRawDigest || matched.sourceRawDigest || '', 96);
+        const candidateBound = {
+          ...matched,
+          recordState: 'active',
+          origin: 'live',
+          chainKey,
+          targetPairIndex: pair.pairIndex,
+          userMessageIndex: pair.userMessageIndex,
+          assistantMessageIndex: pair.assistantMessageIndex,
+          userHash: compact(userHash || matched.userHash || '', 96),
+          userMessageIdHash: compact(pair.userMessageIdHash || matched.userMessageIdHash || '', 96),
+          assistantVisibleHash: compact(assistantVisibleHash || matched.assistantVisibleHash || '', 96),
+          assistantMessageIdHash: compact(pair.assistantMessageIdHash || matched.assistantMessageIdHash || '', 96),
+          sourceRawDigest: nextSourceRawDigest,
+          ownerTurnNodeId: nextOwnerId,
+          logicalTurnId: nextLogicalId,
+          parentTurnNodeId: nextParentId,
+          boundAt: nextBoundAt,
+          auditRetained: false,
+          sourceUserText: uTxt,
+          sourceAssistantText: aTxt
+        };
+        const nextSlotId = storageRecordSlotId(candidateBound);
+        if (matched.recordState !== 'active'
+          || matched.chainKey !== chainKey
+          || Number(matched.targetPairIndex || 0) !== Number(pair.pairIndex)
+          || text(matched.sourceUserText || '') !== uTxt
+          || text(matched.sourceAssistantText || '') !== aTxt
+          || text(matched.ownerTurnNodeId || '') !== nextOwnerId
+          || text(matched.logicalTurnId || '') !== nextLogicalId
+          || text(matched.parentTurnNodeId || '') !== nextParentId
+          || !matched.boundAt && nextBoundAt > 0
+          || text(matched.userHash || '') !== candidateBound.userHash
+          || text(matched.assistantVisibleHash || '') !== candidateBound.assistantVisibleHash
+          || text(matched.sourceRawDigest || '') !== nextSourceRawDigest
+          || text(matched.slotId || '') !== nextSlotId
+          || matched.auditRetained === true) {
+          replacements.set(matched.recordId, {
+            ...candidateBound,
+            slotId: nextSlotId,
+            updatedAt: now()
+          });
+          changed = true;
+        }
+        activeIds.add(matched.recordId);
+        readyPairIndexes.add(Number(pair.pairIndex));
+        readyCount += 1;
+        continue;
+      }
+
+      if (coveredByStoredMemory(pair.pairIndex)) {
+        readyPairIndexes.add(Number(pair.pairIndex));
+        readyCount += 1;
+        continue;
+      }
+
+      const uTxt = text(pair.userVisibleText || pair.userText || '');
+      const aTxt = text(pair.assistantVisibleText || '');
+      const pendingRec = normalizeStorageRecord({
+        recordId: matched?.recordId || `pull_${chainKey}`,
+        raw: '',
+        hash: '',
+        analysisState: 'pending',
+        recordState: 'active',
+        origin: 'live',
+        chainKey,
+        targetPairIndex: pair.pairIndex,
+        userMessageIndex: pair.userMessageIndex,
+        assistantMessageIndex: pair.assistantMessageIndex,
+        userHash,
+        userMessageIdHash: compact(pair.userMessageIdHash || '', 96),
+        assistantVisibleHash,
+        assistantMessageIdHash: compact(pair.assistantMessageIdHash || '', 96),
+        sourceUserText: uTxt,
+        sourceAssistantText: aTxt,
+        captureSource: 'pull_live_chat',
+        capturedAt: matched?.capturedAt || now(),
+        updatedAt: now()
+      });
+      if (pendingRec) {
+        if (matched) {
+          if (matched.recordState !== 'active'
+            || matched.chainKey !== chainKey
+            || Number(matched.targetPairIndex || 0) !== Number(pair.pairIndex)
+            || text(matched.sourceUserText || '') !== uTxt
+            || text(matched.sourceAssistantText || '') !== aTxt) {
+            replacements.set(matched.recordId, pendingRec);
+            changed = true;
+          }
+        } else {
+          additions.push(pendingRec);
+          changed = true;
+        }
+        activeIds.add(pendingRec.recordId);
+        pendingTurns.push(pendingRec);
+      }
+    }
+
+    const pairByIdxForCleanup = new Map(pairInfos.map(info => [Number(info.pair.pairIndex), info]));
+    const nextRecords = [];
+    for (const rec of existingRecords) {
+      if (!rec) continue;
+      if (replacements.has(rec.recordId)) {
+        const rep = replacements.get(rec.recordId);
+        if (rep) nextRecords.push(rep);
+        continue;
+      }
+      if (rec.analysisState === 'pending' && !rec.raw && !activeIds.has(rec.recordId)) {
+        const pIdx = Number(rec.targetPairIndex || 0);
+        const activeInfo = pairByIdxForCleanup.get(pIdx);
+        if (readyPairIndexes.has(pIdx)
+          && activeInfo
+          && (rec.chainKey === activeInfo.chainKey
+            || (rec.userHash === activeInfo.userHash && rec.assistantVisibleHash === activeInfo.assistantVisibleHash))) {
+          changed = true;
+          continue;
+        }
+      }
+      if (rec.inheritedSessionHistory !== true && rec.archiveReferenceOnly !== true && rec.origin !== 'inherited'
+        && !activeIds.has(rec.recordId) && rec.recordState === 'active') {
+        nextRecords.push({ ...rec, recordState: 'historical', updatedAt: now() });
+        changed = true;
+        continue;
+      }
+      nextRecords.push(rec);
+    }
+    for (const add of additions) nextRecords.push(add);
+
+    const coalesced = coalesceStorageVariantRecords(nextRecords);
+    const finalRecords = coalesced.changed ? coalesced.records : nextRecords;
+    if (coalesced.changed) changed = true;
+
+    const nextTopologyHash = compact(turnNativeTopologySnapshotHash(snapshot), 96);
+    let nextLedger = {
+      ...ledger,
+      chatTopologyHash: nextTopologyHash || ledger.chatTopologyHash || '',
+      worldline,
+      records: finalRecords
+    };
+
+    const storageKey = storageLedgerStorageKey(targetScope);
+    if (changed && options.persist !== false && storageKey) {
+      const commit = await writeStorageLedger(targetScope, nextLedger, options.reason || 'pull_live_sync');
+      if (commit?.ledger) {
+        nextLedger = { ...nextLedger, ...commit.ledger, enabled: ledger.enabled !== false };
+      }
+    } else if (changed && storageKey && !isVerifiedNativeChatCopyScope(targetScope)) {
+      putCachedScopeLedger(targetScope.key, storageKey, {
+        ...nextLedger,
+        enabled: true,
+        storageKey,
+        _loadedLedgerRevision: finiteNonNegativeInteger(ledger._loadedLedgerRevision ?? ledger.ledgerRevision, 0),
+        recordsIncluded: true
+      });
+    }
+
+    return {
+      ok: true,
+      scopeKey: targetScope.key,
+      totalTurns: pairInfos.length,
+      readyCount,
+      pendingCount: pendingTurns.length,
+      changed,
+      pendingTurns,
+      pairs: pairInfos,
+      ledger: nextLedger
+    };
+  };
+
+  const runHayakuAutoSync = async (preloadedScope = null, reason = 'auto', options = {}) => {
+    if (Memory.unloaded || !ownsRuntime()) return { ok: false, skipped: true, reason: 'runtime_inactive' };
+    const settings = await loadSettings(false);
+    if (settings?.enabled === false) return { ok: false, skipped: true, reason: 'disabled' };
+    const scope = (preloadedScope?.key && Array.isArray(preloadedScope?.chatMessages))
+      ? preloadedScope
+      : await RisuCompat.currentChatScope();
+    if (!scope?.confident || !scope?.key) {
+      return { ok: false, skipped: true, reason: scope?.reason || 'scope_unavailable' };
+    }
+    if (Memory.autoSyncInFlight.has(scope.key)) {
+      if (!Memory.pendingAutoSync.has(scope.key) || preloadedScope) {
+        Memory.pendingAutoSync.set(scope.key, { scope: preloadedScope || null, reason });
+      }
+      if (options.waitForCompletion === true) {
+        const currentPromise = Memory.autoSyncPromises?.get?.(scope.key);
+        if (currentPromise) await currentPromise.catch(() => null);
+        if (Memory.pendingAutoSync.has(scope.key)) {
+          const nextQueued = Memory.pendingAutoSync.get(scope.key);
+          Memory.pendingAutoSync.delete(scope.key);
+          const nextScope = nextQueued && typeof nextQueued === 'object' && 'scope' in nextQueued
+            ? (nextQueued.scope || scope)
+            : (nextQueued === true ? scope : nextQueued);
+          const nextReason = nextQueued && typeof nextQueued === 'object' && nextQueued.reason ? nextQueued.reason : reason;
+          return await runHayakuAutoSync(nextScope, nextReason, options);
+        }
+        const followupPromise = Memory.autoSyncPromises?.get?.(scope.key);
+        if (followupPromise) await followupPromise.catch(() => null);
+        return { ok: true, ...(Memory.syncStatus[scope.key] || { scopeKey: scope.key }) };
+      }
+      return { ok: true, queued: true, scopeKey: scope.key };
+    }
+    if (Memory.nativeRecovery.repairInFlight || Memory.nativeRecovery.coldStartInFlight || hayakuReanalysisRunning) {
+      return { ok: false, skipped: true, reason: 'manual_job_in_progress', scopeKey: scope.key };
+    }
+
+    // Untouched chats (0 settled HAYAKU records and 0 inline packets) must not
+    // persist pending_raw or invoke background LLM automatically, on any automatic
+    // trigger (chat switch, chat output, afterRequest, failover). Their history waits
+    // for a manual Cold Start, as in LIBRA. A live request HAYAKU took part in is not
+    // history: in otherAX mode its turn gets the chat's first packet from this pass.
+    const hasLivePendingCapture = Boolean(options.pending)
+      || ensureArray(prunePendingCaptures()).some(pending => pending?.scope?.key === scope.key);
+    if (options.force !== true && !hasLivePendingCapture) {
+      const existingLedger = await loadStorageLedger(scope).catch(() => null);
+      const hasSettledRecord = ensureArray(existingLedger?.records).some(rec =>
+        rec && rec.packetType !== 'pending_raw' && text(rec.analysisState || 'ready') !== 'pending'
+      );
+      const hasInlinePacket = ensureArray(scope.chatMessages).some(msg => {
+        const raw = rawMessagePayload(msg);
+        return typeof raw === 'string' && raw.includes(PACKET_START);
+      });
+      if (!hasSettledRecord && !hasInlinePacket) {
+        Memory.syncStatus[scope.key] = {
+          ...(Memory.syncStatus[scope.key] || {}),
+          scopeKey: scope.key,
+          running: false,
+          skipped: true,
+          reason: 'untouched_chat_requires_manual_cold_start',
+          llmMode: resolveHayakuLlmMode(settings),
+          updatedAt: now()
+        };
+        return {
+          ok: true,
+          skipped: true,
+          reason: 'untouched_chat_requires_manual_cold_start',
+          scopeKey: scope.key,
+          readyCount: 0,
+          pendingCount: 0,
+          analyzedCount: 0
+        };
+      }
+    }
+
+    Memory.autoSyncInFlight.add(scope.key);
+    let syncResult = null;
+    let analyzedCount = 0;
+    const prevBo = Memory.autoSyncBackoff.get(scope.key) || { failStreak: 0, pausedUntil: 0, lastError: '' };
+    const bo = { ...prevBo };
+    Memory.syncStatus[scope.key] = {
+      ...(Memory.syncStatus[scope.key] || {}),
+      scopeKey: scope.key,
+      running: true,
+      llmMode: resolveHayakuLlmMode(settings),
+      updatedAt: now()
+    };
+
+    const runPromise = (async () => {
+      try {
+        syncResult = await syncLiveChatHayaku(scope, { persist: true, reason: `auto_sync_${compact(reason || 'auto', 32)}` });
+        if (!syncResult.ok) return syncResult;
+
+        const isOtherAxCanonical = settings.otherAxCanonicalPacket === true;
+        const allowLatest = isOtherAxCanonical || settings.afterRequestAutoRepair !== false;
+        const allowBackfill = settings.autoSyncEnabled !== false && allowLatest;
+        const paused = bo.pausedUntil > now() && options.bypassBackoff !== true;
+        const activePending = options.pending || prunePendingCaptures().filter(p => p?.scope?.key === scope.key).at(-1) || null;
+
+        if ((allowLatest || allowBackfill) && syncResult.pendingTurns.length && !paused && nativeLlmApi()) {
+          // Automatic analysis fills gaps only after the first turn HAYAKU already remembers
+          // (LIBRA's bounded catch-up rule). Earlier history is Cold Start's job, which asks
+          // the user first; a background pass must not cold-start it a few turns at a time.
+          const memoryTurnStarts = ensureArray(syncResult.ledger?.records)
+            .filter(rec => rec && text(rec.raw || '').trim() && text(rec.analysisState || 'ready') !== 'pending' && rec.packetType !== 'pending_raw'
+              && !['tombstoned', 'quarantined', 'superseded'].includes(text(rec.recordState || '').toLowerCase()))
+            .map(rec => Number(storageRecordTurnRange(rec)?.turnStart || rec.targetPairIndex || 0))
+            .filter(turn => Number.isFinite(turn) && turn > 0);
+          const firstMemoryTurn = memoryTurnStarts.length ? Math.min(...memoryTurnStarts) : Infinity;
+          const pendingAll = [...syncResult.pendingTurns]
+            .sort((a, b) => Number(a.targetPairIndex || 0) - Number(b.targetPairIndex || 0));
+          const pendingAsc = pendingAll.filter(rec => Number(rec.targetPairIndex || 0) > firstMemoryTurn);
+          const chatLatestPairIndex = Math.max(0, Number(ensureArray(syncResult.pairs).at(-1)?.pair?.pairIndex || 0) || 0);
+          // The live request's own turn is not history, so it is analyzed even before the
+          // chat's first memory (otherAX mode, or a reply whose packet went missing).
+          const livePendingPairIndex = Number(activePending?.lineage?.targetPairIndex || 0) || 0;
+          const latestTurn = pendingAll.find(rec => Number(rec.targetPairIndex || 0) === chatLatestPairIndex
+            && (chatLatestPairIndex > firstMemoryTurn || chatLatestPairIndex === livePendingPairIndex)) || null;
+          const maxTurns = Math.max(1, Math.min(10, Number(settings.autoSyncMaxTurns ?? DEFAULT_SETTINGS.autoSyncMaxTurns) || DEFAULT_SETTINGS.autoSyncMaxTurns));
+          const queue = [];
+          if (allowLatest && latestTurn) queue.push(latestTurn);
+          if (allowBackfill) {
+            for (const candidate of pendingAsc) {
+              if (queue.length >= maxTurns) break;
+              if (candidate !== latestTurn) queue.push(candidate);
+            }
+          }
+
+          let workingLedger = syncResult.ledger;
+          const pairsByIdx = new Map(ensureArray(syncResult.pairs).map(p => [Number(p.pair.pairIndex), p.pair]));
+
+          for (const turnRec of queue) {
+            if (Memory.unloaded || !ownsRuntime() || Memory.nativeRecovery.repairInFlight || Memory.nativeRecovery.coldStartInFlight) break;
+            const isActualLatest = Boolean(latestTurn && turnRec === latestTurn);
+            const useAfterRequestKind = isActualLatest;
+            const kind = useAfterRequestKind ? 'after_request_recovery' : 'incremental_recovery';
+            const uText = text(turnRec.sourceUserText || '');
+            const aText = text(turnRec.sourceAssistantText || '');
+            const targetText = `[Turn ${turnRec.targetPairIndex}]\n[User attempt]\n${uText}\n\n[Assistant outcome]\n${aText}`;
+            const prevPair = pairsByIdx.get(Number(turnRec.targetPairIndex) - 1);
+            const contextOnly = prevPair
+              ? `[Turn ${prevPair.pairIndex}]\nUser: ${text(prevPair.userVisibleText || prevPair.userText || '')}\nAssistant: ${text(prevPair.assistantVisibleText || '')}`
+              : '';
+            const requiredLineage = useAfterRequestKind ? (requestPacketLineageObject({ requestLineage: activePending?.lineage || null }) || {}) : null;
+            const chunk = {
+              ordinal: 1,
+              turn: turnRec.targetPairIndex,
+              startTurn: turnRec.targetPairIndex,
+              endTurn: turnRec.targetPairIndex,
+              targetPairIndex: turnRec.targetPairIndex,
+              kind: 'completed_turn',
+              messageIndexes: [turnRec.userMessageIndex, turnRec.assistantMessageIndex].filter(n => Number.isFinite(n)),
+              userText: uText,
+              assistantText: aText,
+              text: targetText,
+              ...(requiredLineage ? { requiredLineage } : {}),
+              sourceChars: uText.length + aText.length,
+              sourceHash: stableHash64(targetText),
+              chunkHash: stableHash64([targetText, contextOnly].join('\u0001'))
+            };
+
+            try {
+              const analyzed = await executeNativeAnalysisAttempt(kind, chunk, {
+                scopeKey: scope.key,
+                sourceEvidenceHash: chunk.sourceHash,
+                contextOnly,
+                failureFlow: useAfterRequestKind ? 'after_request_current_packet' : 'auto_sync_backfill',
+                preserveFailure: false,
+                maxPhysicalCalls: 1
+              });
+
+              if (Memory.unloaded || !ownsRuntime()) break;
+              if (options.skipLiveRecheck !== true) {
+                const freshScope = await RisuCompat.currentChatScope().catch(() => null);
+                if (freshScope?.confident && freshScope.key === scope.key) {
+                  const recheck = await syncLiveChatHayaku(freshScope, { persist: false, reason: 'auto_sync_recheck' });
+                  const stillActive = ensureArray(recheck.ledger?.records).some(r => r.recordState === 'active' && r.chainKey === turnRec.chainKey);
+                  if (!stillActive) {
+                    workingLedger = recheck.ledger;
+                    continue;
+                  }
+                  workingLedger = recheck.ledger;
+                }
+              }
+
+              const activeWlNodes = normalizeTurnWorldline(workingLedger.worldline).nodes
+                .filter(n => n?.status === 'active' && Number(n?.pairIndex || 0) === Number(turnRec.targetPairIndex));
+              const activeNode = activeWlNodes.find(n => n.assistantVisibleHash === turnRec.assistantVisibleHash)
+                || activeWlNodes[0]
+                || null;
+              const pktType = compact(analyzed.packet?.meta?.packet_type || (useAfterRequestKind ? 'current_snapshot' : 'recovery_snapshot'), 48).toLowerCase();
+              const author = (isOtherAxCanonical || activePending?.otherAxCanonicalPacket === true)
+                ? 'otherax_canonical'
+                : (useAfterRequestKind ? 'after_request_repair' : 'incremental_recovery');
+              const readyRecord = normalizeStorageRecord({
+                recordId: `pull_${turnRec.chainKey}:${pktType}`,
+                raw: analyzed.body,
+                hash: analyzed.packetHash,
+                analysisState: 'ready',
+                recordState: 'active',
+                origin: 'live',
+                chainKey: turnRec.chainKey,
+                targetPairIndex: turnRec.targetPairIndex,
+                userMessageIndex: turnRec.userMessageIndex,
+                assistantMessageIndex: turnRec.assistantMessageIndex,
+                userHash: turnRec.userHash,
+                userMessageIdHash: turnRec.userMessageIdHash || '',
+                assistantVisibleHash: turnRec.assistantVisibleHash,
+                assistantMessageIdHash: turnRec.assistantMessageIdHash || '',
+                sourceRawDigest: compact(activeNode?.sourceRawDigest || turnRec.sourceRawDigest || '', 96),
+                sourceUserText: uText,
+                sourceAssistantText: aText,
+                captureSource: 'pull_auto_sync',
+                packetType: pktType,
+                packetAuthor: author,
+                sourceRevisionOrigin: author,
+                ownerTurnNodeId: compact(activeNode?.turnNodeId || '', 96),
+                logicalTurnId: compact(requiredLineage?.logical_turn_id || activeNode?.logicalTurnId || '', 96),
+                parentTurnNodeId: compact(requiredLineage?.parent_turn_node_id || activeNode?.parentTurnNodeId || '', 96),
+                auditRetained: false,
+                boundAt: activeNode ? now() : 0,
+                ...(requiredLineage ? {
+                  requestNonce: text(requiredLineage.request_nonce || ''),
+                  identityVersion: finiteNonNegativeInteger(requiredLineage.identity_version, 0),
+                  lineageSchema: text(requiredLineage.lineage_schema || ''),
+                  turnOwnerKey: text(requiredLineage.turn_owner_key || ''),
+                  generationAttemptId: text(requiredLineage.generation_attempt_id || '')
+                } : {}),
+                capturedAt: turnRec.capturedAt || now(),
+                updatedAt: now()
+              });
+              if (readyRecord) {
+                readyRecord.slotId = storageRecordSlotId(readyRecord);
+                let replacedPending = false;
+                const updatedRecords = [];
+                for (const r of ensureArray(workingLedger.records)) {
+                  if (!r) continue;
+                  const samePending = r.recordId === turnRec.recordId
+                    || (r.analysisState === 'pending' && ((r.chainKey && r.chainKey === turnRec.chainKey)
+                      || (Number(r.targetPairIndex || 0) === Number(turnRec.targetPairIndex) && r.userHash === turnRec.userHash && r.assistantVisibleHash === turnRec.assistantVisibleHash)));
+                  if (samePending) {
+                    if (!replacedPending) {
+                      updatedRecords.push(readyRecord);
+                      replacedPending = true;
+                    }
+                    continue;
+                  }
+                  if (r.recordId === readyRecord.recordId) {
+                    updatedRecords.push(readyRecord);
+                    replacedPending = true;
+                    continue;
+                  }
+                  updatedRecords.push(r);
+                }
+                if (!replacedPending) updatedRecords.push(readyRecord);
+                const commit = await writeStorageLedger(scope, { ...workingLedger, records: updatedRecords }, 'auto_sync_analyzed');
+                if (commit?.ledger) workingLedger = { ...workingLedger, ...commit.ledger, enabled: workingLedger.enabled !== false };
+                else workingLedger = { ...workingLedger, records: updatedRecords };
+                analyzedCount += 1;
+                await dischargeRecoveryVaultEvidence(scope.key, {
+                  pairIndex: turnRec.targetPairIndex,
+                  userMessageIdHash: turnRec.userMessageIdHash,
+                  assistantMessageIdHash: turnRec.assistantMessageIdHash,
+                  userHash: turnRec.userHash
+                }).catch(() => null);
+              }
+              bo.failStreak = 0;
+              bo.pausedUntil = 0;
+              bo.lastError = '';
+            } catch (error) {
+              bo.failStreak += 1;
+              bo.lastError = compact(error?.message || error, 200);
+              if (bo.failStreak >= 2) {
+                bo.pausedUntil = now() + 180000;
+                break;
+              }
+            }
+          }
+          Memory.autoSyncBackoff.set(scope.key, bo);
+          syncResult = {
+            ...syncResult,
+            ledger: workingLedger,
+            readyCount: ensureArray(workingLedger.records).filter(r => r.recordState === 'active' && r.analysisState !== 'pending' && Boolean(r.raw)).length,
+            pendingCount: ensureArray(workingLedger.records).filter(r => r.recordState === 'active' && r.analysisState === 'pending').length
+          };
+        }
+
+        Memory.syncStatus[scope.key] = {
+          scopeKey: scope.key,
+          totalTurns: syncResult.totalTurns,
+          readyCount: syncResult.readyCount,
+          pendingCount: syncResult.pendingCount,
+          analyzedCount,
+          running: false,
+          pausedUntil: bo.pausedUntil,
+          lastError: bo.lastError,
+          llmMode: resolveHayakuLlmMode(settings),
+          updatedAt: now()
+        };
+        return { ok: true, ...Memory.syncStatus[scope.key] };
+      } finally {
+        Memory.autoSyncPromises.delete(scope.key);
+        Memory.autoSyncInFlight.delete(scope.key);
+        if (Memory.syncStatus[scope.key]) Memory.syncStatus[scope.key].running = false;
+        const queued = Memory.pendingAutoSync.get(scope.key);
+        if (queued !== undefined) {
+          Memory.pendingAutoSync.delete(scope.key);
+          if (!Memory.unloaded && ownsRuntime()) {
+            const nextScope = queued && typeof queued === 'object' && 'scope' in queued
+              ? queued.scope
+              : (queued === true ? null : queued);
+            const nextReason = queued && typeof queued === 'object' && queued.reason ? queued.reason : 'queued';
+            Promise.resolve().then(() => runHayakuAutoSync(nextScope, nextReason)).catch(() => {});
+          }
+        }
+      }
+    })();
+    Memory.autoSyncPromises.set(scope.key, runPromise);
+    return await runPromise;
+  };
+
+  const probeHayakuChatSwitch = () => {
+    if (Memory.unloaded || !ownsRuntime() || Memory.chatIdxProbeInFlight) return;
+    const t = now();
+    if (t - Number(Memory.lastChatIdxProbeAt || 0) < 250) return;
+    const indexApi = apiCandidates().find(c => typeof c?.getCurrentChatIndex === 'function');
+    if (!indexApi) return;
+    Memory.lastChatIdxProbeAt = t;
+    Memory.chatIdxProbeInFlight = true;
+    Promise.all([
+      typeof indexApi.getCurrentCharacterIndex === 'function' ? indexApi.getCurrentCharacterIndex() : 0,
+      indexApi.getCurrentChatIndex()
+    ]).then(async ([charIdx, chatIdx]) => {
+      if (Memory.unloaded || !ownsRuntime()) return;
+      const idx = `${Number(charIdx) || 0}:${Number(chatIdx) || 0}`;
+      if (idx === Memory.lastObservedChatIdx && Memory.lastObservedChatIdx) return;
+      Memory.lastObservedChatIdx = idx;
+      const scope = await RisuCompat.currentChatScope().catch(() => null);
+      if (!Memory.unloaded && ownsRuntime() && scope?.confident && scope.key) {
+        await loadStorageLedger(scope).catch(() => null);
+        void runHayakuAutoSync(scope, 'chat_switch').catch(() => null);
+      }
+    }).catch(() => {}).finally(() => { Memory.chatIdxProbeInFlight = false; });
+  };
+
   const processRisuChatOutputEvent = async (eventValue,observation={}) => {
+    Memory.modelReqActiveUntil = 0;
     if (typeof scheduleHayakuAttentionRefresh === 'function') scheduleHayakuAttentionRefresh('chat_output');
     if (Memory.unloaded || !ownsRuntime()) return { ok: false, skipped: true, reason: 'runtime_inactive' };
     if (hayakuSourceInputReadyError) return { ok: true, skipped: true, reason: 'source_input_preferences_unavailable' };
@@ -54294,6 +56248,29 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     const event = objectish(eventValue) ? eventValue : {};
     const liveScope = hayakuScopeFromChatOutputEvent(event);
     if (!liveScope?.key) return { ok: true, skipped: true, reason: 'output_scope_unavailable' };
+    const messageIndex = Number(event.messageIndex);
+    const message = ensureArray(liveScope.chatMessages)[messageIndex] || null;
+    if (!message) return { ok: true, skipped: true, reason: 'output_message_missing' };
+    const role = normalizeMessageRole(message?.role || roleFromUserFlag(message));
+    if (!/^(?:assistant|model)$/i.test(role)) return { ok: true, skipped: true, reason: 'output_role_not_assistant' };
+    invalidateMessageRevisionCache(liveScope.key, {
+      indices: [messageIndex],
+      sourceMessageIds: [messageSourceId(message, messageIndex)]
+    });
+    const storedContent = hasOwnProperty(message, 'data') ? message.data : rawMessagePayload(message);
+    const outputContent = unescapeRisuStoredPayload(storedContent);
+    if (isOocResponseContent(outputContent)) return { ok: true, skipped: true, reason: 'ooc_mode' };
+
+    const pendingList = ensureArray(prunePendingCaptures())
+      .filter(pending => pending?.scope?.key === liveScope.key);
+    if (!pendingList.length) {
+      const pulled = await syncLiveChatHayaku(liveScope, { persist: true, reason: 'chat_output_pull' });
+      Memory.lastChatOutputCapture = { at: now(), scopeKey: liveScope.key, pull: true, ...pulled, captureSource: 'risu_chat_output' };
+      Memory.lastStorageCapture = { at: now(), source: 'risu_chat_output', scopeKey: liveScope.key, durable: pulled.ok === true, saved: pulled.changed === true, reason: pulled.changed ? 'pull_live_sync' : 'unchanged' };
+      const syncPromise = runHayakuAutoSync(liveScope, 'chat_output', { waitForCompletion: observation?.awaitSync === true }).catch(() => null);
+      if (observation?.awaitSync === true) await syncPromise;
+      return { ok: true, captured: pulled.readyCount, pending: pulled.pendingCount, pull: true, scopeKey: liveScope.key };
+    }
     const witness=observation.pairWitness;
     let observedScope=liveScope;
     if(witness?.scope?.key&&witness.user&&witness.assistant){
@@ -54310,21 +56287,6 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         userMessageIndex:witness.userIndex,assistantMessageIndex:witness.assistantIndex,lookbackVisits:witness.visits,
         policy:'bounded_pair_string_witness_before_deferred_full_projection'};
     }
-    const messageIndex = Number(event.messageIndex);
-    const message = ensureArray(observedScope.chatMessages)[messageIndex] || null;
-    if (!message) return { ok: true, skipped: true, reason: 'output_message_missing' };
-    const role = normalizeMessageRole(message?.role || roleFromUserFlag(message));
-    if (!/^(?:assistant|model)$/i.test(role)) return { ok: true, skipped: true, reason: 'output_role_not_assistant' };
-    invalidateMessageRevisionCache(liveScope.key, {
-      indices: [messageIndex],
-      sourceMessageIds: [messageSourceId(message, messageIndex)]
-    });
-    const storedContent = hasOwnProperty(message, 'data') ? message.data : rawMessagePayload(message);
-    const outputContent = unescapeRisuStoredPayload(storedContent);
-    if (isOocResponseContent(outputContent)) return { ok: true, skipped: true, reason: 'ooc_mode' };
-    const pendingList = ensureArray(prunePendingCaptures())
-      .filter(pending => pending?.scope?.key === observedScope.key);
-    if (!pendingList.length) return { ok: true, skipped: true, reason: 'pending_capture_not_found', scopeKey: liveScope.key };
 
     const observedCandidates=new Map(),rawReceipts=new Map();
     for(const pending of pendingList){
@@ -54340,7 +56302,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       rawReceipts.set(pending,receipt);Memory.lastCaptureReceipt=receipt;
     }
 
-    return await enqueueCapturedRevision(liveScope.key,rawReceipts, async chatQueueTiming => {
+    const captureOutcome = await enqueueCapturedRevision(liveScope.key,rawReceipts, async chatQueueTiming => {
       let captured = 0;
       let duplicates = 0;
       let recoveryOnly = 0;
@@ -54406,31 +56368,17 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
                 durable: true
               }, 'success');
             }
-            scheduleFinalizedBindingMonitor(pending, {
-              source: 'risu_chat_output', durable: true, saved: result.saved === true,
-              reason: result.reason || '', packetGroupComplete: result.packetGroupComplete === true
-            });
             captured += 1;
           } else if (result?.storageState === 'indeterminate') {
             // Slow pluginStorage acknowledgement is not an analysis failure. Keep
             // the exact chat packet authoritative, avoid creating Recovery Journal
-            // debt/Other Ax work, and complete binding after eventual readback or a
-            // no-LLM finalized-chat reconcile.
+            // debt/Other Ax work, and reconcile via pull-first AutoSync on completion.
             const eventual = result?._eventual;
             if (eventual && typeof eventual.then === 'function') {
-              eventual.then(outcome => {
+              eventual.then(() => {
                 if (Memory.unloaded || !ownsRuntime()) return;
-                if (outcome?.durable === true) {
-                  scheduleFinalizedBindingMonitor(pending, {
-                    source: 'risu_chat_output_eventual', durable: true, saved: true,
-                    reason: outcome.reason || 'storage_write_eventually_confirmed', packetGroupComplete: true
-                  });
-                } else {
-                  scheduleFinalizedCaptureMonitor(pending);
-                }
-              }).catch(() => scheduleFinalizedCaptureMonitor(pending));
-            } else {
-              scheduleFinalizedCaptureMonitor(pending);
+                Promise.resolve().then(() => runHayakuAutoSync(liveScope, 'chat_output_eventual')).catch(() => {});
+              }).catch(() => {});
             }
             result = {
               ...result,
@@ -54461,11 +56409,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
             };
           }
         } else {
+          const pulled = await syncLiveChatHayaku(liveScope, { persist: true, reason: 'chat_output_pull_no_packet' });
           const vaultResult = await upsertRecoveryVaultEvidence(pending, candidate, 'risu_chat_output_packet_missing_revision');
           recoveryOnly += vaultResult?.durable === true ? 1 : 0;
-          result = { durable: vaultResult?.durable === true, saved: vaultResult?.saved === true, reason: 'recovery_vault_revision_saved', recoveryVault: true };
-          if (vaultResult?.durable === true && (pending?.otherAxCanonicalPacket === true || (pending?.fromRealBeforeRequest === true && afterRequestAutoRepairActive())) && !afterRequestAttemptedOrSettled(pending)) {
-            result.missedAfterRequestRepairScheduled = scheduleMissedAfterRequestCanonicalPacket(pending);
+          result = { durable: vaultResult?.durable === true || pulled?.ok === true, saved: vaultResult?.saved === true || pulled?.changed === true, reason: 'pull_and_recovery_vault_saved', recoveryVault: vaultResult?.durable === true, pull: true };
+          if ((pending?.otherAxCanonicalPacket === true || (pending?.fromRealBeforeRequest === true && afterRequestAutoRepairActive())) && !afterRequestAttemptedOrSettled(pending)) {
+            const syncPromise = runHayakuAutoSync(liveScope, 'chat_output', { pending, waitForCompletion: observation?.awaitSync === true }).catch(() => null);
+            if (observation?.awaitSync === true) await syncPromise;
+            result.missedAfterRequestRepairScheduled = true;
           }
         }
         revisionState.durable=result?.durable===true;
@@ -54480,6 +56431,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       }
       return { ok: true, captured, duplicates, recoveryOnly, scopeKey: liveScope.key };
     });
+    // A captured packet is saved unbound until the committed host pair confirms it. The
+    // retired finalized-binding monitor polled for that; the pull sync binds it now, on the
+    // same chat_output event, keeping the packet's lineage and authorship.
+    if (Number(captureOutcome?.captured || 0) > 0) {
+      const syncPromise = runHayakuAutoSync(liveScope, 'chat_output', { waitForCompletion: observation?.awaitSync === true }).catch(() => null);
+      if (observation?.awaitSync === true) await syncPromise;
+    }
+    return captureOutcome;
   };
 
   const captureHayakuOutput = async (content = '', captureSource = 'afterRequest', requestType = '') => {
@@ -54524,10 +56483,6 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           invalidCount: inspection.invalidCount,
           diagnostics: inspection.diagnostics
         }, 'warn');
-      }
-      if (captureSource === 'afterRequest') {
-        const pending = [...prunePendingCaptures()].reverse()[0] || null;
-        if (pending) scheduleFinalizedCaptureMonitor(pending);
       }
       return content;
     }
@@ -54687,61 +56642,61 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       ? { matched: true, mode: 'append_target_time_affinity' }
       : { matched: false, mode: 'mismatch' };
   };
-  // otherAX canonical mode writes a turn's packet inside afterRequest, and nothing else does. When
-  // the host never calls afterRequest for a reply (live chat 2026-11-17, T12: the reply finished,
-  // but neither HAYAKU nor LIBRA saw afterRequest), the turn was left as 패킷 누락 until someone
-  // pressed repair. This runs that same single-turn repair once in its place: the one otherAX call
-  // the turn would have spent anyway. A slow afterRequest gets a grace period first, and a turn
-  // whose afterRequest ran (and failed) is left to the user as before.
-  const MISSED_AFTER_REQUEST_REPAIR_DELAY_MS = 15000;
+  const AUTO_CATCHUP_BACKOFF_MS = 180000;
+  const runCoalescedAutoCatchup = async (scopeKey, runner, options = {}) => {
+    const key = text(scopeKey || '').trim();
+    if (!key || typeof runner !== 'function') return { ok: false, skipped: true, reason: 'invalid_catchup_args' };
+    if (Memory.unloaded || !ownsRuntime()) return { ok: false, skipped: true, reason: 'runtime_inactive' };
+    if (!options?.ignoreLease && Number(Memory.modelReqActiveUntil || 0) > now()) {
+      return { ok: false, skipped: true, reason: 'model_request_lease_active', activeUntil: Number(Memory.modelReqActiveUntil || 0) };
+    }
+    const map = Memory.autoCatchupState instanceof Map ? Memory.autoCatchupState : (Memory.autoCatchupState = new Map());
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { inFlight: false, pending: false, pendingRunner: null, pendingArgs: null, failStreak: 0, pausedUntil: 0, lastError: '' };
+      map.set(key, entry);
+    }
+    if (!options?.ignoreBackoff && Number(entry.pausedUntil || 0) > now()) {
+      return { ok: false, skipped: true, reason: 'catchup_backoff_active', pausedUntil: entry.pausedUntil, failStreak: entry.failStreak };
+    }
+    if (entry.inFlight) {
+      entry.pending = true;
+      entry.pendingRunner = runner;
+      entry.pendingArgs = options;
+      return { ok: true, coalesced: true };
+    }
+    entry.inFlight = true;
+    try {
+      const result = await runner();
+      if (result && result.ok === false && result.skipped !== true && result.reason !== 'native_recovery_busy') {
+        entry.failStreak += 1;
+        entry.lastError = text(result.error || result.reason || 'catchup_failed');
+        if (entry.failStreak >= 2) entry.pausedUntil = now() + Math.max(1000, Number(options?.backoffMs || AUTO_CATCHUP_BACKOFF_MS));
+      } else {
+        entry.failStreak = 0;
+        entry.pausedUntil = 0;
+        entry.lastError = '';
+      }
+      return result;
+    } catch (error) {
+      entry.failStreak += 1;
+      entry.lastError = compact(error?.message || error || 'catchup_exception', 200);
+      if (entry.failStreak >= 2) entry.pausedUntil = now() + Math.max(1000, Number(options?.backoffMs || AUTO_CATCHUP_BACKOFF_MS));
+      return { ok: false, error: entry.lastError, reason: 'catchup_exception' };
+    } finally {
+      entry.inFlight = false;
+      if (entry.pending && !Memory.unloaded && ownsRuntime()) {
+        const nextRunner = entry.pendingRunner || runner;
+        const nextArgs = entry.pendingArgs || options;
+        entry.pending = false;
+        entry.pendingRunner = null;
+        entry.pendingArgs = null;
+        void Promise.resolve().then(() => runCoalescedAutoCatchup(key, nextRunner, nextArgs)).catch(() => null);
+      }
+    }
+  };
   const afterRequestAttemptedOrSettled = pending => pending?.afterRequestRepair?.attempted === true
     || ['in_progress', 'suspended', 'packet_already_usable', 'candidate_returned_pending_commit', 'committed_chat_output_verified'].includes(pending?.afterRequestRepair?.outcome);
-  const scheduleMissedAfterRequestCanonicalPacket = pending => {
-    const scopeKey = text(pending?.scope?.key);
-    const turn = Math.max(0, Number(pending?.lineage?.targetPairIndex || 0) || 0);
-    const requestNonce = text(pending?.lineage?.requestNonce);
-    if (!scopeKey || !turn) return false;
-    const state = Memory.nativeRecovery;
-    if (!(state.missedAfterRequestRepairs instanceof Set)) state.missedAfterRequestRepairs = new Set();
-    if (!(state.missedAfterRequestRetryCounts instanceof Map)) state.missedAfterRequestRetryCounts = new Map();
-    const key = `${scopeKey}|${turn}|${requestNonce}`;
-    if (state.missedAfterRequestRepairs.has(key)) return false;
-    state.missedAfterRequestRepairs.add(key);
-    const retryIfTransient = () => {
-      if (Memory.unloaded || !ownsRuntime()) return false;
-      const count = Number(state.missedAfterRequestRetryCounts.get(key) || 0);
-      if (count >= 2) return false;
-      state.missedAfterRequestRetryCounts.set(key, count + 1);
-      state.missedAfterRequestRepairs.delete(key);
-      return scheduleMissedAfterRequestCanonicalPacket(pending);
-    };
-    pushOperationLog('native_recovery:missed_after_request_repair_scheduled', { scopeKey, pairIndex: turn, requestNonce, delayMs: MISSED_AFTER_REQUEST_REPAIR_DELAY_MS }, 'info');
-    const timer = setTimeout(async () => {
-      const skip = reason => pushOperationLog('native_recovery:missed_after_request_repair_skipped', { scopeKey, pairIndex: turn, requestNonce, reason }, 'info');
-      try {
-        if (Memory.unloaded || !ownsRuntime()) return;
-        if (afterRequestAttemptedOrSettled(pending)) return skip('after_request_ran');
-        // The otherAX canonical switch (or Mode A afterRequest auto-repair when host skipped afterRequest) opts in cleanly once.
-        if (pending?.otherAxCanonicalPacket === true && Memory.settings?.otherAxCanonicalPacket !== true) return skip('otherax_canonical_off');
-        if (pending?.otherAxCanonicalPacket !== true && Memory.settings?.otherAxCanonicalPacket !== true && !afterRequestAutoRepairActive()) return skip('after_request_auto_repair_off');
-        const scope = await RisuCompat.currentChatScope().catch(() => null);
-        if (scope?.key !== scopeKey) {
-          retryIfTransient();
-          return skip('chat_changed');
-        }
-        pushOperationLog('native_recovery:missed_after_request_repair_started', { scopeKey, pairIndex: turn, requestNonce }, 'info');
-        const result = await runNativeMissingTurnBatch({ scopeKey, targetTurns: [turn], minimized: true });
-        if (result?.ok !== true && result?.reason === 'native_recovery_busy') retryIfTransient();
-        pushOperationLog('native_recovery:missed_after_request_repair_finished', {
-          scopeKey, pairIndex: turn, requestNonce, ok: result?.ok === true, reason: text(result?.reason || ''), physicalCalls: Number(result?.physicalCalls || 0)
-        }, result?.ok === true ? 'success' : 'warn');
-      } catch (error) {
-        pushOperationLog('native_recovery:missed_after_request_repair_finished', { scopeKey, pairIndex: turn, requestNonce, ok: false, reason: text(error?.message || error) }, 'warn');
-      }
-    }, MISSED_AFTER_REQUEST_REPAIR_DELAY_MS);
-    try { timer?.unref?.(); } catch (_) {}
-    return true;
-  };
   const finalizedChatPacketCandidate = (pending, liveScope) => {
     if (!pending?.scope?.key || liveScope?.key !== pending.scope.key || liveScope?.chatMessagesAvailable !== true) return null;
     const snapshot = authoritativeChatSnapshot(liveScope.chatMessages, liveScope);
@@ -54804,219 +56759,8 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     };
   };
   const finalizedCaptureTimeoutIsActionable = state => state?.incompleteReported !== true;
-  const scheduleFinalizedCaptureMonitor = pending => {
-    if (Memory.unloaded || !ownsRuntime() || !pending?.scope?.key || !pending?.lineage?.requestNonce) return false;
-    const key = finalizedCaptureMonitorKey(pending);
-    let state = Memory.finalizedCaptureMonitors.get(key);
-    if (!state) {
-      state = {
-        key,
-        pending,
-        startedAt: now(),
-        lastSignature: '',
-        stableSince: 0,
-        attempts: 0,
-        timer: null,
-        pollDelayMs: FINALIZED_CAPTURE_POLL_MS,
-        incompleteReported: false
-      };
-      Memory.finalizedCaptureMonitors.set(key, state);
-    } else {
-      state.pending = pending;
-    }
-    const schedulePoll = delay => {
-      if (Memory.unloaded || !ownsRuntime() || Memory.finalizedCaptureMonitors.get(key) !== state || state.timer != null) return;
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        poll().catch(error => {
-          Memory.lastWarnings = [...ensureArray(Memory.lastWarnings), `finalized_capture_poll_failed:${compact(error?.message || error, 120)}`].slice(-20);
-        });
-      }, Math.max(50, Number(delay || state.pollDelayMs || FINALIZED_CAPTURE_POLL_MS)));
-      try { state.timer?.unref?.(); } catch (_) {}
-    };
-    const poll = async () => {
-      if (Memory.unloaded || !ownsRuntime() || Memory.finalizedCaptureMonitors.get(key) !== state) return;
-      if (now() - state.startedAt > FINALIZED_CAPTURE_MAX_AGE_MS) {
-        // A stable packetless finalized response was already reported as the
-        // actionable missing-packet event. Closing that same monitor later is
-        // cleanup, not a second capture failure.
-        if (finalizedCaptureTimeoutIsActionable(state)) {
-          Memory.lastStorageCapture = {
-            at: now(),
-            source: 'finalized_live_chat',
-            scopeKey: pending.scope.key,
-            requestSequence: pending.requestSequence,
-            durable: false,
-            saved: false,
-            reason: 'finalized_response_not_observed'
-          };
-          pushOperationLog('capture:finalized_timeout', Memory.lastStorageCapture, 'warn');
-        }
-        stopFinalizedCaptureMonitor(key);
-        // Stop polling after monitor timeout, but keep pendingCapture alive until
-        // CAPTURE_ORIGIN_TTL_MS expires so late host callbacks can still match it.
-        prunePendingCaptures();
-        return;
-      }
-      try {
-        const liveScope = await RisuCompat.currentChatScope();
-        const candidate = finalizedChatPacketCandidate(pending, liveScope);
-        if (!candidate) {
-          state.pollDelayMs = FINALIZED_CAPTURE_IDLE_POLL_MS;
-        } else if (candidate.signature !== state.lastSignature) {
-          state.lastSignature = candidate.signature;
-          state.stableSince = now();
-          state.pollDelayMs = FINALIZED_CAPTURE_POLL_MS;
-          state.incompleteReported = false;
-        } else {
-          const stableFor = now() - Number(state.stableSince || now());
-          state.pollDelayMs = Math.min(
-            FINALIZED_CAPTURE_IDLE_POLL_MS,
-            Number(state.pollDelayMs || FINALIZED_CAPTURE_POLL_MS) + 300
-          );
-          if (stableFor >= FINALIZED_CAPTURE_STABLE_MS) {
-            const rescuedPackets = rescuedAfterRequestPacketsForCandidate(pending, candidate);
-            const effectivePackets = candidate.packets.length ? candidate.packets : rescuedPackets;
-            if (!effectivePackets.length) {
-              if (!state.incompleteReported) {
-                state.incompleteReported = true;
-                const packetMarkersPresent = Number(candidate.markerStartCount || 0) > 0
-                  || Number(candidate.markerEndCount || 0) > 0
-                  || Number(candidate.completePacketCandidates || 0) > 0;
-                const packetWriteExpected = pending.packetWriteExpected !== false;
-                const missingReason = !packetWriteExpected
-                  ? 'finalized_packet_not_requested_recovery_vault'
-                  : (packetMarkersPresent ? 'finalized_packet_invalid_or_unrepairable' : 'finalized_packet_missing');
-                Memory.lastStorageCapture = {
-                  at: now(),
-                  source: 'finalized_live_chat',
-                  scopeKey: pending.scope.key,
-                  requestSequence: pending.requestSequence,
-                  packetCount: 0,
-                  markerStartCount: Math.max(0, Number(candidate.markerStartCount || 0) || 0),
-                  markerEndCount: Math.max(0, Number(candidate.markerEndCount || 0) || 0),
-                  completePacketCandidates: Math.max(0, Number(candidate.completePacketCandidates || 0) || 0),
-                  normalizedFallbackPackets: Math.max(0, Number(candidate.normalizedFallbackPackets || 0) || 0),
-                  semanticIncompletePackets: Math.max(0, Number(candidate.semanticIncompletePackets || 0) || 0),
-                  captureDiagnostics: ensureArray(candidate.captureDiagnostics).slice(-8),
-                  durable: false,
-                  saved: false,
-                  packetWriteExpected,
-                  recoveryVaultOnly: pending.recoveryVaultOnly === true,
-                  reason: missingReason
-                };
-                const vaultResult = await upsertRecoveryVaultEvidence(pending, candidate, missingReason);
-                Memory.lastStorageCapture.recoveryEvidenceDurable = vaultResult.durable === true;
-                Memory.lastStorageCapture.recoveryEvidenceSaved = vaultResult.saved === true;
-                Memory.lastStorageCapture.recoveryVaultReason = vaultResult.reason || '';
-                Memory.lastStorageCapture.recoveryVaultRecordId = vaultResult.recordId || '';
-                const recoveryDebtHandled = Memory.settings?.recoveryVaultEnabled === false || vaultResult.durable === true;
-                state.incompleteReported = recoveryDebtHandled;
-                if (!recoveryDebtHandled) {
-                  state.attempts += 1;
-                  state.stableSince = now();
-                }
-                pushOperationLog(
-                  !packetWriteExpected ? 'capture:recovery_only_saved' : (packetMarkersPresent ? 'capture:packet_invalid' : 'capture:packet_missing'),
-                  Memory.lastStorageCapture,
-                  !packetWriteExpected || vaultResult.durable === true ? 'info' : 'warn'
-                );
-                if (packetWriteExpected && !packetMarkersPresent && vaultResult.durable === true
-                  && (pending.otherAxCanonicalPacket === true || (pending.fromRealBeforeRequest === true && afterRequestAutoRepairActive())) && !afterRequestAttemptedOrSettled(pending)) {
-                  Memory.lastStorageCapture.missedAfterRequestRepairScheduled = scheduleMissedAfterRequestCanonicalPacket(pending);
-                }
-              }
-            } else if (!Memory.finalizedCaptureInFlight.has(key)) {
-              Memory.finalizedCaptureInFlight.add(key);
-              try {
-                const result = await persistCapturedPackets(
-                  pending,
-                  effectivePackets,
-                  'finalized_live_chat',
-                  { authoritativePair: true, pair: candidate.pair }
-                );
-                if (result?.durable === true && rescuedPackets.length) {
-                  pushOperationLog('native_recovery:after_request_packet_rescued_after_strip', {
-                    scopeKey: pending.scope.key,
-                    pairIndex: candidate.pair?.pairIndex || 0,
-                    requestNonce: pending.lineage?.requestNonce || '',
-                    packetHash: effectivePackets[0]?.hash || ''
-                  }, 'info');
-                  if (pending?.afterRequestRepair?.outcome === 'candidate_returned_pending_commit') {
-                    pending.afterRequestRepair.outcome = 'committed_chat_output_verified';
-                    pending.afterRequestRepair.committedAt = now();
-                  }
-                }
-                Memory.lastStorageCapture = {
-                  at: now(),
-                  source: 'finalized_live_chat',
-                  scopeKey: pending.scope.key,
-                  requestSequence: pending.requestSequence,
-                  packetCount: effectivePackets.length,
-                  normalizedFallbackPackets: Math.max(0, Number(candidate.normalizedFallbackPackets || 0) || 0),
-                  semanticIncompletePackets: Math.max(0, Number(candidate.semanticIncompletePackets || 0) || 0),
-                  captureDiagnostics: ensureArray(candidate.captureDiagnostics).slice(-8),
-                  ...result
-                };
-                pushOperationLog(
-                  result.durable === true ? 'capture:finalized_saved' : 'capture:finalized_save_failed',
-                  Memory.lastStorageCapture,
-                  result.durable === true ? 'success' : 'warn'
-                );
-                if (result.durable === true) {
-                  await dischargeRecoveryVaultEvidence(pending.scope.key, {
-                    pairIndex: candidate.pair?.pairIndex,
-                    userHash: candidate.pair?.userHash,
-                    assistantHash: candidate.pair?.assistantVisibleHash,
-                    assistantMessageIdHash: candidate.pair?.assistantMessageIdHash
-                  }, 'verified_finalized_packet');
-                  stopFinalizedCaptureMonitor(key);
-                  removePendingCapture(pending);
-                  return;
-                }
-                if (result.storageState === 'indeterminate') {
-                  state.pollDelayMs = FINALIZED_CAPTURE_IDLE_POLL_MS;
-                  state.stableSince = now();
-                } else {
-                  state.attempts += 1;
-                  state.stableSince = now();
-                  if (state.attempts >= FINALIZED_CAPTURE_MAX_ATTEMPTS) {
-                    stopFinalizedCaptureMonitor(key);
-                    removePendingCapture(pending);
-                    return;
-                  }
-                }
-              } finally {
-                Memory.finalizedCaptureInFlight.delete(key);
-              }
-            }
-          }
-        }
-      } catch (error) {
-        state.attempts += 1;
-        Memory.lastWarnings = [...ensureArray(Memory.lastWarnings), `finalized_capture_failed:${compact(error?.message || error, 120)}`].slice(-20);
-        if (state.attempts >= FINALIZED_CAPTURE_MAX_ATTEMPTS) {
-          Memory.lastStorageCapture = {
-            at: now(),
-            source: 'finalized_live_chat',
-            scopeKey: pending.scope.key,
-            requestSequence: pending.requestSequence,
-            durable: false,
-            saved: false,
-            reason: 'finalized_capture_monitor_failed',
-            error: compact(error?.message || error, 240)
-          };
-          pushOperationLog('capture:monitor_failed', Memory.lastStorageCapture, 'error');
-          stopFinalizedCaptureMonitor(key);
-          removePendingCapture(pending);
-          return;
-        }
-      }
-      schedulePoll(state.pollDelayMs);
-    };
-    if (state.timer == null) schedulePoll(FINALIZED_CAPTURE_POLL_MS);
-    return true;
-  };
+  // Retired no-op stub retained only for _test compatibility (replaced by pull-first sync + AutoSync).
+  const scheduleFinalizedCaptureMonitor = _pending => false;
   const finalizedBindingMonitorKey = pending =>
     `${pending?.scope?.key || ''}:${Number(pending?.requestSequence || 0) || 0}`;
   const stopFinalizedBindingMonitor = pending => {
@@ -55833,9 +57577,8 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       : [];
     let state = exactStates
       .sort((a, b) => Number(b.startedAt || 0) - Number(a.startedAt || 0))[0] || null;
-    // A nonce-bearing output belongs only to its exact generation. If durable
-    // persistence has not created that monitor yet, retain the observation for
-    // scheduleFinalizedBindingMonitor instead of attaching it to a different turn.
+    // A nonce-bearing output belongs only to its exact generation. Do not attach
+    // an unmatched observation to a different turn.
     if (!state && observedNonces.size) return true;
     if (!state) {
       const liveScope = await RisuCompat.currentChatScope();
@@ -55854,183 +57597,8 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     state.pollDelayMs = FINALIZED_BINDING_POLL_MS;
     return true;
   };
-  const scheduleFinalizedBindingMonitor = (pending, capture = {}) => {
-    if (Memory.unloaded || !ownsRuntime() || !pending?.scope?.key || !pending?.lineage?.requestNonce) return false;
-    const key = finalizedBindingMonitorKey(pending);
-    const pendingNonce = compact(pending?.lineage?.requestNonce || '', 96);
-    const cachedOutputObservation = Memory.generationOutputObservations.get(pendingNonce) || null;
-    const cachedOutputIsRecent = Boolean(
-      cachedOutputObservation
-      && now() - Number(cachedOutputObservation.at || 0) <= CAPTURE_ORIGIN_TTL_MS
-    );
-    let state = Memory.finalizedBindingMonitors.get(key);
-    if (!state) {
-      state = {
-        key,
-        pending: clone(pending, pending),
-        startedAt: now(),
-        lastSignature: '',
-        stableSince: 0,
-        attempts: 0,
-        timer: null,
-        outputObservedAt: cachedOutputIsRecent ? Number(cachedOutputObservation.at || 0) : 0,
-        outputVisibleHash: cachedOutputIsRecent ? compact(cachedOutputObservation.outputVisibleHash || '', 96) : '',
-        outputPacketHashes: cachedOutputIsRecent ? ensureArray(cachedOutputObservation.outputPacketHashes) : [],
-        outputRequestNonces: cachedOutputIsRecent ? ensureArray(cachedOutputObservation.outputRequestNonces) : [],
-        capture: {
-          source: compact(capture?.source || '', 48),
-          durable: capture?.durable === true,
-          saved: capture?.saved === true,
-          reason: compact(capture?.reason || '', 120),
-          packetGroupComplete: capture?.packetGroupComplete === true
-        },
-        pollDelayMs: FINALIZED_BINDING_POLL_MS,
-        waitingFinalizedChatCount: 0,
-        lastWaitingLogAt: 0
-      };
-      Memory.finalizedBindingMonitors.set(key, state);
-    } else {
-      state.pending = clone(pending, pending);
-      state.capture = {
-        source: compact(capture?.source || state.capture?.source || '', 48),
-        durable: capture?.durable === true || state.capture?.durable === true,
-        saved: capture?.saved === true || state.capture?.saved === true,
-        reason: compact(capture?.reason || state.capture?.reason || '', 120),
-        packetGroupComplete: capture?.packetGroupComplete === true
-          || state.capture?.packetGroupComplete === true
-      };
-      if (cachedOutputIsRecent && Number(cachedOutputObservation.at || 0) >= Number(state.outputObservedAt || 0)) {
-        state.outputObservedAt = Number(cachedOutputObservation.at || 0);
-        state.outputVisibleHash = compact(cachedOutputObservation.outputVisibleHash || '', 96);
-        state.outputPacketHashes = ensureArray(cachedOutputObservation.outputPacketHashes);
-        state.outputRequestNonces = ensureArray(cachedOutputObservation.outputRequestNonces);
-      }
-    }
-    const schedulePoll = delay => {
-      if (Memory.unloaded || !ownsRuntime() || Memory.finalizedBindingMonitors.get(key) !== state || state.timer != null) return;
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        void poll();
-      }, Math.max(50, Number(delay || state.pollDelayMs || FINALIZED_BINDING_POLL_MS)));
-      try {
-        if (typeof state.timer?.unref === 'function') state.timer.unref();
-      } catch (_) {}
-    };
-    const poll = async () => {
-      if (Memory.unloaded || !ownsRuntime() || Memory.finalizedBindingMonitors.get(key) !== state) return;
-      if (now() - state.startedAt > FINALIZED_BINDING_MAX_AGE_MS) {
-        const resolution = await resolveExpiredFinalizedBindingMonitor(key, {
-          expectedState: state,
-          timeoutDetectedAt: now()
-        });
-        if (resolution?.terminal !== true
-          && resolution?.stale !== true
-          && Memory.finalizedBindingMonitors.get(key) === state) {
-          schedulePoll(FINALIZED_BINDING_POLL_MS);
-        }
-        return;
-      }
-      try {
-        // Some hosts emit output/editoutput before afterRequest persistence has
-        // created this monitor. A stable finalized chat pair is authoritative,
-        // so a missed output signal must not keep the sidecar unbound forever.
-        const liveScope = await RisuCompat.currentChatScope();
-        const candidate = finalizedChatBindingCandidate(state.pending, liveScope);
-        if (!candidate) {
-          state.pollDelayMs = FINALIZED_BINDING_IDLE_POLL_MS;
-        } else if (candidate.signature !== state.lastSignature) {
-          state.lastSignature = candidate.signature;
-          state.stableSince = now();
-          state.pollDelayMs = FINALIZED_BINDING_POLL_MS;
-        } else {
-          const stableFor = now() - Number(state.stableSince || now());
-          state.pollDelayMs = Math.min(
-            FINALIZED_BINDING_IDLE_POLL_MS,
-            Number(state.pollDelayMs || FINALIZED_BINDING_POLL_MS) + 300
-          );
-          if (stableFor >= FINALIZED_BINDING_STABLE_MS && !Memory.finalizedBindingInFlight.has(key)) {
-            Memory.finalizedBindingInFlight.add(key);
-            try {
-              const result = await bindCapturedPacketGroupToFinalizedChat(state.pending, candidate, {
-                outputVisibleHash: state.outputVisibleHash,
-                outputPacketHashes: state.outputPacketHashes,
-                outputRequestNonces: state.outputRequestNonces
-              });
-              const observedAt = now();
-              const waitingForFinalizedChat = result?.reason === 'finalized_packet_group_not_bound';
-              if (waitingForFinalizedChat) {
-                state.waitingFinalizedChatCount = Math.max(0, Number(state.waitingFinalizedChatCount || 0)) + 1;
-              }
-              Memory.lastStorageBinding = {
-                at: observedAt,
-                scopeKey: state.pending.scope.key,
-                requestSequence: state.pending.requestSequence,
-                ...result,
-                ...finalizedBindingCaptureDiagnostics(state),
-                bindingDurable: result?.durable === true,
-                bindingSaved: result?.saved === true,
-                bindingBound: result?.bound === true,
-                waitingForFinalizedChat,
-                waitingFinalizedChatCount: Math.max(0, Number(state.waitingFinalizedChatCount || 0)),
-                hardFailureAttempts: Math.max(0, Number(state.attempts || 0)),
-                elapsedMs: Math.max(0, observedAt - Number(state.startedAt || observedAt)),
-                maxAgeMs: FINALIZED_BINDING_MAX_AGE_MS
-              };
-              if (result.durable === true && result.bound === true) {
-                pushOperationLog('binding:completed', Memory.lastStorageBinding, 'success');
-                stopFinalizedCaptureMonitor(state.pending);
-                removePendingCapture(state.pending);
-                stopFinalizedBindingMonitor(key);
-                return;
-              }
-              if (waitingForFinalizedChat) {
-                // This is a synchronization wait, not a failed binding attempt.
-                // Keep every existing identity/lineage check intact and simply allow
-                // RisuAI's finalized live-chat pair to settle within MAX_AGE.
-                const shouldLogWaiting = !state.lastWaitingLogAt
-                  || observedAt - Number(state.lastWaitingLogAt || 0) >= 15000;
-                if (shouldLogWaiting) {
-                  state.lastWaitingLogAt = observedAt;
-                  pushOperationLog('binding:waiting_finalized_chat', Memory.lastStorageBinding, 'info');
-                }
-                state.stableSince = observedAt;
-                state.pollDelayMs = FINALIZED_BINDING_IDLE_POLL_MS;
-              } else {
-                pushOperationLog('binding:retry', Memory.lastStorageBinding, 'warn');
-                state.attempts += 1;
-                state.stableSince = observedAt;
-                if (state.attempts >= FINALIZED_BINDING_MAX_ATTEMPTS) {
-                  Memory.lastWarnings = [...ensureArray(Memory.lastWarnings), `finalized_binding_failed:${result.reason || 'unknown'}`].slice(-20);
-                  stopFinalizedBindingMonitor(key);
-                  return;
-                }
-              }
-            } finally {
-              Memory.finalizedBindingInFlight.delete(key);
-            }
-          }
-        }
-      } catch (error) {
-        state.attempts += 1;
-        Memory.lastWarnings = [...ensureArray(Memory.lastWarnings), `finalized_binding_failed:${compact(error?.message || error, 120)}`].slice(-20);
-        if (state.attempts >= FINALIZED_BINDING_MAX_ATTEMPTS) {
-          stopFinalizedBindingMonitor(key);
-          return;
-        }
-      }
-      schedulePoll(state.pollDelayMs);
-    };
-    if (capture?.deferToBeforeRequest === true) {
-      state.deferToBeforeRequest = true;
-      if (state.timer != null) {
-        try { clearTimeout(state.timer); } catch (_) {}
-        state.timer = null;
-      }
-      return true;
-    }
-    if (state.timer == null) schedulePoll(FINALIZED_BINDING_POLL_MS);
-    return true;
-  };
+  // Retired no-op stub retained only for _test compatibility (replaced by pull-first sync + AutoSync).
+  const scheduleFinalizedBindingMonitor = (_pending, _capture = {}) => false;
   const storageRecordFromLegacyPacket = (packet, pair, scope) => {
     const requestNonce = compact(packet?.requestNonce || stableHash64([
       'legacy_packet',
@@ -56250,6 +57818,31 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         const record = liveChatLedgerRecordFromPacket(packet, pair, scope);
         if (!record) continue;
         const previous = byId.get(record.recordId);
+        const sameVariant = !previous
+          ? [...byId.values()].find(candidate => storageRecordsDescribeSameVariant(candidate, record)) || null
+          : null;
+        if (sameVariant) {
+          const identityChanged = [
+            'userMessageIdHash',
+            'assistantMessageIdHash',
+            'userHash',
+            'assistantVisibleHash'
+          ].some(key => text(sameVariant?.[key] || '') !== text(record?.[key] || ''));
+          if (!identityChanged) continue;
+          byId.set(sameVariant.recordId, {
+            ...sameVariant,
+            userMessageIdHash: record.userMessageIdHash || sameVariant.userMessageIdHash,
+            assistantMessageIdHash: record.assistantMessageIdHash || sameVariant.assistantMessageIdHash,
+            userHash: record.userHash || sameVariant.userHash,
+            assistantVisibleHash: record.assistantVisibleHash || sameVariant.assistantVisibleHash,
+            userMessageIdentityStable: record.userMessageIdentityStable === true || sameVariant.userMessageIdentityStable === true,
+            capturedAt: Math.max(0, Number(sameVariant.capturedAt || record.capturedAt || 0) || 0),
+            boundAt: Number(sameVariant.boundAt || 0) > 0 ? sameVariant.boundAt : record.boundAt
+          });
+          updated += 1;
+          if (packet?.captureNormalized === true) normalizedUpdated += 1;
+          continue;
+        }
         if (previous?.hash === record.hash) {
           const identityChanged = [
             'userMessageIdHash',
@@ -56509,6 +58102,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         || Number(Boolean(b.ownerTurnNodeId)) - Number(Boolean(a.ownerTurnNodeId))
         || Number(b.sourcePriority || 0) - Number(a.sourcePriority || 0)
       ))[0];
+      const positiveBoundAts = group.map(record => Number(record.boundAt || 0) || 0).filter(value => value > 0);
       const result = normalizeStorageRecord({
         ...winner,
         userHash: authority.userHash || winner.userHash || '',
@@ -56522,7 +58116,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         memoryClass: stateSource.memoryClass || winner.memoryClass || 'live',
         sourcePriority: Math.max(...group.map(record => Number(record.sourcePriority || 0) || 0)),
         capturedAt: Math.min(...group.map(record => Number(record.capturedAt || 0) || now())),
-        boundAt: Math.max(...group.map(record => Number(record.boundAt || 0) || 0)),
+        boundAt: positiveBoundAts.length ? Math.min(...positiveBoundAts) : 0,
         // Preserve the original capture lineage instead of replacing it with the
         // later live-chat migration's synthetic legacy record id.
         recordId: winner.recordId,
@@ -56682,6 +58276,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       for (const hash of ensureArray(node?.quarantinedPacketHashes)) if (!quarantineNodeByPacketHash.has(hash)) quarantineNodeByPacketHash.set(hash, node);
     }
     for (const record of records) {
+      if (record.analysisState === 'pending' || !record.raw) continue;
       if (record.inheritedSessionHistory === true) {
         record.slotId = storageRecordSlotId(record);
         const tombstone = tombstonesBySlot.get(record.slotId);
@@ -56861,7 +58456,8 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       if (!pairIndex || !pair?.userHash) continue;
       const activeNode = activeWorldlineNodeForPair(worldline, pair, activeNodesByPairIndex);
       const candidates = (recordsByPairIndex.get(pairIndex) || []).filter(record => (
-        !activeRecords.includes(record)
+        record.analysisState !== 'pending' && Boolean(record.raw)
+        && !activeRecords.includes(record)
         && !['tombstoned', 'quarantined', 'detached', 'orphaned', 'superseded'].includes(record.recordState)
         && !finalizedBindingPolicy.blocks(record)
         && storageRecordMatchesPairIdentity(record, pair)
@@ -58770,6 +60366,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const snapshot=authoritativeChatSnapshot(scope.chatMessages,scope),pairs=new Map(ensureArray(snapshot.conversationPairs).map(p=>[Number(p.pairIndex),p]));
     const memo=new Map(),out=[];
     for(const record of records){
+      if(record.analysisState === 'pending' || !record.raw){out.push(record);continue;}
       const pair=pairs.get(Number(record.targetPairIndex));
       if(record.sourceEvidenceRef || !pair || record.inheritedSessionHistory || isPermanentHistoricalStorageRecord(record)
         || !['active','unbound'].includes(record.recordState) || record.userHash!==pair.userHash || record.assistantVisibleHash!==pair.assistantVisibleHash
@@ -59595,8 +61192,20 @@ function mountMemorySuiteReanalysisReview(container,config) {
           node.status === 'quarantined'
           && node.lastMissingSnapshotHash !== observationHash
         ));
+      const wlNodes = normalizeTurnWorldline(ledger.worldline).nodes;
+      const wlHeadPairIndex = Math.max(0, Number(wlNodes.find(n => n?.turnNodeId === ledger.worldline?.headTurnNodeId)?.pairIndex || 0) || 0);
+      const needsSelfHealBinding = Number(snapshot?.conversationPairCount || 0) > wlHeadPairIndex
+        || ensureArray(ledger.records).some(rec => (
+          rec
+          && rec.inheritedSessionHistory !== true
+          && rec.analysisState !== 'pending'
+          && Boolean(rec.raw)
+          && rec.recordState === 'active'
+          && !rec.ownerTurnNodeId
+        ));
       if (options.verifyBindings !== true && !topologyChanged
         && !pendingRetirementObservation
+        && !needsSelfHealBinding
         && migration.changed !== true
         && ledger.copiedChatRepair !== true
         && ledger.copiedChatAdoption !== true
@@ -59735,6 +61344,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         && Number(record?.targetPairIndex || 0) > 0)
       .map(record => Number(record.targetPairIndex)));
     const orderedRecords = ensureArray(activeRecords).filter(record => (
+      record?.analysisState !== 'pending' && Boolean(record?.raw) &&
       (record?.inheritedSessionHistory === true
         || Number(record?.targetPairIndex || 0) < cutoff)
       && !(record?.captureSource === 'bridge_cold_start'
@@ -59771,7 +61381,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         const recoveryTargetBound = packetType === 'recovery_snapshot'
           && record?.recordState === 'active'
           && Boolean(record?.ownerTurnNodeId)
-          && /^(?:afterRequest|output|editoutput|finalized_live_chat|bridge_incremental_recovery)$/i.test(captureSource);
+          && /^(?:afterRequest|output|editoutput|finalized_live_chat|bridge_incremental_recovery|pull_auto_sync)$/i.test(captureSource);
         const messageIndex = inherited ? 0 : Math.max(0, Number(pair?.assistantMessageIndex || 0) || 0);
         const distanceFromLatest = Math.max(0, messageCount - 1 - messageIndex);
         const inheritedOrdinal = Math.max(1, Number(record.historicalOrdinal || recordIndex + 1) || recordIndex + 1);
@@ -59810,19 +61420,6 @@ function mountMemorySuiteReanalysisReview(container,config) {
         if(record[storagePacketValidationProof])storagePacketDescriptorProofs.set(owned,record[storagePacketValidationProof]);
         return owned;
       });
-  };
-
-  const hayakuEvidenceValue = (value, maxChars = 260) => {
-    if (value == null) return '';
-    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return compact(value, maxChars);
-    if (Array.isArray(value)) return compact(value.map(item => hayakuEvidenceValue(item, 120)).filter(Boolean).join(' / '), maxChars);
-    if (objectish(value)) {
-      const direct = value.summary ?? value.text ?? value.label ?? value.title ?? value.name ?? value.state ?? value.current_state
-        ?? value.currentState ?? value.event ?? value.status ?? value.value ?? value.location ?? value.time;
-      if (direct != null && direct !== value) return hayakuEvidenceValue(direct, maxChars);
-      return compact(JSON.stringify(value), maxChars);
-    }
-    return '';
   };
 
   const HayakuPacketRuntimeApi = Object.freeze({
@@ -60161,10 +61758,15 @@ function mountMemorySuiteReanalysisReview(container,config) {
       try { scope = await RisuCompat.currentChatScope(); }
       catch (error) { scope = { confident: false, reason: compact(error?.message || error, 180) }; }
     }
-    let ledger = objectish(options?.ledger) ? options.ledger : Memory.ledgerViewer.ledger;
+    let ledger = objectish(options?.ledger) ? options.ledger : null;
     if (!ledger && scope?.confident === true) {
-      try { ledger = await loadStorageLedger(scope); }
-      catch (error) { ledger = { enabled: false, reason: compact(error?.message || error, 180), records: [] }; }
+      try { ledger = await loadStorageLedger(scope, { force: true }); }
+      catch (error) { ledger = Memory.ledgerViewer.ledger || { enabled: false, reason: compact(error?.message || error, 180), records: [] }; }
+      if (ledger?.enabled === false && Memory.ledgerViewer.ledger?.enabled === true) {
+        ledger = Memory.ledgerViewer.ledger;
+      }
+    } else if (!ledger) {
+      ledger = Memory.ledgerViewer.ledger;
     }
     const memorySuite = await MemorySuiteStorageBridge.getDiagnostics({ force: true, limit: 500 }).catch(() => MemorySuiteStorageBridge.getCachedDiagnostics());
     const result=composeHayakuOperationDebugExport(scope, ledger, memorySuite);
@@ -60326,6 +61928,10 @@ function mountMemorySuiteReanalysisReview(container,config) {
     return parsed && typeof parsed === 'object' ? parsed : null;
   };
   const viewerPacketSummary = record => {
+    if (record?.analysisState === 'pending' && !record?.raw) {
+      const preview = compact(text(record.sourceAssistantText || record.sourceUserText || ''), 120);
+      return preview ? `분석 대기 중 (원문 확보) · ${preview}` : '분석 대기 중 (원문 확보)';
+    }
     const packet = viewerPacketObject(record);
     const meta = objectish(packet?.meta) ? packet.meta : {};
     const summaryMemory = objectish(meta.summary_memory)
@@ -60481,7 +62087,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const scope = Memory.ledgerViewer.scope;
     const ledger = Memory.ledgerViewer.ledger;
     const isContextMissing = !scope?.confident;
-    const records = ensureArray(ledger?.records);
+    const records = ensureArray(ledger?.records).filter(record => !(record?.analysisState === 'pending' && !record?.raw));
     const activeRecords = records.filter(r => ['active', 'historical'].includes(r?.recordState)).length;
     const health = ledger?.enabled === false
       ? { label: '원장 확인 필요', error: true, warning: false }
@@ -60887,6 +62493,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const hiddenIds = new Set();
     for (const record of list) {
       if (record?.inheritedSessionHistory === true || isPermanentHistoricalStorageRecord(record)) continue;
+      if (record?.analysisState === 'pending' && !record?.raw) continue;
       const recordId = text(record?.recordId || record?.hash || viewerAuditVariantKey(record));
       if (!recordId) continue;
       const state = text(record?.recordState || 'unbound').toLowerCase();
@@ -61253,12 +62860,12 @@ function mountMemorySuiteReanalysisReview(container,config) {
   const HAYAKU_MOCKUP_SETTINGS_PAGE = String.raw`<section class="page" id="hayakuViewerPanelSettings" data-hayaku-viewer-panel="settings" data-page="settings" role="tabpanel" aria-labelledby="hayakuViewerTabSettings">
     <div class="page-head"><div class="page-head__copy"><div class="eyebrow">Settings</div><h1 class="page-title">설정</h1><p class="page-desc">변경은 초안으로 유지되고, 아래 저장 막대에서 저장할 때 전체를 검증하고 다시 읽어 확인합니다. 저장에 실패하면 이전 값으로 되돌립니다(rollback). 설정 저장은 LLM을 호출하지 않습니다.</p></div><div class="page-actions"><button class="btn" id="defaultHayakuSettings" data-load-defaults="[data-page=settings]" type="button">전체 기본값</button></div></div>
     <div class="st-layout">
-      <div class="st-nav" role="tablist" data-subtabs="st"><button role="tab" aria-selected="true" data-subtab="basic" data-hayaku-settings-section-button="basic"><b>기본 동작</b><small>켜기 · 성능 · 출력 (7)</small></button><button role="tab" aria-selected="false" data-subtab="pick" data-hayaku-settings-section-button="pick"><b>기억 선택</b><small>회상 기준 · 문맥 (6+5)</small></button><button role="tab" aria-selected="false" data-subtab="safe" data-hayaku-settings-section-button="safe"><b>복구 · 안전</b><small>누락 · Cold Start (7)</small></button><button role="tab" aria-selected="false" data-subtab="adv" data-hayaku-settings-section-button="adv"><b>고급 검색</b><small>BM25 · 그래프 (9+테스트)</small></button><button role="tab" aria-selected="false" data-subtab="server" data-hayaku-settings-section-button="server"><b>서버 연결</b><small>저장 위치 · 서버 주소</small></button><button role="tab" aria-selected="false" data-subtab="logs" data-hayaku-settings-section-button="logs"><b>디버그 및 로그</b><small>상태 · 작동 기록 · 진단</small></button></div>
+      <div class="st-nav" role="tablist" data-subtabs="st"><button role="tab" aria-selected="true" data-subtab="basic" data-hayaku-settings-section-button="basic"><b>기본 동작</b><small>켜기 · 성능 · 출력 (7)</small></button><button role="tab" aria-selected="false" data-subtab="pick" data-hayaku-settings-section-button="pick"><b>기억 선택</b><small>회상 기준 · 문맥 (6+5)</small></button><button role="tab" aria-selected="false" data-subtab="safe" data-hayaku-settings-section-button="safe"><b>복구 · 안전</b><small>누락 · Cold Start (11)</small></button><button role="tab" aria-selected="false" data-subtab="adv" data-hayaku-settings-section-button="adv"><b>고급 검색</b><small>BM25 · 그래프 (9+테스트)</small></button><button role="tab" aria-selected="false" data-subtab="server" data-hayaku-settings-section-button="server"><b>서버 연결</b><small>저장 위치 · 서버 주소</small></button><button role="tab" aria-selected="false" data-subtab="logs" data-hayaku-settings-section-button="logs"><b>디버그 및 로그</b><small>상태 · 작동 기록 · 진단</small></button></div>
       <div class="stack" id="hayakuSettingsForm" aria-live="polite">
         <div class="search"><i data-i="search" data-size="sm"></i><input id="hayakuSettingsFilter" class="input" placeholder="설정 이름, 설명, 인자 이름으로 찾기" aria-label="설정 검색" data-no-track></div>
-        <div class="card is-active" data-subpanel="basic" data-group="st" data-hayaku-settings-section="basic"><div class="split" style="margin-bottom:6px"><span class="hint">기본 동작 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">HAYAKU 사용</div><div class="setting__desc">끄면 패킷 작성 지시와 회상이 모두 중지됩니다.</div><span class="argtag">hayaku_enabled</span></div><label class="switch"><input type="checkbox" id="st-enabled" checked><span class="switch__track"></span><span class="sr-only">HAYAKU 사용</span></label></div><div class="setting"><div><div class="setting__name">성능 모드</div><div class="setting__desc">현재 실제 적용: Balanced (최근 요청 기준)</div><span class="argtag">hayaku_mode</span></div><div class="seg" data-dirty role="group" aria-label="성능 모드"><button aria-pressed="false">Auto</button><button aria-pressed="false">Fast</button><button aria-pressed="true">Balanced</button><button aria-pressed="false">Deep</button></div></div><div class="setting"><div><div class="setting__name">프롬프트 방식</div><div class="setting__desc">작성 지시의 상세 수준</div><span class="argtag">hayaku_prompt_mode</span></div><select class="select" style="width:210px" aria-label="프롬프트 방식"><option>auto</option><option>balanced</option><option>full</option></select></div><div class="setting"><div><div class="setting__name">패킷 출력 위치</div><div class="setting__desc">자동이면 응답 본문 뒤에 붙입니다.</div><span class="argtag">hayaku_packet_output_slot</span></div><select class="select" style="width:210px" aria-label="패킷 출력 위치"><option>auto</option><option>tail</option><option>wrapper</option><option>footer</option></select></div><div class="setting"><div><div class="setting__name">닫는 태그</div><div class="setting__desc">선택. 예: </Story> — 출력 위치가 ‘닫는 태그 앞’일 때 그 앞에 둡니다.</div><span class="argtag">hayaku_packet_closing_tag</span></div><input class="input" value="" placeholder="</Story>" style="width:210px" aria-label="닫는 태그"></div><div class="setting"><div><div class="setting__name">프롬프트 캐시</div><div class="setting__desc">캐시 사용 방식</div><span class="argtag">hayaku_prompt_cache</span></div><select class="select" style="width:210px" aria-label="프롬프트 캐시"><option>off</option><option>structural</option><option>native</option></select></div><div class="setting"><div><div class="setting__name">기억 언어</div><div class="setting__desc">대화 원문 언어를 고르면 완료된 대화의 언어를 따릅니다.</div><span class="argtag">hayaku_memory_language</span></div><select class="select" style="width:210px" aria-label="기억 언어"><option>source</option><option>ko</option><option>en</option><option>ja</option><option>zh</option></select></div></div>
+        <div class="card is-active" data-subpanel="basic" data-group="st" data-hayaku-settings-section="basic"><div class="split" style="margin-bottom:6px"><span class="hint">기본 동작 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">HAYAKU 사용</div><div class="setting__desc">끄면 패킷 작성 지시와 회상이 모두 중지됩니다.</div><span class="argtag">hayaku_enabled</span></div><label class="switch"><input type="checkbox" id="st-enabled" checked><span class="switch__track"></span><span class="sr-only">HAYAKU 사용</span></label></div><div class="setting"><div><div class="setting__name">성능 모드</div><div class="setting__desc">현재 실제 적용: Balanced (최근 요청 기준)</div><span class="argtag">hayaku_mode</span></div><div class="seg" data-dirty role="group" aria-label="성능 모드"><button aria-pressed="false">Auto</button><button aria-pressed="false">Fast</button><button aria-pressed="true">Balanced</button><button aria-pressed="false">Deep</button></div></div><div class="setting"><div><div class="setting__name">프롬프트 방식</div><div class="setting__desc">작성 지시의 상세 수준</div><span class="argtag">hayaku_prompt_mode</span></div><select class="select" style="width:210px" aria-label="프롬프트 방식"><option>auto</option><option>balanced</option><option>full</option></select></div><div class="setting"><div><div class="setting__name">패킷 출력 위치</div><div class="setting__desc">자동이면 응답 본문 뒤에 붙입니다.</div><span class="argtag">hayaku_packet_output_slot</span></div><select class="select" style="width:210px" aria-label="패킷 출력 위치"><option>auto</option><option>tail</option><option>wrapper</option><option>footer</option></select></div><div class="setting"><div><div class="setting__name">닫는 태그</div><div class="setting__desc">선택. 예: </Story> — 출력 위치가 ‘닫는 태그 앞’일 때 그 앞에 둡니다.</div><span class="argtag">hayaku_packet_closing_tag</span></div><input class="input" value="" placeholder="</Story>" style="width:210px" aria-label="닫는 태그"></div><div class="setting"><div><div class="setting__name">프롬프트 캐시</div><div class="setting__desc">캐시 사용 방식</div><span class="argtag">hayaku_prompt_cache</span></div><select class="select" style="width:210px" aria-label="프롬프트 캐시"><option>off</option><option>structural</option><option>native</option></select></div><div class="setting"><div><div class="setting__name">기억 언어</div><div class="setting__desc">대화 원문 언어를 고르면 완료된 대화의 언어를 따릅니다.</div><span class="argtag">hayaku_memory_language</span></div><select class="select" style="width:210px" aria-label="기억 언어"><option>source</option><option>ko</option><option>en</option><option>ja</option><option>zh</option></select></div><div class="setting"><div><div class="setting__name">패킷 프로필</div><div class="setting__desc">패킷 작성 지시의 압축 수준 (자동 · 전체 · 컴팩트 · 초경량)</div><span class="argtag">hayaku_packet_profile</span></div><select class="select" style="width:210px" aria-label="패킷 프로필"><option>auto</option><option>full</option><option>compact</option><option>critical</option></select></div><div id="hayakuChatOverrideHost" data-no-track style="margin-top:14px"></div></div>
         <div class="card" data-subpanel="pick" data-group="st" data-hayaku-settings-section="pick"><div class="split" style="margin-bottom:6px"><span class="hint">기억 선택 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div id="hayakuRecallBudgetHost" data-no-track style="margin-bottom:14px"></div><div class="setting" style="border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:12px"><div><div class="setting__name">리콜 성능 프리셋</div><div class="setting__desc" id="hayakuRecallPresetDesc">기억 주입량 프리셋: 적게 (핵심 3개/축) · 적당히 (균형 8개/축, 권장) · 많이 (총망라 16개/축). 위 기억 예산 · 컨텍스트 통합 설정에서 공통 예산을 켜면 회상 근거는 HAYAKU 몫 안에서 넣습니다.</div><span class="argtag">hayaku_recall_preset</span></div><div class="seg" role="group" aria-label="리콜 성능 프리셋" id="hayakuRecallPresetGroup"><button type="button" data-hayaku-recall-preset-value="light" aria-pressed="false">적게</button><button type="button" data-hayaku-recall-preset-value="balanced" aria-pressed="true">적당히</button><button type="button" data-hayaku-recall-preset-value="heavy" aria-pressed="false">많이</button></div></div><div class="setting"><div><div class="setting__name">축당 최대 항목</div><div class="setting__desc">기억 축 하나에서 가져올 최대 항목 수</div><span class="argtag">hayaku_max_items_per_axis</span></div><input class="input" type="number" value="8" style="width:90px" aria-label="축당 최대 항목"></div><div class="setting"><div><div class="setting__name">관련성 비중</div><div class="setting__desc">0–100. 비우면 70</div><span class="argtag">hayaku_recall_relatedness_weight</span></div><input class="input" type="number" value="70" style="width:90px" aria-label="관련성 비중"></div><div class="setting"><div><div class="setting__name">최신성 비중</div><div class="setting__desc">0–100. 비우면 30</div><span class="argtag">hayaku_recall_recency_weight</span></div><input class="input" type="number" value="30" style="width:90px" aria-label="최신성 비중"></div><div class="setting"><div><div class="setting__name">문맥 메시지 수</div><div class="setting__desc">현재 입력 앞의 고정 최근 메시지 창. 비우면 5</div><span class="argtag">hayaku_recall_context_messages</span></div><input class="input" type="number" value="5" style="width:90px" aria-label="문맥 메시지 수"></div><div class="setting"><div><div class="setting__name">안정성 가산</div><div class="setting__desc">0.0–0.08. 비우면 0.025</div><span class="argtag">hayaku_recall_stability_boost</span></div><input class="input" type="number" value="0.025" style="width:100px" aria-label="안정성 가산"></div><details class="fold" style="margin-top:12px"><summary>시간대별 회상 <span class="hint">선택 · 5개 값을 모두 입력해야 적용</span></summary><div class="fold__body"><div class="setting"><div><div class="setting__name">단기 최대 경과 턴</div><div class="setting__desc">선택</div><span class="argtag">hayaku_recall_short_max_age</span></div><input class="input" type="number" value="" style="width:110px" aria-label="단기 최대 경과 턴"></div><div class="setting"><div><div class="setting__name">중기 최대 경과 턴</div><div class="setting__desc">단기보다 커야 함</div><span class="argtag">hayaku_recall_medium_max_age</span></div><input class="input" type="number" value="" style="width:110px" aria-label="중기 최대 경과 턴"></div><div class="setting"><div><div class="setting__name">단기 턴 할당</div><div class="setting__desc">0–24</div><span class="argtag">hayaku_recall_short_turn_quota</span></div><input class="input" type="number" value="" style="width:90px" aria-label="단기 턴 할당"></div><div class="setting"><div><div class="setting__name">중기 턴 할당</div><div class="setting__desc">0–24</div><span class="argtag">hayaku_recall_medium_turn_quota</span></div><input class="input" type="number" value="" style="width:90px" aria-label="중기 턴 할당"></div><div class="setting"><div><div class="setting__name">장기 턴 할당</div><div class="setting__desc">0–24</div><span class="argtag">hayaku_recall_long_turn_quota</span></div><input class="input" type="number" value="" style="width:90px" aria-label="장기 턴 할당"></div></div></details></div>
-        <div class="card" data-subpanel="safe" data-group="st" data-hayaku-settings-section="safe"><div class="note note--warn" style="margin-bottom:6px"><b>비용 안내</b> · 자동 복구는 Other Ax를 호출해 Provider 비용이 발생할 수 있습니다.</div><div class="note" style="margin-bottom:6px"><b>추론 모델 토큰 소진 실패 시 (Ollama 기준)</b> · RisuAI 보조 모델(Other Ax) 추가 파라미터에 <code>temperature=0.2</code> / <code>reasoning_effort="none"</code>을 설정하세요.</div><div class="split" style="margin-bottom:6px"><span class="hint">복구 · 안전 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">이전 턴 누락 점검</div><div class="setting__desc">요청 전에 지난 턴의 빠진 기억 패킷을 찾아 복구 화면에 올립니다. 모델은 호출하지 않습니다. 현재 턴의 자동 복구는 아래 afterRequest 설정이 따로 정합니다.</div><span class="badge" data-setting-state="packet-recovery" aria-live="polite">사용 · 저장됨</span><span class="argtag">hayaku_packet_recovery</span></div><label class="switch"><input type="checkbox" id="st-packet-recovery" checked><span class="switch__track"></span><span class="sr-only">이전 턴 누락 점검</span></label></div><div class="setting"><div><div class="setting__name">afterRequest 자동 복구</div><div class="setting__desc">유일한 자동 복구 호출입니다. 현재 턴 응답에 패킷이 없으면 Other Ax 1회, 실패하면 수동 복구로 남깁니다. 위 누락 점검과 별개로 동작합니다.</div><span class="badge" data-setting-state="after-request-otherax" hidden>otherAX 정본 작성 중이라 일시 중지 · 끄면 이 값으로 다시 동작</span><span class="argtag">hayaku_after_request_auto_repair</span></div><label class="switch"><input type="checkbox" id="st-after" checked><span class="switch__track"></span><span class="sr-only">afterRequest 자동 복구</span></label></div><div class="setting"><div><div class="setting__name">otherAX로 정본 패킷 작성</div><div class="setting__desc">켜면 본 응답 모델에 패킷 작성 지시를 보내지 않고, 매 턴 Other Ax가 복구와 같은 방식으로 정본 패킷을 작성합니다. 작성자는 otherAX로 기록됩니다. 턴마다 Other Ax 1회 · Provider 비용이 발생할 수 있습니다.</div><span class="argtag">hayaku_otherax_canonical_packet</span></div><label class="switch"><input type="checkbox" id="st-otherax-canonical"><span class="switch__track"></span><span class="sr-only">otherAX로 정본 패킷 작성</span></label></div><div class="setting"><div><div class="setting__name">추가 복구 허용량</div><div class="setting__desc">수동 복구(재시도)·Cold Start·재분석에서 패킷 형식 오류 시 턴·묶음당 Other Ax를 1회 더 호출합니다. 기본값: 추가 호출 없음 (afterRequest 자동 복구 제외)</div><span class="argtag">hayaku_recovery_extra_calls</span></div><select class="select" id="st-extra" style="width:155px" aria-label="추가 복구 허용량"><option>0</option><option>1</option></select></div><div class="setting"><div><div class="setting__name">Cold Start 묶음</div><div class="setting__desc">호출당 최대 완료 U+A 턴</div><span class="argtag">hayaku_cold_start_batch_turns</span></div><select class="select" style="width:110px" aria-label="Cold Start 묶음" id="st-cold"><option>1</option><option selected>5</option><option>10</option></select></div><div class="setting"><div><div class="setting__name">플러그인 보조 모델 허용</div><div class="setting__desc">RisuAI 보조 모델에 플러그인 제공 모델을 쓸 수 있게 합니다.</div><span class="argtag">risuai_aux_allow_plugins</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">플러그인 보조 모델 허용</span></label></div><div class="setting"><div><div class="setting__name">디버그</div><div class="setting__desc">상세 분석 원문·모델 응답을 보관합니다. 채팅별 최근 10건·총 100만 자, 건별 20만 자 이내입니다.</div><span class="argtag">hayaku_debug</span></div><label class="switch"><input type="checkbox"><span class="switch__track"></span><span class="sr-only">디버그</span></label></div></div>
+        <div class="card" data-subpanel="safe" data-group="st" data-hayaku-settings-section="safe"><div class="note note--warn" style="margin-bottom:6px"><b>비용 안내</b> · 자동 복구는 Other Ax를 호출해 Provider 비용이 발생할 수 있습니다.</div><div class="note" style="margin-bottom:6px"><b>추론 모델 토큰 소진 실패 시 (Ollama 기준)</b> · RisuAI 보조 모델(Other Ax) 추가 파라미터에 <code>temperature=0.2</code> / <code>reasoning_effort="none"</code>을 설정하세요.</div><div class="split" style="margin-bottom:6px"><span class="hint">복구 · 안전 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">이전 턴 누락 점검</div><div class="setting__desc">요청 전에 지난 턴의 빠진 기억 패킷을 찾아 복구 화면에 올립니다. 모델은 호출하지 않습니다. 현재 턴의 자동 복구는 아래 afterRequest 설정이 따로 정합니다.</div><span class="badge" data-setting-state="packet-recovery" aria-live="polite">사용 · 저장됨</span><span class="argtag">hayaku_packet_recovery</span></div><label class="switch"><input type="checkbox" id="st-packet-recovery" checked><span class="switch__track"></span><span class="sr-only">이전 턴 누락 점검</span></label></div><div class="setting"><div><div class="setting__name">afterRequest 자동 복구</div><div class="setting__desc">유일한 자동 복구 호출입니다. 현재 턴 응답에 패킷이 없으면 Other Ax 1회, 실패하면 수동 복구로 남깁니다. 위 누락 점검과 별개로 동작합니다.</div><span class="badge" data-setting-state="after-request-otherax" hidden>otherAX 정본 작성 중이라 일시 중지 · 끄면 이 값으로 다시 동작</span><span class="argtag">hayaku_after_request_auto_repair</span></div><label class="switch"><input type="checkbox" id="st-after" checked><span class="switch__track"></span><span class="sr-only">afterRequest 자동 복구</span></label></div><div class="setting"><div><div class="setting__name">otherAX로 정본 패킷 작성</div><div class="setting__desc">켜면 본 응답 모델에 패킷 작성 지시를 보내지 않고, 백그라운드 보조 LLM이 턴의 정본 패킷을 원장에 비동기 작성합니다.</div><span class="argtag">hayaku_otherax_canonical_packet</span></div><label class="switch"><input type="checkbox" id="st-otherax-canonical"><span class="switch__track"></span><span class="sr-only">otherAX로 정본 패킷 작성</span></label></div><div class="setting"><div><div class="setting__name">별도 분석 LLM 모드</div><div class="setting__desc">백그라운드 분석과 복구에 사용할 RisuAI runLLMModel 모드를 선택합니다.</div><span class="argtag">hayaku_llm_mode</span></div><select class="select" id="st-llm-mode" style="width:180px" aria-label="별도 분석 LLM 모드"><option value="otherAx">otherAx</option><option value="translate">translate</option><option value="memory">memory</option><option value="emotion">emotion</option><option value="model">model</option><option value="custom">custom</option></select></div><div class="setting"><div><div class="setting__name">사용자 지정 LLM 모드</div><div class="setting__desc">위 모드가 custom일 때 전달할 모드 이름 (비우면 otherAx)</div><span class="argtag">hayaku_llm_custom_mode</span></div><input class="input" id="st-llm-custom-mode" type="text" value="" placeholder="custom mode 이름" style="width:180px" aria-label="사용자 지정 LLM 모드"></div><div class="setting"><div><div class="setting__name">백그라운드 자동 최신화</div><div class="setting__desc">켜면 챗 진입/응답 후 미분석 턴을 백그라운드에서 자동으로 따라잡습니다.</div><span class="argtag">hayaku_auto_sync</span></div><label class="switch"><input type="checkbox" id="st-auto-sync" checked><span class="switch__track"></span><span class="sr-only">백그라운드 자동 최신화</span></label></div><div class="setting"><div><div class="setting__name">자동 최신화 회당 턴 수</div><div class="setting__desc">백그라운드 1회 실행당 자동 분석할 최대 턴 수 (1–10)</div><span class="argtag">hayaku_auto_sync_max_turns</span></div><input class="input" id="st-auto-sync-max-turns" type="number" value="3" style="width:90px" aria-label="자동 최신화 회당 턴 수"></div><div class="setting"><div><div class="setting__name">추가 복구 허용량</div><div class="setting__desc">수동 복구(재시도)·Cold Start·재분석에서 패킷 형식 오류 시 턴·묶음당 Other Ax를 1회 더 호출합니다. 기본값: 추가 호출 없음 (afterRequest 자동 복구 제외)</div><span class="argtag">hayaku_recovery_extra_calls</span></div><select class="select" id="st-extra" style="width:155px" aria-label="추가 복구 허용량"><option>0</option><option>1</option></select></div><div class="setting"><div><div class="setting__name">Cold Start 묶음</div><div class="setting__desc">호출당 최대 완료 U+A 턴</div><span class="argtag">hayaku_cold_start_batch_turns</span></div><select class="select" style="width:110px" aria-label="Cold Start 묶음" id="st-cold"><option>1</option><option selected>5</option><option>10</option></select></div><div class="setting"><div><div class="setting__name">플러그인 보조 모델 허용</div><div class="setting__desc">RisuAI 보조 모델에 플러그인 제공 모델을 쓸 수 있게 합니다.</div><span class="argtag">risuai_aux_allow_plugins</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">플러그인 보조 모델 허용</span></label></div><div class="setting"><div><div class="setting__name">디버그</div><div class="setting__desc">상세 분석 원문·모델 응답을 보관합니다. 채팅별 최근 10건·총 100만 자, 건별 20만 자 이내입니다.</div><span class="argtag">hayaku_debug</span></div><label class="switch"><input type="checkbox"><span class="switch__track"></span><span class="sr-only">디버그</span></label></div></div>
         <div class="card" data-subpanel="adv" data-group="st" data-hayaku-settings-section="adv"><div class="split" style="margin-bottom:6px"><span class="hint">고급 검색 섹션의 값만 되돌립니다.</span><button class="btn btn--sm" data-load-defaults="[data-subpanel]" type="button">이 섹션 기본값</button></div><div class="setting"><div><div class="setting__name">BM25 채널 <span class="lvl">고급</span></div><div class="setting__desc">키워드 기반 검색을 함께 사용합니다.</div><span class="argtag">hayaku_bm25_channel</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">BM25 채널 <span class="lvl">고급</span></span></label></div><div class="setting"><div><div class="setting__name">BM25 가중치</div><div class="setting__desc">비우면 0.08</div><span class="argtag">hayaku_bm25_weight</span></div><input class="input" type="number" value="0.08" style="width:100px" aria-label="BM25 가중치"></div><div class="setting"><div><div class="setting__name">원문 구절 회상</div><div class="setting__desc">Recovery Journal 증거를 정확/BM25/trigram/근접도로 검색</div><span class="argtag">hayaku_raw_passage_recall</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">원문 구절 회상</span></label></div><div class="setting"><div><div class="setting__name">원문 증거 최대 글자</div><div class="setting__desc">비우면 2400</div><span class="argtag">hayaku_raw_recall_max_chars</span></div><input class="input" type="number" value="2400" style="width:110px" aria-label="원문 증거 최대 글자"></div><div class="setting"><div><div class="setting__name">타입 기억 그래프</div><div class="setting__desc">패킷 기억 행 사이의 관계를 결정적으로 도출</div><span class="argtag">hayaku_typed_memory_graph</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">타입 기억 그래프</span></label></div><div class="setting"><div><div class="setting__name">그래프 이웃 회상</div><div class="setting__desc">일반 검색 게이트 이후 제한된 이웃 근거 허용</div><span class="argtag">hayaku_graph_closure_recall</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">그래프 이웃 회상</span></label></div><div class="setting"><div><div class="setting__name">그래프 최대 노드</div><div class="setting__desc">요청당. 비우면 8</div><span class="argtag">hayaku_graph_closure_max_nodes</span></div><input class="input" type="number" value="8" style="width:90px" aria-label="그래프 최대 노드"></div><div class="setting"><div><div class="setting__name">계층 에피소드 기억</div><div class="setting__desc">장면/턴 라우터 전용 계층</div><span class="argtag">hayaku_hierarchical_episode_memory</span></div><label class="switch"><input type="checkbox" checked><span class="switch__track"></span><span class="sr-only">계층 에피소드 기억</span></label></div><div class="setting"><div><div class="setting__name">에피소드 라우터 최대 수</div><div class="setting__desc">요청당. 비우면 3</div><span class="argtag">hayaku_episode_router_max_hits</span></div><input class="input" type="number" value="3" style="width:90px" aria-label="에피소드 라우터 최대 수"></div><div class="setting"><div><div class="setting__name">RisuAI 보조 모델 호출 테스트</div><div class="setting__desc">API · 모델 · 지연 시간을 확인합니다 (1회 호출).</div></div><button class="btn btn--sm" id="ax-test" type="button">테스트</button></div></div>
         <!--HAYAKU_SETTINGS_AUX_SECTIONS-->
       </div>
@@ -61268,6 +62875,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     { argument: 'hayaku_enabled', type: 'boolean' },
     { argument: 'hayaku_mode', type: 'enum', values: ['auto', 'fast', 'balanced', 'deep'] },
     { argument: 'hayaku_prompt_mode', type: 'enum', values: ['auto', 'balanced', 'full'] },
+    { argument: 'hayaku_packet_profile', type: 'enum', values: ['auto', 'full', 'compact', 'critical'] },
     { argument: 'hayaku_packet_output_slot', type: 'enum', values: ['auto', 'tail', 'wrapper', 'footer'] },
     { argument: 'hayaku_packet_closing_tag', type: 'closing_tag' },
     { argument: 'hayaku_prompt_cache', type: 'enum', values: ['off', 'structural', 'native'] },
@@ -61281,6 +62889,10 @@ function mountMemorySuiteReanalysisReview(container,config) {
     { argument: 'hayaku_packet_recovery', type: 'boolean' },
     { argument: 'hayaku_after_request_auto_repair', type: 'boolean' },
     { argument: 'hayaku_otherax_canonical_packet', type: 'boolean' },
+    { argument: 'hayaku_llm_mode', type: 'enum', values: ['otherAx', 'translate', 'memory', 'emotion', 'model', 'custom'] },
+    { argument: 'hayaku_llm_custom_mode', type: 'text', maxLength: 64 },
+    { argument: 'hayaku_auto_sync', type: 'boolean' },
+    { argument: 'hayaku_auto_sync_max_turns', type: 'integer', min: 1, max: 10 },
     { argument: 'hayaku_background_auto_repair', type: 'boolean', retired: true },
     { argument: 'hayaku_recovery_extra_calls', type: 'enum', values:['0','1'] },
     { argument: 'risuai_aux_allow_plugins', type: 'boolean' },
@@ -61363,9 +62975,12 @@ function mountMemorySuiteReanalysisReview(container,config) {
         control.value = 'true';
       } else if (spec.type === 'enum') {
         for (const option of control.options || []) {
-          const value = text(option.value || option.textContent || '').trim().toLowerCase();
+          const rawAttr = typeof option.getAttribute === 'function' ? option.getAttribute('value') : null;
+          const value = rawAttr != null ? text(rawAttr).trim() : text(option.value || option.textContent || '').trim().toLowerCase();
           option.value = value;
         }
+      } else if (spec.type === 'text') {
+        control.type = 'text';
       } else {
         control.type = 'number';
         if (Number.isFinite(spec.min)) control.min = String(spec.min);
@@ -61394,6 +63009,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     hayaku_enabled: settings?.enabled === false ? 'false' : 'true',
     hayaku_mode: normalizedPerformanceMode(settings?.mode || DEFAULT_SETTINGS.mode, DEFAULT_SETTINGS.mode),
     hayaku_prompt_mode: ['auto', 'balanced', 'full'].includes(text(settings?.promptMode)) ? text(settings.promptMode) : DEFAULT_SETTINGS.promptMode,
+    hayaku_packet_profile: ['auto', 'full', 'compact', 'critical'].includes(text(settings?.packetProfile).trim().toLowerCase()) ? text(settings.packetProfile).trim().toLowerCase() : DEFAULT_SETTINGS.packetProfile,
     hayaku_packet_output_slot: ['auto', 'tail', 'wrapper', 'footer'].includes(text(settings?.packetOutputSlot)) ? text(settings.packetOutputSlot) : 'auto',
     hayaku_packet_closing_tag: text(settings?.packetClosingTag || ''),
     hayaku_prompt_cache: ['off', 'structural', 'native'].includes(text(settings?.promptCache)) ? text(settings.promptCache) : DEFAULT_SETTINGS.promptCache,
@@ -61407,6 +63023,10 @@ function mountMemorySuiteReanalysisReview(container,config) {
     hayaku_packet_recovery: settings?.packetRecovery === false ? 'false' : 'true',
     hayaku_after_request_auto_repair: settings?.afterRequestAutoRepair === false ? 'false' : 'true',
     hayaku_otherax_canonical_packet: settings?.otherAxCanonicalPacket === true ? 'true' : 'false',
+    hayaku_llm_mode: HAYAKU_LLM_MODES.includes(text(settings?.llmMode).trim()) ? text(settings.llmMode).trim() : DEFAULT_SETTINGS.llmMode,
+    hayaku_llm_custom_mode: compact(text(settings?.llmCustomMode || ''), 64),
+    hayaku_auto_sync: settings?.autoSyncEnabled === false ? 'false' : 'true',
+    hayaku_auto_sync_max_turns: String(Math.max(1, Math.min(10, Number(settings?.autoSyncMaxTurns ?? DEFAULT_SETTINGS.autoSyncMaxTurns) || DEFAULT_SETTINGS.autoSyncMaxTurns))),
     hayaku_background_auto_repair: settings?.backgroundAutoRepair === false ? 'false' : 'true',
     hayaku_recovery_extra_calls: settings?.recoveryExtraCalls===1?'1':'0',
     risuai_aux_allow_plugins: settings?.risuAuxAllowPlugins === false ? 'false' : 'true',
@@ -61447,6 +63067,10 @@ function mountMemorySuiteReanalysisReview(container,config) {
     if (spec.type === 'closing_tag') {
       if (!raw || /^<\/[A-Za-z][A-Za-z0-9_.:-]{0,63}>$/.test(raw)) return raw;
       throw new Error(`${spec.argument}:closing_tag_required`);
+    }
+    if (spec.type === 'text') {
+      if (/[\r\n\u0000-\u001f]/.test(raw)) throw new Error(`${spec.argument}:control_chars_forbidden`);
+      return compact(raw, spec.maxLength || 64);
     }
     const numeric = Number(raw);
     if(spec.type==='optional_integer'&&!raw)return '';
@@ -61655,15 +63279,17 @@ function mountMemorySuiteReanalysisReview(container,config) {
   const HAYAKU_SETTINGS_ESSENTIAL_ARGUMENTS = Object.freeze([
     'hayaku_enabled', 'hayaku_mode', 'hayaku_recall_preset', 'hayaku_memory_language', 'hayaku_packet_output_slot',
     'hayaku_recall_context_messages', 'hayaku_packet_recovery', 'hayaku_after_request_auto_repair', 'hayaku_otherax_canonical_packet',
-    'hayaku_cold_start_batch_turns'
+    'hayaku_llm_mode', 'hayaku_auto_sync', 'hayaku_cold_start_batch_turns'
   ]);
   const HAYAKU_SETTINGS_VALUE_LABELS = Object.freeze({
     hayaku_mode: { auto: '자동', fast: '빠르게', balanced: '균형', deep: '깊게' },
     hayaku_recall_preset: { light: '적게', balanced: '적당히', heavy: '많이', custom: '직접 설정' },
     hayaku_prompt_mode: { auto: '자동', balanced: '균형 · 핵심 지시', full: '전체 · 상세 지시' },
+    hayaku_packet_profile: { auto: '자동 (예산 기준)', full: '전체 (p4-full)', compact: '컴팩트 (p4-compact)', critical: '초경량 (p4-critical)' },
     hayaku_packet_output_slot: { auto: '자동 (본문 뒤)', tail: '본문 끝', wrapper: '닫는 태그 앞', footer: '꼬리말 영역' },
     hayaku_prompt_cache: { off: '사용 안 함', structural: '구조 캐시', native: '제공자 기본 캐시' },
     hayaku_memory_language: { source: '대화 원문 언어', ko: '한국어', en: '영어', ja: '일본어', zh: '중국어' },
+    hayaku_llm_mode: { otherax: 'otherAx (보조 모델)', translate: 'translate (번역)', memory: 'memory (기억)', emotion: 'emotion (감정)', model: 'model (메인)', custom: 'custom (직접 지정)' },
     hayaku_recovery_extra_calls: { 0: '추가 호출 없음', 1: '1회 추가' },
     hayaku_cold_start_batch_turns: { 1: '1턴씩', 5: '5턴씩', 10: '10턴씩' }
   });
@@ -61926,11 +63552,167 @@ function mountMemorySuiteReanalysisReview(container,config) {
     Memory.ledgerViewer.settingsDraftRevision = Number(Memory.ledgerViewer.settingsDraftRevision || 0) + 1;
     viewerUpdateSettingsDraftState();
   };
+  const viewerMountChatOverrideCard = root => {
+    const host = root?.querySelector?.('#hayakuChatOverrideHost');
+    const doc = host?.ownerDocument;
+    if (!host || !doc || host.querySelector('[data-hayaku-chat-override-card]')) return null;
+    const card = doc.createElement('div');
+    card.dataset.hayakuChatOverrideCard = 'true';
+    card.dataset.noTrack = 'true';
+    card.style.cssText = 'border:1px solid var(--border,#ddd);border-radius:var(--r-md,12px);padding:14px;display:grid;gap:10px;background:var(--surface2,transparent);';
+    card.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:700;font-size:14px;">이 채팅 전용 기억 설정 오버라이드</div>
+          <div style="font-size:12px;opacity:.8;">전역 HAYAKU 설정(저장 막대)을 건드리지 않고 현재 채팅에만 적용되는 희소(sparse) 설정을 저장합니다.</div>
+        </div>
+        <span class="badge" data-hayaku-chat-override-badge="true">전역 설정 사용 중</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+        <div style="display:grid;gap:4px;">
+          <label for="hayakuCoEnabled" style="font-size:12.5px;font-weight:600;">[채팅 전용] HAYAKU 사용</label>
+          <select id="hayakuCoEnabled" class="select" data-chat-override-key="enabled" data-no-track>
+            <option value="inherit">전역 따름</option>
+            <option value="true">켜짐</option>
+            <option value="false">꺼짐</option>
+          </select>
+        </div>
+        <div style="display:grid;gap:4px;">
+          <label for="hayakuCoMode" style="font-size:12.5px;font-weight:600;">[채팅 전용] 성능 모드</label>
+          <select id="hayakuCoMode" class="select" data-chat-override-key="mode" data-no-track>
+            <option value="inherit">전역 따름</option>
+            <option value="auto">auto</option>
+            <option value="fast">fast</option>
+            <option value="balanced">balanced</option>
+            <option value="deep">deep</option>
+          </select>
+        </div>
+        <div style="display:grid;gap:4px;">
+          <label for="hayakuCoPacketProfile" style="font-size:12.5px;font-weight:600;">[채팅 전용] 패킷 프로필</label>
+          <select id="hayakuCoPacketProfile" class="select" data-chat-override-key="packetProfile" data-no-track>
+            <option value="inherit">전역 따름</option>
+            <option value="auto">auto</option>
+            <option value="full">full</option>
+            <option value="compact">compact</option>
+            <option value="critical">critical</option>
+          </select>
+        </div>
+        <div style="display:grid;gap:4px;">
+          <label for="hayakuCoRecallPreset" style="font-size:12.5px;font-weight:600;">[채팅 전용] 리콜 성능 프리셋</label>
+          <select id="hayakuCoRecallPreset" class="select" data-chat-override-key="recallPreset" data-no-track>
+            <option value="inherit">전역 따름</option>
+            <option value="light">light (적게)</option>
+            <option value="balanced">balanced (적당히)</option>
+            <option value="heavy">heavy (많이)</option>
+            <option value="custom">custom (직접 지정)</option>
+          </select>
+        </div>
+        <div style="display:grid;gap:4px;">
+          <label for="hayakuCoMaxItems" style="font-size:12.5px;font-weight:600;">[채팅 전용] 축당 최대 항목 (1–32)</label>
+          <input id="hayakuCoMaxItems" class="input" type="number" min="1" max="32" step="1" placeholder="전역 설정 따름" data-chat-override-key="maxItemsPerAxis" data-no-track>
+        </div>
+        <div style="display:grid;gap:4px;">
+          <label for="hayakuCoBm25" style="font-size:12.5px;font-weight:600;">[채팅 전용] BM25 채널</label>
+          <select id="hayakuCoBm25" class="select" data-chat-override-key="bm25Channel" data-no-track>
+            <option value="inherit">전역 따름</option>
+            <option value="true">켜짐</option>
+            <option value="false">꺼짐</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <button type="button" class="btn btn--sm btn--primary" data-hayaku-chat-override-save="true" data-no-track>이 채팅 오버라이드 저장</button>
+        <button type="button" class="btn btn--sm" data-hayaku-chat-override-clear="true" data-no-track>오버라이드 초기화 (전역 따름)</button>
+      </div>
+      <div class="hint" data-hayaku-chat-override-status="true" role="status" aria-live="polite">현재 채팅 오버라이드를 불러오는 중…</div>
+    `;
+    host.appendChild(card);
+
+    const resolveScopeKey = async () => String((await RisuCompat.currentChatScope().catch(() => null))?.key || '').trim();
+    const badgeEl = card.querySelector('[data-hayaku-chat-override-badge]');
+    const statusEl = card.querySelector('[data-hayaku-chat-override-status]');
+    const saveBtn = card.querySelector('[data-hayaku-chat-override-save]');
+    const clearBtn = card.querySelector('[data-hayaku-chat-override-clear]');
+    const controlMap = {
+      enabled: card.querySelector('#hayakuCoEnabled'),
+      mode: card.querySelector('#hayakuCoMode'),
+      packetProfile: card.querySelector('#hayakuCoPacketProfile'),
+      recallPreset: card.querySelector('#hayakuCoRecallPreset'),
+      maxItemsPerAxis: card.querySelector('#hayakuCoMaxItems'),
+      bm25Channel: card.querySelector('#hayakuCoBm25')
+    };
+
+    const hydrateCard = async () => {
+      const scopeKey = await resolveScopeKey();
+      const base = await loadSettings(false).catch(() => ({ ...DEFAULT_SETTINGS }));
+      const disabled = !scopeKey;
+      if (saveBtn) saveBtn.disabled = disabled;
+      if (clearBtn) clearBtn.disabled = disabled;
+      const ov = scopeKey ? await loadChatSettingsOverride(scopeKey).catch(() => ({})) : {};
+      const keys = Object.keys(ov || {});
+      if (badgeEl) badgeEl.textContent = keys.length ? `오버라이드 ${keys.length}개 적용` : '전역 설정 사용 중';
+      controlMap.enabled.value = Object.prototype.hasOwnProperty.call(ov, 'enabled') ? String(Boolean(ov.enabled)) : 'inherit';
+      controlMap.mode.value = Object.prototype.hasOwnProperty.call(ov, 'mode') ? String(ov.mode) : 'inherit';
+      controlMap.packetProfile.value = Object.prototype.hasOwnProperty.call(ov, 'packetProfile') ? String(ov.packetProfile) : 'inherit';
+      controlMap.recallPreset.value = Object.prototype.hasOwnProperty.call(ov, 'recallPreset') ? String(ov.recallPreset) : 'inherit';
+      controlMap.maxItemsPerAxis.placeholder = `전역: ${String(base.maxItemsPerAxis ?? DEFAULT_SETTINGS.maxItemsPerAxis)}`;
+      controlMap.maxItemsPerAxis.value = Object.prototype.hasOwnProperty.call(ov, 'maxItemsPerAxis') ? String(ov.maxItemsPerAxis) : '';
+      controlMap.bm25Channel.value = Object.prototype.hasOwnProperty.call(ov, 'bm25Channel') ? String(Boolean(ov.bm25Channel)) : 'inherit';
+      if (statusEl) {
+        if (!scopeKey) statusEl.textContent = '현재 열린 채팅 스코프가 없습니다.';
+        else if (keys.length) statusEl.textContent = `현재 채팅 오버라이드 활성 (${keys.length}개): ${keys.join(', ')}`;
+        else statusEl.textContent = '이 채팅은 전역 HAYAKU 설정을 그대로 사용 중입니다.';
+      }
+    };
+
+    saveBtn?.addEventListener('click', async () => {
+      const scopeKey = await resolveScopeKey();
+      if (!scopeKey) return;
+      try {
+        const base = await loadSettings(true).catch(() => ({ ...DEFAULT_SETTINGS }));
+        const maxRaw = String(controlMap.maxItemsPerAxis.value || '').trim();
+        const maxNum = maxRaw === ''
+          ? Number(base.maxItemsPerAxis ?? DEFAULT_SETTINGS.maxItemsPerAxis)
+          : Math.max(1, Math.min(32, Math.round(Number(maxRaw) || Number(base.maxItemsPerAxis ?? 8))));
+        const patch = {
+          enabled: controlMap.enabled.value === 'inherit' ? Boolean(base.enabled) : controlMap.enabled.value === 'true',
+          mode: controlMap.mode.value === 'inherit' ? String(base.mode || DEFAULT_SETTINGS.mode) : String(controlMap.mode.value),
+          packetProfile: controlMap.packetProfile.value === 'inherit' ? String(base.packetProfile || DEFAULT_SETTINGS.packetProfile) : String(controlMap.packetProfile.value),
+          recallPreset: controlMap.recallPreset.value === 'inherit' ? String(base.recallPreset || DEFAULT_SETTINGS.recallPreset) : String(controlMap.recallPreset.value),
+          maxItemsPerAxis: maxNum,
+          bm25Channel: controlMap.bm25Channel.value === 'inherit' ? Boolean(base.bm25Channel) : controlMap.bm25Channel.value === 'true'
+        };
+        await saveChatSettingsOverride(scopeKey, patch);
+        await hydrateCard();
+        HayakuCurrentStatus.sync?.();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `오버라이드 저장 실패: ${String(err?.message || err)}`;
+      }
+    });
+
+    clearBtn?.addEventListener('click', async () => {
+      const scopeKey = await resolveScopeKey();
+      if (!scopeKey) return;
+      try {
+        await clearChatSettingsOverride(scopeKey);
+        await hydrateCard();
+        HayakuCurrentStatus.sync?.();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `오버라이드 초기화 실패: ${String(err?.message || err)}`;
+      }
+    });
+
+    card._hayakuChatOverrideRefresh = hydrateCard;
+    void hydrateCard();
+    return card;
+  };
   const viewerRenderSettings = async (force = false) => {
     const ticket = viewerSettingsLifetime(); const root = ticket.root;
     if (!root) return null;
     mountHayakuSourceInput(root.querySelector('#hayakuSourceTrackingSettings'));
     mountHayakuRecallBudgetPanel(root.querySelector('#hayakuRecallBudgetHost'));
+    const chatOvCard = viewerMountChatOverrideCard(root) || root.querySelector('[data-hayaku-chat-override-card]');
+    void chatOvCard?._hayakuChatOverrideRefresh?.();
     if (Memory.ledgerViewer.settingsDirty && !force) {
       viewerUpdateSettingsDraftState(); viewerSetSettingsSection(Memory.ledgerViewer.settingsSection);
       return Memory.ledgerViewer.settingsBaseline;
@@ -62603,8 +64385,12 @@ function mountMemorySuiteReanalysisReview(container,config) {
     if (source === 'bridge_incremental_recovery') return { key: 'manual', label: '누락 복구', title: '구간 점검에서 누락 턴을 다시 분석해 만든 기억' };
     if (source === 'partial_memory') return { key: 'partial', label: '부분 기억', title: '이전 분석에서 저장한 부분 기억' };
     if (record?.packetAuthor === 'otherax_canonical') return { key: 'canonical', label: '정본 패킷 · otherAX', title: 'otherAX로 정본 패킷 작성 모드에서 otherAX가 작성한 정본 기억' };
+    if (source === 'pull_auto_sync' && (record?.packetAuthor === 'incremental_recovery' || record?.packetType === 'recovery_snapshot')) {
+      return { key: 'manual', label: '누락 복구', title: '자동 동기화가 누락 턴을 분석해 체결한 기억' };
+    }
     if (record?.packetAuthor === 'after_request_repair') return { key: 'auto', label: '자동 복구', title: '응답에 패킷이 없어 afterRequest 자동 복구가 작성한 기억' };
     if (record?.inheritedSessionHistory === true) return { key: 'inherited', label: '이전 채팅', title: '이전 채팅에서 이어받은 과거 기억' };
+    if (source === 'pull_live_chat') return { key: 'canonical', label: '정본 패킷', title: '대화 원문에서 동기화한 정본 기억' };
     if (['afterRequest', 'risu_chat_output', 'finalized_live_chat'].includes(source)) return { key: 'canonical', label: '정본 패킷', title: '본 응답 모델이 응답과 함께 작성한 기억' };
     return { key: 'other', label: source || '출처 미상', title: source || '출처 미상' };
   };
@@ -62642,7 +64428,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
       + (partial ? `<span class="pk-origin" data-origin="partial-apply" data-hayaku-partial-apply="" title="${viewerEscapeHtml(viewerRecordPartialApplyTitle(partial))}">일부 적용</span>` : '');
   };
   const viewerRecordStateLabel = state => ({ active: '활성', historical: '과거 기억', unbound: '결속 대기', tombstoned: '대체됨', superseded: '대체됨', audit: '감사 사본' }[text(state)] || text(state || '결속 대기'));
-  const viewerPacketTypeLabel = type => ({ current_snapshot: '턴 패킷', recovery_snapshot: '복구 패킷', cold_start_snapshot: '콜드스타트 패킷', partial_memory: '부분 기억' }[text(type)] || text(type || '턴 패킷'));
+  const viewerPacketTypeLabel = type => ({ current_snapshot: '턴 패킷', recovery_snapshot: '복구 패킷', cold_start_snapshot: '콜드스타트 패킷', partial_memory: '부분 기억', pending_raw: '분석 대기' }[text(type)] || text(type || '턴 패킷'));
   const observePacketAuthoring = (inspection, pending) => {
     const source = inspection || {}; const packets = ensureArray(source.packets);
     const nonce = text(pending?.lineage?.requestNonce || pending?.requestNonce || '');
@@ -62950,7 +64736,12 @@ function mountMemorySuiteReanalysisReview(container,config) {
   // Never infer a missing packet from a gap between loaded/audit record indices.
   const viewerContinuityModel = (ledger, coverage = null, endTurn = null) => {
     if (ledger?.enabled !== true) return { rows: [], unavailable: true, total: 0 };
-    const records = ensureArray(ledger.records).filter(r => r.targetPairIndex != null && Number.isInteger(Number(r.targetPairIndex)) && Number(r.targetPairIndex) >= 0);
+    const records = ensureArray(ledger.records).filter(r => (
+      !(r?.analysisState === 'pending' && !r?.raw)
+      && r.targetPairIndex != null
+      && Number.isInteger(Number(r.targetPairIndex))
+      && Number(r.targetPairIndex) >= 0
+    ));
     const byTurn = new Map();
     for (const r of records) {
       const turn = Number(r.targetPairIndex), old = byTurn.get(turn);
@@ -63070,7 +64861,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     if (!root) return;
     viewerRenderAuxiliaryProbe();
     viewerSyncCanonicalPacketModeUi(root);
-    const records = ensureArray(ledger?.records);
+    const records = ensureArray(ledger?.records).filter(record => !(record?.analysisState === 'pending' && !record?.raw));
     const active = records.filter(record => ['active','historical'].includes(record?.recordState)).length;
     const recall = Memory.lastViewerRecall || Memory.lastBeforeRequest?.viewerRecall || null;
     const recallRows = ensureArray(recall?.rows);
@@ -63719,7 +65510,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const search = text(Memory.ledgerViewer.search || '').trim().toLowerCase();
     // Apply before UI filters so a superseded fragment cannot reappear when searching.
     // Only a current active packet supersedes a fragment; tombstones and audit copies do not.
-    const canonicalRecords=ensureArray(ledger.records);
+    const canonicalRecords = ensureArray(ledger.records).filter(row => !(row?.analysisState === 'pending' && !row?.raw));
     const completedTurns=new Set(canonicalRecords.filter(row=>row.recordState==='active'&&row.auditRetained!==true&&!row.inheritedSessionHistory&&Number(row.targetPairIndex)>0).map(row=>Number(row.targetPairIndex)));
     const visiblePartialRecords=ensureArray(Memory.ledgerViewer.partialRecords).filter(row=>!completedTurns.has(Number(row.targetPairIndex)));
     const allRecords = [...canonicalRecords,...visiblePartialRecords];
@@ -63773,7 +65564,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const ledger = Memory.ledgerViewer.ledger;
     const scope = Memory.ledgerViewer.scope;
     if (!root) return;
-    const records = ensureArray(ledger?.records);
+    const records = ensureArray(ledger?.records).filter(record => !(record?.analysisState === 'pending' && !record?.raw));
     const nodes = ensureArray(ledger?.worldline?.nodes);
     const slotHeads = ensureArray(ledger?.slotHeads);
     const tombstones = ensureArray(ledger?.tombstones);
@@ -64766,7 +66557,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
   // HAYAKU view source is the finalized mockup DOM/CSS; product state and actions
   // are connected below through explicit HAYAKU Memory adapters. No suite.js behavior
   // or mockup fixtures are included.
-  const HAYAKU_GUI_SUITE_CSS = "/* =====================================================================\n   Librarian Suite GUI — 공용 디자인 시스템 (시안 v1)\n   규칙 (Librarian-Mobile-GPU-UI-IMPLEMENTATION-GUIDE 준수)\n   - backdrop-filter / filter:blur 금지, 큰 반투명 면 금지\n   - Surface 단계 + 1px border 로 깊이를 만들고, 그림자는 떠 있는 요소(메뉴·모달)에만\n   - 선택 상태는 색 대비 + 텍스트/아이콘 병기 (색만으로 구분하지 않음)\n   - 모바일: 컨테이너 쿼리로 하단 탭바 전환, 외곽 그림자 제거, reduced-motion 대응\n   ===================================================================== */\n\n/* CI 글꼴 (docs/brand): 라틴 글자만 내장, 외부 요청 없음. Space Grotesk와 IBM Plex Mono는 SIL OFL 1.1 (assets/fonts) */\n@font-face{font-family:'Space Grotesk';font-style:normal;font-weight:700;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:400;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:500;font-display:swap;src:url(data:font/woff2;base64,d09GMgABAAAAADooABEAAAAAoqQAADnGAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGkwbhnYchlYGYACEWAhECYJzERAKgox0ge84C4QyAAE2AiQDiGAEIAWDGgeJaQyDYBuLkCVsm0b04DwA0WX3d5KjCDYOINrg9SiCjQMCGTlK9v/fjpPDiprBDyOmwLISVLBW1kKojEJ3LXfbgdGmXeFFfSIu0jgiusc9L3OOsH7kuUH82IjFiQwShMKx9Kw7uyzjCQ2z5f3oCv/8U9JqDWTYAxvP2PS2vPLXZzzjR2jpI16e/36/Ptc+r4fBEfYAKiSyiR2fipDRcUDCRNgPxgSo7xGdObN72YAvX/LS4Yl8IVwtpU4pp19kgLYZm4CB23QiOZAQFBAEiYijlJZQBG0U7ekiXX0uf3PVusifrutrXV+1376Ih79vP+cFXJZIHKXpSusKGpctf9nNv9JtAMAsgf+31r/doq7irobp6Wkewn5En5MssQ4I878wC3r5+JBw+2SAhMs7fkm4H+Hil9PeXdlOeSvlUIICeDogAVi2XK7pnBnPxBNcqkQlnFaGV/oT3EsAzLtfO2lCKLyOhwKRrlYpiVJPxCZn8uXMti+TTVkqtyxdNkSyrdwH4cds6bCla5ALISKeqov3Ac63VAUw0GARjqzAnVvEunwEFyp2LXCUYBquYOT/6jPn/7/NylT3vSpJ08ayWtMG0qlpEwRZjYbSXU4NSVL96rf+lL6e/kAbtW0iLUOXvrQrmlmE2Jw5ckQUJA6JgiBwuOH+n02z3bE8PjkE/Hog7nNtqtHfsbS7oxF4LVtgQvlAlkwoHxHpqoRXR6gQYkdQXVKlJehSNGlrZBsyrUeWa1XCK3Hmez+mfu9sYpfp4EWkliDRC+ICRTv/nsd+il+6xndi38hwBI0kIGPdIaD+nxZgMgBFB+kgg1RossnQLLOg+eZDSy2FttoKHXUUBnAC0FjihUJgoiIRKfsPWt2gokW/tiYQ4di8oxkExwGaW5A8i58HXccfBYInRZ8AY5LLGPGvHxqYjQmFaS9TSgzIEOAf+A4fvfbUfU/ddNlZxx309Lo8bn7Wa07bbLTaUl++pvF8M00WBvbHGg49+PZAXZK/le3DH8IMqr0wA4sDTKUtx7tEXV+CDStflWzO4TQW2IcLOVljjcG52sAhnMXJcYLY5vEuRnFJyJlsRViHMMCvgB7poxmG0tAmRt5jX6lMweUkTmaBRZZ+sjIjsJ0dvW2EoJ8OevKLaQDHAGQcaoEtlHltEJOsMCTNi8HL3iwPij8YNnfw2i3dmtBJwNxAWcKkydL8mLQXr1yXZ00SDVz6lovZm+KbJgoUwD4scTbf4FjuxlFs4ATO5UqczCkcwkmcxVaESXg6SA1+t46agYWWl3gmieSik7EAAQlwXWDYA65dyyEWTdw7KuqNq6KhV04fcdR0Lwd0GC3DvXuJJCi0bcqyuSUB8tb/kysOAnI25dyZaANZtgckqI4gjorFseqc15owEDHBhXD9CU/MLPNjiUc84wUxOvqoUI0a1JLGRd5WSC+cmYdAafLBwtJ3d/EvW62tMoU8ESbMV6BaUnCkzI5jE8iTzhct+wBMJmMFKdRU945JESmLY9IkiRLKl8lnc/6WwF4hk+iwghWk1GuZvyHrXjCxjBWk3BwW80033nD9tWlQpVwZCw0JSRybb0YpSp/a131MkXvvCn9tnb/sD3/eCnvGmcgUK1jBClawghWsIAWCIKfTzDNlyZaLAV2IV81EUSjzDExZMAbigrowghMsFfjWNoFPPa5gx8fCEBSYpKG4OAXpdciGPfsjyBONSLHqAGjAN6G8mezRtNvmUA0kdDmSS4YhwFW9fAcVqM9VD8gx+FORm2xJHa8leqZVEQqkGwoeAVkNgCMdGwEPg8V1Dv9/AL2g120Y9TWgemQvsBAFCuiA2SgEZuPKDuQgFQgGTJEsU4FyUb2m+B/F1Kz9dbLu1v0OKUe1NHyhNx/Ih/I2PoqX+Szezm9cRLJOW7Ro8Xibj9sNpuAJshQKqtJnbcTUqH02NgXaUc3mXrw/H3y0Ep/5jIlvdADGgnYPtGWA1hJoUDRIHUwGBfj/H8H/z0ZFwOh41DaqHMWOEkZuP6o40mJEGW49XM0ogL1AbgJ5DOStHqBsAUDWsSzSf/Jt/Ox/ucxWn02Hfq2pWIWEtetmoWFUxQww2SRTBKlFxFToZPAeUDO1orrio56ZRhlujLbq/QUdNPOarliTt9CVORNdvfZu12Cq//ctfF4+e1Vup0FDdtthlz32OuSAgz53xLARh+131Mljjjt9otepi+fOX7h0doMF5prnQ/N94CMfW+xTCy2y3FLLfOYTA9ZYaZV1Vuuz1labbLbFNhttd2Z9aLpUxrBzKONUygVpAPBTuJVZICJgo0JFSEIHEACTWwZDyoOmA2iqgqYbaHFgqL0M9ZzhO9DvOkF7+vIexMlXDqF71Hdgb+6hRW/dZDphfyFf0k63G5utdSL97+DqRYlOtL+wjINGHqzhJ9fnxy+cfyQ+nzfwbZvHd3OR3HAaptX4+sW8Q81RfVO21ojo2B3A3laqDgQkiU6cDR1HMgk5+PbGuvYGK/974VT1j1GkXdTpeqX+3UPtWMduXQBrtfIljsPOyzNJXNb69TOsrJcGThlUj+ovUtvZamvWWJDOeanAZqt/Gy+lk62OL3xu0PwlgWRATodXBxvABaqTtUAaecCJQ08XS0OhBEVkJcFWP2jSsjOdtP1jNf16nSLu3koERGnoWKia2zRA5gNqA8gqMKsFMP8X9D6D+g3saQC5BiluPRUGmXRHJaSVqJ/GwNMyxXYi8ojmLpe8xySegNPZLcn1/FgHwFUs2wvbarWvJhE8cGWcs9JihC2vUIJXT1iVWPOFWk89WgF1Sssha0sIn1Tq6HWVsKs6wPfUFEpbncSnW/f7Kz24ti53Sjun5nnqdH/CcJ/mysdeCRorNZXKqI0xqQui9s+iReGc2IlCxbFRaexMd6XpunOyca5z5/rY0QGO6AlI5zxwDtV+w6EQj2/UBOMSX3qTxmlWWk0nRNQa41JDw1UvCjgD4w9/IVwcdK4U8/0q4OmJkdcrp3SutJOzcRJ7+sy6QqlIWVHpamuc081W03HmZOFc5nY8YVhY9eWporQ2wt0NLzRWo9wzmofBe5YZ++f9Bu/7RDFMQkRJwtGT9p4aScocJrTLUjCSQzjU4VkV0F8jPxJSosm9mQXBEf5fx8RA4FWi5EClil5/BLjDbVEEjfbfWRDAv7Uap7zHykecEyST5ECiJkQDFGaN7PPnhuZk8AC9EST558INab2LgeEoWAqwDMtFoFlQqr7QrwrX886oRYjpVaDKdk3oQb6+ECsqe/2Xb8P8Tib7UIckcxmHiB06LEgasi04WpgMEMxBZz5AOxtx9lDEoRLJnJMqrPlnBYRxc1cU076rlkpCloEhru6HWmblHNkOGwtwVSoLaamE5AlIdqvFbkKCrt1xBhUa7UKQkYJBkYHrkBgnbW/o6D9haGz6974X/Q1dcLcObi5BY6gkX7jjWZke0lSPTk+b6+L2ftnKRYwrrApMjgZuqrC4W3LETJIQFprnmmCZMv8Rd+ubq6jNEhW8bcKy8Mpa6tpfAcsNdTIwnyV6tIi8KYaRzG/QWmO1u1cMweL6cMKTZkPnDJm76tjI6jy2svGBO5Xepkt7fEXtMhUcCYIGYfFeqHN3ZCej8P/2Aq45mlmwUXH99rUWKy7/aiilMqSJmXKm3EKXjVvzHF3RfXCmLAoTFCpR4jTjhWEnBHVWvfRJQrshkxTbd+7JAg0GL7QEein9J4dtj3UN4CUC1wbltupKqtacI4S4GU6GKiQ7AsV3uYf8zmhAkmTFsSomO+zhVnryluQ5UcpKb87F8VqV0CgnU9Xd0DCWqMAL2ijvvzSgPFr5WAZQzLDXckGoEwYqIOFuZV5MfwoO/YxIa6W4TVULPQ9a3QOO9WEwXJyqhyo1yhUQykFY1zZMJRaa3Xf5uOC11anZQy26pxKPkfJoynu2w3x1TLtBd7PBu5euMLXZa4Arpe/3jxlwWjSXjw1rnkQJgXZSYNZWXlq1PJJzI2BrLYYn8XZ/XEmPoVs2+DmaDaCdi4Man9wKsyawoWUT9ezO4U8pXcSeTPrYUrAD2i97HFTaLKZH4oMcAl3Me+ubp1iPaTTbl2Zc7bHzi6/SGiffzRawklHyhMZXKfJvzku90RPpQICHzFd5GjxlOu98dN90QGYNQlVqYNwdP4xUxerlTF2/XpBh2ZM0WRMcVUw6CBNmQwMbKnhBNRvyj8QdUAFuVakiU4uhEDUzMOS0x0a4WipmzQoQUgzS0dp26DqDEGqtavR6wMtHhCDqs3Q4nx7bQYX129dD3Sz++5GRWYZjdHJ6EAoWzWWTjzapF9KjcFsM5qYwoR0IByFXNG3dONT+JxR1n356cflk3fmlZmYsZmL32XAs2Rmj3t3V/uErZr9U2kJkmKfZPwAZqfTWhOqeneHPxQBCczZBiPf+Nf0bhl4ODJlFvLoq/4bAMQyi81WD1v+hiHYGv7NERD4DSDC4vkqXfDtdFiay3QxJD00yRGOH0tS673ym+i77pCMvmWsM+EUdopG+shFoNgnXQtP5axUE76OvboX9Coewy59Je1xHNV13B83/YkhJU10Bs5lWnbTOGZl9qFBi9B9CsZHDSZiWwMqhNEVGh0wS5TOyUXXWdM7vEQm4BxGJZMX/3h2EWv3+tbrejcnuvSuXxZgNgMquynMWx9yqMkQLPwJJIWHucimwg22wpikNrbF3j8nCe+v3LeMHBFKj1gGhMvxO8MRLNONTozGAl8p+rBzEyl4s7wZuPwYQ61c2UOv0vHcLofuAJK0HWdjuZYlZrBAuEqYe26aMurGD+M+rmJij9lr6wW9OaZ3SRfUKD4O+FiA+UBvIaKuOthXxBMqCLPv2DRIg25pLI+vJn+UoduxpOxKIYmKxSzct28xRX1bHmo268t7Id/7vtOTDNrXTe6/5Tf47lTypf7353uQG1RpWAS+z0FvpelX3TxtUrmclqQ887PMqgxBuKwlDApcwNeAvp2wHmPw6xG9k4TEKua9k0NeSFBwvRsOKALcCUHz2rymYkP+Hsjxhwj2S0qmVv6rsT8LBbcGPwsvFlYR1UNLEn79I0um9zcJg6QEBaydPIV0nBNR+PLa6tSAeWqBKwoBzpJl3h+u7sCU5GEfVg3i0F4BLB2Y9nRoBvlceNespiTm+MqDL35ondFVsyZKI1XB3tptUo/33paGDf/l+FssiXt7ytoimroEb/waTjjK+TjzDD+becZ4cz3Mvy/oXJsy4+kkhZNJcBjqs5Ja6v0oHiU3Yl71F3qAicFCVZngM2XmDYzOFb4+DSo5aD2MDDs0xBFqEcdYtFTMONGHLTg/lYDAgOcEyZCnAKKU/LZ/upeZ5/iQrOffFawgJqzJzTICLJtu6VDl6+3qsJe4qucLaw0jfQQwOu6srrA6RObP+dxX9T2VFAwvbkwxpvJNm98avSVWfWbbUKbZBn4tvukrvnGtXs67ya/Rzs7ErrCnic3sXRIAgAazMgnkrhAQoitTFHUFp3RDlQKK/bNKWhMHNfM7PjtVmNkKMGUCYErEeHdesMpOjxs/sspvAziGNC2bYh+jIHtP0D4enPhiNzhibha2Tg1OCZGbthrW4L7hgxUgpS6hFR+JdYlp9sYWfMGXUVPu6c/vqP6wMgPGxn4eZ2vBhCNK7S9Twa0+8793+5Pembj/5/VoT07T/+/1KH2/bCnW8qXKhcEdi5TNziYqz0G5R9nACP0ljR9d9uospb5oco5Q7blMdyiWLpPC+ypDeQMibxahZVbGSv1Sulvls7Bjuz4uIDnYoD/bmoPruZrBFvXTJIfyTxQZOvNV367UugbWfQ2NPz+wPJDna0Vdld2ppP6R228uZsuzUmpCuO812u28EOqfP+f2lr8HAvs19Q/mmSchEZV6yTmmbIvm++CcD5Ec7V+4Il5mBZnt7rLC+peSmQ8UL1MrKqlrCgRS1l6rla4upQLTLCCePnzvggzYDPHGwcU5/f+OcoBjgNUP9CXCiw4oaeEtCDaFIbwdQCg2gdCs1wHT7s4SImvjEur8dxSFhpytgknKKQk+IKRSzpN/el2JnpbbTzfx6HlOhtSi8ci2gYl/OdbBnV+u0nTg2osTzB44AJg1TlHpilUJBiikMAYpQ4MuXawlhMa0tWw5YtSUGuksrXdkg913ApeRz8KkpGXKdaYrNt8m9y78rLFGadDv9Z+eeJcnNd8OJNrHQORuYpy3P+vhDHP3H7RnLn+GognmQF1yHiIbTNFvRbMHabDySHPH2oBBkQ3HBLYRik27Ahbmoe6SOuqC92oBZLdxXWohLF5cqVPmDLn42HUvP5p/dMrtdzxIiSPssyf+dvaI6Yk3I+hpze/8gIiKJRiBKH4XORY+iHS3Tcem73bv9uKFN/lOxaMvzCd/6fWaJyqS7kr2PXulO9/meJY5DnGWfLJj+xaVXopn73hs1hxIxi2+QN+hHfTDoP20sAoe1kN1X6bQrXvBXWcUylqu0MRwWfIbDkMhd7apzcdiJb3GDE/6OZTYyYOLwIWI0MZhcTuSRGUwmu2mxyLKJaO0pCX8gR0ZIPIHPkU6YPP+EK/sIf8AAvnnuef4/50EbPu1YWqCoq5EBBtnJw/49bUUwdw/fqpHC3VQJX0WmZh0In/+lNPPrL0HPPB09pTFTHZ1yXWCmyhN64uvfTmOfX4/U3uNvBHRKk4S2xt+K68JPrzl433/fPQ8kvtQ3GvMkICMJcKL+zaGUVsMdzTVoRdYHYOJQii4nJczZk27d0wDsSS/ZEzCm9Os+Ttd/3N/LPA75/N+p2ijfBuXZtNGuQ+9Opk+zNvMAKBcAmrtPpTS/q+WoOHKfv5fVdf2fttJbyt1QVPDbKsVAsX9b6avzu67xhh9inbbLw8t/hSBMaR7O/njZ8C8VdVGPXGpkQa6a7SYG1sgzTSjKfOMRHeXmc4+KJr1sFPLr2PnsOn7TzYQSNnva4R07ph2ezbVgIvZ9cWK3+MF0vEWbrOyq1CYt+OkPxN1x4j57xILRlg5/0T9tz+DgtD39X1wI2iw1lR2Vlhpb+WjAO3Igor8sjohv6CM+78jJSOnlkkgJ17ajInVWv41DSiSGt++dfHgG14qNKNbHiV2i69NxZlWysoU9xpHmoMpVJrFyjvuH6pquNSWvucmRJO01Dbtb6vRszNroOXTlge+H/2fizTMdWE6oKTjOWZ87H83nNMgX/hZRZqtcdbdf3zN2iLt9+53pLyg/LpoWaxpJhhQR/hHb6C/TFtQsqEkb/aU9NjKvAZ7aCJ8+Emvdi0pHV418ciWdR5QB01SyFUHcbK8H189kYxqZwObxHgHLqUOAPBntrFxkIMZWdpXXukcg8bqWqqrqPRlfgmifVVfJqKib5Xm3c5pOapBQTTZhSTmyz1bbGV8RG67Pcq28OpgcPd2yegI7bbUm2FrypEXo8OxAXQWjoq7/TZICC/YpO4y6qYEiscYgFTHZ3wIwpDZ/IYscm1qTdHXwlHr9KTtdolDxuAyCKsOcGc7y1FjYBIdKGMHHYsFQMnQvQo3I9w/vYID1yXd0+rskWM/YkVwOZCU5lnKK2UyEyaYJLDc8PDM8MVgh+x46OUMVHbW2DuAMV6GWZOxNs69pgZQWy6OXRDjDSw2L0nADdxum2ueZZ0KBmaXzum9UX3BNNUwyToMYp5kndV90df+e+mrvZP8O42KoabF/R68Jk1pe+Fes+a9o5H7fm5NdnvcNWlXJyp7KapdWaggx1sruYc8KEaJ8SR6EI+CD5PiXYJ0/fAaWtm5IJ99zYkd4WzhIfNr47FyFxMOGCUfEkh8eRfM/Ce1yYvkCN34JzsKkowxFqnu2rR/Wu8Yu16pEjFT2Uz7XwOwGVH8uj+jHF3FcyIdEDZ2oN6EPQG6Ur+ilssgWDT88QcKxwBcOvS1TLjfwFBq9TJAmMIn0QCTaMNdaSf5y0d0qf9Vc36Mf2qEV//nl2W/TerRsKdOKm0NwcnlE739hkqzYBJ+x8m2p8vQp8Q94tdYgT5PrtKriUl4oEz1roY8JkwYpSgMxprQyZ5tbAt4jS0cqHAZXcehCdOM3fUoiE8D14B0lPJJXJQ+SRAGVXqfMUMKhUiY3SMW20aGs6dGHT6r+9hkZMEUY/wfBXGSwuR6nlalLZaU90ZaWioBsEZWlPba5DEUE8x9hvNyvMYj5ufzFosHqapPsOXsM+7lsnbyGdKA7h8F3WJWEOp/4dsWZRdm/7+7YNzCWEQ9BG2hiYa0u/ybJTKdew+lQBeRF1293OGnHEGTqj5TUcX155yxAWFEGiadUpK/ymANjDemTlkx0xaDry2T5flJD5opj5VgVJZ375uCplg5HY4mmZsJAXTthQFERKpQp/BSxGlPO6/BKoTtv0qT6mpYWfY2UdmsHFL19Ie1+gTqnDpguya5k6C1UUYf+EMFFWkxyEchOpUrpnLb4XYKVQEpBkccR5KiIPzJGuve2OiOdXYvD4GrZaVhkHTj/B0Q+4od88r+fFf5d21GydK3ivy0b6Cv05L4bpsfpeM4zN582gE99NjCJ5sYX53exLg/WTOkE04Il1p17vDslO1G9JLk/HbhcOIpaOOqylMLy4FA4DwtdJajva7nnpvvxfxZ+cLWskyVO7EK8qYiZp+do8ij++gHn6LBEObZkF4f3/kiE8rG50YohcAwGZH/ykDBdH1kaAUxJPd1zXmOEpccFZkK/qB0IrUlcd3ikteQOVUi1kEh2+dcTq4HwOblz5C6rcEjh1auvAUKzvTZvBsP+5csv7bS5b8XDgaKdxwcXCjHLxgrnp1zJUk922V2T1VlXUuaL/t2CERaC+bvtR1Tw0JZnE8GPCPT1Xqh3PZ3wCDzx2ZYQXHXEbsx5a3o0W/4VbbxAOHZp/4W9v63dv/UWrouUzcvNmRGdk3I3iEpvhz0bGZ710aSca3NQXxby+4nreXWdlqigs+kK4vHroAldvpIR2BkNDDDKN8Fo8zn7z7wZkRm5/3xSG6kNY5objPLzaOqDPiuimF2BrRLr+l9TudspRMQ/+hwXwujksERGT0ZPvo724lj1WpGrCY3VL0x5I/+nj3XZ0/9oW3QCf6vVm/JHsZN4j1TG4czSPYmwOM0Reud8F+IxspVNTKeHNdFmZfUyaZlSJrBZbUdArZdcL0WhIQe4Mu5CItl1kLtzw4oDdn/c4ymPWwVqTqqatAWGIU+iKPObKDjmQRUZouMmGAGqBpuH1RQUzFKeyFQVO24CIWkcXpAfN5rjwMPxDs5o3MkTL4s17Cf8jIXToXQDV4F5gkGkITB5vF/Cq185eI95jldJrFXWC5b3GrGSthQv2L7UvhSc4m3rHQoTcBjwYJwp2MwWOHiAFmk2kQ6f+etvI02is2pUmwpUw0vzq5GZyG+wZDyOtoLhcQSiXi9xx6a6XUFbR5fQ19GOtSKMKFWF+b9QUakk/S92KkWhMgrbIt/KEDNutuG5l5AA8fnDDxRbed3rRhRYz7DiQuWF4Uh2JInQyutcl91/rdc9L6e9xz0n/1qwdzgoMO2RE5+LdzN22FKxSVnB5f6udyT+wxHK0ulJQQ6OaNjpGDeu1lqniqqa38vPHw0cPV91GaZADg7cDyDfbxhR6kgV2PEb0nJaxs8rBlSqgWrVFSqVKWfF5Oo/3C0EoZAoUGHafcHsuy6tvPnZfu/rZZEl7n/qdvzcYDmYZjnQmOvuzMjBUA4gl/HgkfMGZwxZZOoSPPrOfxwKhfPfHTS+RKbO3ak92Rq4gkEyWrmfqFtsRYbu1ZgyLhdTtlqIIode+YSryy9xcVbKhoSVnFSjdUxrQ3hs9QfNzTPhG7LBXffKqXSUMoY+/7Oeiv7Jyqpwq9SpddtNXJbxcvwyy8htN8JmzRnZuRPf3bM4RqRBc8fLkR4UasyODP0T+0v3S/uTDL3ZoREelHo5dzQGI3KvqeuTAhUzm1DjtR7PURWwiNZXPpzQ3igh2VSLNDSuWCtVkzFDx7wbobBU3A+xS7dS6+MxWIYDkpAXG3UooOj3FzGUnrxPke+pj1ek17pr1dAKbpFJPeXF4m82oPTkU8p8b0MiBqt3V7TTfwxeiMNQS5lj598U+rZovPtX7PdN3tvavak1dVNrx97WyT7la5uvuubDRIDV4gw6/AIh304mCvfoCaMBpYx5EwwWPS2wuyYmZe9zNQwnnaTaZcFMXB3nE7l2sQg8qBagzfQAU89gU+jZ5PN582grxQWbCsQrf5GPeyP91uqs1NhGreKu18Jw08hIJXgbigns+Gj+Y2TOh+MyN++fMUYbHlP7YfOb+o+Ztm+OlvL/v7IxwqiE0kRsUOgDRKE0mK/QECtlElxIqAbIxTIbf2KZQBlaVqFY7xVhLcVLtr6BjAlIJm2WGfR6pd6ol2Vpc+K+t4r3aiyt1GhdHG3izdMJu+fIgSNK/KU3F2dmySYA1/99z2u5M8t/h9bsVZCbdLN0TeQ08uh3BeJJVOokcUGZgKaiVoMLrE5b6Zz+/vlxY/eT3SkhVUEh4Oxplf2Sq6GX0gjZH1sw9R/pckfcUYnSpF/oHZrvLl91I5xeXxGs/zDRo/Eq7IBQjpI5Snw53mVXv9/54btRWv/t46tFG5nFHGkeHm71rb+5zLfs0XofDNPoDiTLP1DUvQVXgp1lzQ1T4tnuZcoN2F8+5K7XZuBDtCFLenT1S3hw44xMTfO4+oNr3his1ebTGz3GvEtv+h3o0qnL5j43zTnt+/MMmM/PLrXQFbVH0VNLX4GPU4U6x5TSV+IrX2Ki6Nr7PXDJmzvqXMMbPVTxXTNh5pQ9g4Nz0sw8RzQyvJljbdb6eDJea9pq3SPJOYvidS3RSrqY8UULf5pZH2FE6mfGXOevJERT63J7b7wRDu+veGJq/16DzTvwDpJVN3PGfpOi5ocw61W3zM0NKoIjJqShpyL9FRqMeoXGP+jSoW9oBQqVXs5Bvt0TsTtFJ30YKun1eDD8FoZ3jwE84SotPCb50u8plL+pJU6JVqqmMQbPNREJGSgwWk8sUHUx4kZ1uauM9EajvsxV3SAkDRWqC4dI6R6J/uyjGekZR7N/2CsObyy/5aKvqxfYc52S34K7BhOeW/1I8PglCPTl/ltOxatjOOlteu7TT+QKDWeH5B8fNS64+N69UYrDnoen5lLweUIi/kBWWvZGZPGhW5IpLLG2mEboPwMGbyYzjfxu1fbV6rlXg3dZfJbK0PkZuHpZPS3OX/4tbz8Di3uEAiO/Q+fuqb2VeeyudFNaC2Qzjsx6zuXqtbVFcaXOJCM38y4212iKnNa1zultFOYyNs+gPjDhCioDdQV3dIP5olM71Mq+fxSdWTYlI67UCuik/lfgLXw89SuZ7Csqnr8F/KqfRL+qrriAOZiTlnMQA3tEL8TehqfBb2MHNHCxoQ2rovXuIdubG5IVDMgI7414v6n2R8g+KPc7ZP+BNIGfMHIGpM98c+n4XZv2+oEFmMKGBC6HLkMC7CkW4MH9+8X2LzQvpzOIVqQ2MLKyV34/8yWRcmeRjSvOkspI0vMRygNkDvIBJW1/g6TpEmg0eeX7wkzy9tcNiWSnSUZwod1Llne2d7XXszbA4GF/zVJgJ8izf8XKjLPlE7CKrF8HhXwsX7h5W2w5G7LMyPPTyb9hrZDzU0iiL5jAE9m4OTFxVukz0tvIg3LT+1g8DPpi05qBkqqewHBXXmRexpWrgX1+xmtKUfuDUjo3Laf9nrwZ5KuhqcfnanqOk+QiFe5aj5oYGYP6blTjmTPTR20Nu+D7bHbGvkUrgb2n3cdew3g4XCmUu88PoykH7bs48NOoT4PjBP1+Cvw/C9IUgyKgWq4skHFbe96rvVbQV/ojOS70RqXFuSrXi40qF67KVc/VeCV3algAztX6jJJaZt9shdplIFKz9nY0FlqWum72uNsGesTv73n2T9aVLc3+5Z8bv3GDyf7JugbMhkMq8dGsg5h1DWYB8QNzO0wIIstBzLrYEpcWZgzkjnwPQtY18AVyU6A4ZpFdFHyJGCBryuqzxqwZuhwb2w14S+CSmDhRrI71WeN8RMvZiGxEJmIjuvNiczZwXGwSKsexfrkxcjpkYd5gxkJ3wSCnOMMiTC6XxvyIlj9onHtmx/H9LlfCtPjBkqsQBv/QZhCPfbXLtTDEj5ZchzBt9WOInxz76rGvd7kZjvBUeOvn/7/xr9gV/0apvfo3TO9dAw4P/hswUrZNaV+PAiwon7kA+EopHksbN8qfGVEmOFhaMgUfOTd7c6SeyztUKjSE7XTNp99RgeayK65C8kEO4CML5K4naq/+6ZyH+OCc8r2SO7+IPVbd18USP0CwgYjluRb7rUbC8ojlTzZCrW9PIA+k58JqeMTynAnRDlAVnOERy2Gj66NLxkTcwW29QR3ojkDsWDYa4vvJGB6dVbVXnXLSk8HY4UcjqvnxEDv8aEC5u07vxkgo3ytBG4wdy0ZjnoMSeBmMHX40ygP29HGyoXqmvpWCP6wzsOJwWRW67p3K5lSUP0NzViN7qwctWT0trE628mpqa3W/XaxiM2p+bSjVxH/OH647oAT5WRc6wMMn8ObfJ9B/C+B/3ydogYeSAuhLfI/4UzqzscWsYSlPcpXZIb7FeYII/hAfW/KOxeW2ztgckxmUUq3Zt2nI8xDlAkAlfUgTcwskDUphNiQ1r3aIblGe4igeq7HpVIpQTZOOJh1NlCTQeMMQ2kI6CrIBmayhKIpgOEmJRICAi+1QwXQirW6tDJIggkXlwRPJyV/dXnfZDdpOqLSytELFanY3UMnwE4BK/PfHy34h8rYIfvAdphtUOpKLDHaOn59AQxd4pGz0SD6n1DnYqCildPQp+BLUEQHJxtEHxecgDA84F7W1DvFbvzN6PAfxb7lMZbak6fx0h8gbiNhN3RDX0j2i7O+98J7v2HtlXzslecEv0gt7L37nRbxjb8nDcyhgj7dyQak/mx0dLzeabmaTyArKkAUW+m/9DMuIz7r/JzjbQqhvJg4/T/hIY/1BcTam4WBo/SPiEUDcm3L8MqzgjNbM9rEb0pFPpZEC0rmL0BRbWBkDqNOfajrEQrOkMB9yiCALxLKMZFaSrdsRYxkEdprpDqLoScwu70YLElE9DlTZ+oSlDDjsA4TcKmeE9n9UZStKKBFdvwaAL3aNyOTXVNx/SzX5hxyGJhpopwYUBWwSVYjlMEOG9GawJYExUo2m6QBMTHNccOp4Rp+mjEKhnDoIEFwhgMqq9arYTnqOchUOALF/GYbALvEq8N7kLHnuoVwrA5Eu4B0CappXRwIAhgKY/ZBVYE5SgL3DNKiDIAKfg4w01IIm+BYnkxDPJZ3hcq2Ah1HCS6YGpJ9ba5YzTERaYNKYYFBnB7XPO0UPLpKNNwEdWuW94XWfAShl2YN+enWTKPUfYcMP+3GCCBwT+8daXkSwHDRqaooUcljlKHzh9s/iMmF72ChqeHTJWEL4gjHj4SjUYTDIJXUE00EYZ6DugnrZsGSmt/Ba3NMwb5ejacfJMdfAzvzY1dFCZpkIRGwlIYT82RdMzIB4DtZEnjUbqycYAIFiOlYR2x0YyxsqC0ustod68vFzCAABWCvO8oy9Pp0DKD89jze7gZsr7HI0Y5U1zU3NqkJdrzG0L0YsuGWbcokUfC3JotUc9pYORByr5O0E05mGESBQkcgmBc1omfOS5tWuaPmjJjFbEm1fs3EbtJ5bpx06lE97KMhVChCYaxCgc8EcC6PHl23YAGeXNQA2bP8m6WLys1BKvg90MgrxRN8m7O3vvITge9zLm620DFkTCEd0RmCONnuiDiCWE0IAJd0TQyex7HyiNSqw4XSiIXksGSb7AUnKADbQ/hiIANcgoWpYSolIHJ6DfWLYQqpJInm1fvu04NeThSyZ7AmCfcVoJenlLXbUYq0wC5I7nqZh2XrjLWAgZhOmvFSCgLBmzPqZIOmPCyvrtu9bDCFCQ1NVUPJn87K56OXXGFY/uShD4ccMb2WGDUc4iwmtg6wuHcDQeBCtW06lAQscpym3s6/guWk4zBwZ6tynTg3g7mk7Uxl+ganOouMLFqTtEibcs1pYBwM/NlEoaUSjsFesrlgOuI8Lon6Z+DrcUTvKhHrMMt3jpKFnXcfsZuP6dQCbCAxiBRAI2CuZMmzXYbUjDh5QEwOSGaWGxAVrxKRX2ljGrJvwcWOCJQDIZKENsgBT9TIih4AqhOYq1AvIYiMlOITRKHDjKdpnzo1QL/rCY+Q+XSjBzRdxj2dVXu/tVz5RiMTxCVgv5t0K4AOpRCUqfbJEZxwWCBqTU+QGiVOX19UURFLvynXVvfuG0Dyaw484m1na8ubu8jItXLoQqOAPFvXFkC87w80WnA0uj2CYHJsPArRRErYfW1rb0BLLYLzaW46wr5sJj2rHkxhQn/cxIe0c9OguAiiJ69xnuqRAcxnNipbtTmbwwUsgKaRilJrxmALANJiOAW7c/lcbdV62CzRhYgKJPy0NoxEE2D7V3KXsf3OvWR/jr/LrjBD9Ccf98mLk7rFScDe3Ns2aAAeXlTnPcAyUAZslVuaVcluexFJ8kUYyK43zEka2nnq27CqfPbWLpaP60XX/56RO4Nxoghtdltdcwf+NJq4bnfXJga2D3s1teN04Tg9mjvWKCMOp9sRTaLp7vKcJDu4p2hPVaWtPBROMPH5Gmjg2HNeGdCvqph7McgHiHjWujM4kFLtZPkfsv9f7uTapfS00bNMJv8ipj97VjuD2dE8vrm0CX7jUWNSkcnNo0NroFDW0Kdbv8aN9jXARO9hCUIeTg+1URxhOlKSAoQviQIPEwkTu58AN8B5UYOSnUFdC3N6rAOiFUxIZHrMUYGvn6qHaE5r1ZxPe6hk5Avad/BNG1o/DPBNAgj4a6Xw0o1UT/4OzoZpq6daL0ajdjK5Wc/Mmo1igABdzaU5fQcTBHEOIDonYaDdTQMzmaCfwG3AkWec4OGI89kTbkdBiImq7OQG7PkgsOYk485z49kjixi2uy47ptaEJpzavdMNUKtC5cUtnx4kM3LFKBcSwCq5YAZgYuIxYUgDgVcvy8llE80wOokg6d+eRzsMr5hqe4jpun9h1MzRUzBf/o/HWmKfJYDKjFGAsmIMYb7PO45XC5GNzlWa1gLLhbgIupCdWOJ+GU+Ftb7njaJFjxBAflcZ+7heI+z/oAFZhVZswvMsgJrzuxNZYTuPehGn8s8u00Hvmf9JSXuQ+Ljdb1P7YUQCGRO9Crct/77N453sB3vQWiqXNngoPkxSFcm3TT+/2V6/zqnm0ySWEjXu89Z6eufT4zFlU45k+077d6Gon0ovTqitEJM87p29ETFpp//ty11358dY9wzd4OE8PYK5tn/2Wt5wnjyOqbXEG350TBtL33viZ1NZTdgSmvPeR1FPpSJg63n2JXY78OH3isS2e8GV66onL8XY4F6zPaobIwKqZCTSzZk/2yEjMEeCmGrsCIAB7vhkTZKbO4XOnipzaYaMPlFNebOCi2cnq39c/5qc7BxVrbxgQNLnQwixIbZE/Me9YuVpY7+29gIFttWgKUCgXTfCgQAOGDv8R1EXQegAATM/C1Yz8UnTGJRwtXr46uuh7bFxBcVLMjxp165BhYokfbkBjCBlar4WzB6TX0RsyKSHoPtHNW39E/ItkLUevEGYV6lG9XjUq/CP6s9g/qY8pDOD7uK0RjcprGquQDjaLp8qdSIuSpTufz3OJb7Xozxn4t4c0W6Ub0oPvvTZjJbpSy4TKEQDDAoMIIwkcGGoSiGRpru17kQbtFIMA5wILI/dbmH0C0I8azPGG69nG8V+yMzanR8adlRHgOb0IAryP7u5IGIViR2VYLmCgXy1pl60KUMrPQHF0WUBXQCchZkDMhxAPZGE89GsFuOVaoeJ7Plz1B4F5v1JqY+CwGzMLy913O14Hy3P4+AIxBr55FI0rhZ8ft6Zmz4UargfLjqYWM9jTI1R3gxlVLpHEDce5iUeuyHUrbHjPuil028+HmFS5TegsNgoGqa8Yfn2uv13/B8OIVPcHaIgOe/Y+1b/GP4RgiHzCXjXNK9bTwWKCDHAO0E3+KsltRKS9zUBtUh4ed7hzF+ZSt7fXOUHi4fIsIt61hR0iTZCGBHvsfElZ6oGt1AkAc8C5xYZ7jfKEXzxWrv9VrFymkxupdVReVmFfXCuQLJJ6DagaVxiH6uP31g/8cO+8pzWfHzCi0dqjWjJt57ZHkPY1LK3kBE4D2skg2JmGAIFk2VuB2I0AF3C7th3UXVGj/hzbCjwp57FO0j6BK0Ct3olJovTFsbYfeu3azSY9HfvjXMduQCmPRezE3M3pZxRbHiq0DP17kEO/163XCRxIexcuXe87lgQqr9PVG9oTOldYYGCqzKYBQmVyFmJF2t+MW5PbwGrafVIns0olzTy4x8NkqKa2boD2Xt7TsgmWCB8qNGEBaW/V2VclpuKrt41m7aZM7PJPvm1JOrkQv25081Hmli7cusMCBAtkwT2Hdos4dAAvtK4XUQBj6niDNcd+aBrtg5gOt/z44P6AbVym0+MSwJTp7Tmu/iFKY5NDcGGhWp/XiKmjzsgLXGyvLXS9o6WHtXo4+74gTkL7yuo+ZEMf5oAQrhGX0MP5M8KEJdX8IuNyER5VTTjY14IWaBZwsMJSL0n57oNnnkuELp77QqPaQsYXIwzWdBeEsYzByMNghBGPcMAKY9NFj7aRfWn4kgJP0IUASLeSTgZsCjBgzkOfuQbsZNFDYrvyiOEpfol38Ops8BLwf5OI9h4Z3p/rnv9kvIFZzylgGDligcL8scXw3dZls+LfNPgAFp3Bc+hyKGvsHppCW5z9nUsj7te3C5I2OtDY6u5PkYmwAkbEMPs+HE72ZPd6e9jd7xWkcUXj3EKmzkAGdxFUxZ2ILV3doAEgLWU7T8qTPzRTqQ++kY512GQI5sFeaRANmF0bGkDJUS2UQMVMnu5xNJmhctxPSYIY5s6khJsE7KhgBgtviProxYIwz76poctFgjtfjBSuzalJ5kd1QLW5h+mUkYrDhdRxumUhMH7nAPCehSUyLFuGHk/O0Tdkl7TSdSmA1RMVdkoYGAe4sELnapkYuKclBEdrj60ANIu0xqiiJZgFexp6DWBcEj6vQCdoE7zyJbjCjZbqVi0zA3fgaNQSaFuouzXUrNNwAFyMabMBd035Eecpwy/Pk9dnweWZiExeyOWPlDNF3ZSebNGCrGdzXpZb5uMWoZyj2MEcYpJNo7G7H91avg3nwQp2+N3KEpj7cooOxTmRwRcdXt/2Wb6qNTNHPUMdnjKX0ex4QmaS6o6V8TniWvmm7Uw7moZZ8ClRdAAkekDMWmj6ha2cfz3TsfL1TCgpjAvXUysm4vXTb3LoHt/Qw+nzC/d9fr/gmyZNYfqWW94Cw9nnpDXF/RqsVnMFCm5lMbONd82Pw18lAEnXHP7Ud81PuQ9y4OVPjBKHuSUfj027U9DjNuF3s+Rq5pI4PI0lV3FGdM2P8jUuxn4Ns2Vt+hIr1jMTPo8fiaNAERXlq4wQfZffL2qTH/2/uOpYecu0Khsso03pEA44nFldQ9e8q7+iALXNy1ehWHgbM9jVtIRXQNXsd//3rF3/VfIazw/Dc/0X3D+TIDMun3eUYh2EwGTIs4F8rtZwi8x/Ql4WNIevz/Ujvr+VAMFNcLYqNUcL/fzqH/Mv5W2LnWf7HV5bMVsEnm8JzAEjBEv6Vw7OFv3u/QaxhxgGdDYRdf3Z7AIGFX6BgO7sG97SafxYwZE+D+m7Le/lEL88P1q0ag8hsLlAmHd1Q13C4yEIqIaK1pSrNbfyYZCSYoABD5q24IA8vx/LL2RXE+6ZSgXLvfOwv17vhw8Xw3cIP4zQVKOA+AiALy2DlVOP9/UeofSBrtQ2jPI8uVG7n2yyy2hgkDUxq2nR1wn74/gfAFiDHxrbmtpAoneY/djvAbBt1D8avk0LLfUhQ5G+dVInICABq3nojaXKjmWywva63xrMpPBY64qHhug1b1BPgwaaqm7uEl5S0Q9qahZ2BnV8sCmcMK03vRjJmvo/BATK8f/KXz6qmJbzu9DS14ChducGjNyr4cHrwfKN6HUEMgEBCLDxg8LP1uWH2utnQ1c3yfyqhzBDhplz4YBFuSp0kMKNaoTgB6BFOgjVQVcrVQsjsAEHEwVqk+GCBGXqZSiGSZ3msKPJiXS2LctRAHSsBxo5yFQ2BUwIQAUeMvBViigBHDxdwiBTEMeNmKrHAO/xGQ7gKyg0qIcLgzihOnO9jYKxAUFcR0TjELuysPhfWEAGCJ0Yh9mYiV69z0HFGFDAnFfAvDNXD+CGblKhhAUycMDQMXIQNZW6SqhfVY0Iwd1NqBSuY8pWOTAuOB44MiCJs7t5uzlh6lakZAQG7mV60EwdVmMlFmIDtmCrbpQxhG26i1+szZSHG8ZiB/owgNn4HYM6GfXbfnz7MlsBrRqhKxrgDIZiEQ7Ua4utoB1Dq1IA2gfB//4BmR8XxGkHCgEmgkK/QSEwXmspsKcFcNXdfBvF2LZNmKzcptJ0nufKt1V81dtmIqSUJvk2eKxj7CRJJK8I10NMm3pJHWZVlh5yE99dXbSpVawqAyszDRunJtV62LRo1oKpsmpx9ToleFVrM4WSkgSSJPKWZxtzgmgtO6hMrkXLJlFtZka6lRDvlSBrD56kia6wWhehB6UFonS8BZEgt4UXysIr1KQJgczaJbmaUTXrssxZLx+htVEqA71oxMWf88D+EChhYGRiZgGwsrFzcCpVxsXNw8vHL6BcUEhYvkhRosWIFSdegkRJkglEElmKVGm/6IOcE4p78ebD9zOg/nILFCSYVjhLKGyzXZFsG4QwC6WjsstuO+x03AkHHbLOeitwlrNxICxToRJRabzySKi0Cq/7zbXAfB9YZbWZYRlrDFQtauxPi/zcR8gjnp5jo6NmhZstdal6jZo0aJawVotvk9q0a3WrQ5dunRF6TNRnkl7rTLbHPD9OMc10U30/4uL5N60CYuAn8Uh6U2196fKVq9eu1zC+rGV/umv3D9/cqCO+W/aLr75FsbBmw4d48QtvfMckzSBZhskzSpEyVWq/p0nrDz/TZZxJppllnkWWWWWdTcIfn4QkuuOuySYpdtuDJCXZwwgRI0VOSlKTlvRkJDNZyU5OcpOX/BSkMEUplhK7USkZ13xd844dbFHd62U9Wyi08/VLJDF1TUGW4mXuV2OGO9tkS3I6s99zRzvS/y47+MU/stO6vKzOEnp+UljGbzxPYyX9T6GjwvGki7JGjyc94i9+Q8/F3+OGnq/R+UkztQ+/gAgAzQAAKIgJBRAUAADEMwo0oQBAAYToXoqYKnOcglNxGk7HGTgTF2IBF+FibMcl0WJMZpS8IVsqKtIVrykLMk7BGVjEQnRmSEk2tnxS/W9YaBmNdXZUSw3/OR8rVY/liX9FtV9GzydN8er/IYeJIgLLMKMb2FBof9yfkGv8V72JspL++/mIgme2L162P34TZLdeTR3I6Yaoxs09s8AvmmB3AqyxFzIia7KXCVmhQ1dHliSUH09g/JpfmQmihfFlVObqEFSGRIKwCpzAmiE8tknlSxFjOivKqc9M3PJAmJ1KERlBBD9l2oydULxVWZ1b0iqYFz24NLLzURS3QKFWHrkd7OHSsVFzXxY6mJ3eeN34KUUp3NCXNSP5ykbfXBQt2MYs7WWhpV7zHfh9J2An3Ru+Z1yAu+J8vDTKInzABU3yua8pRlDAS/BSfGn1LlBoCMAqzWCUdzqEoQjAzaBbAgA=) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n*{box-sizing:border-box}\nhtml,body{margin:0;min-height:100%}\n:root{\n  --font-sans:\"IBM Plex Sans KR\",Pretendard,\"Pretendard Variable\",\"Noto Sans KR\",\"Apple SD Gothic Neo\",\"Malgun Gothic\",system-ui,-apple-system,\"Segoe UI\",sans-serif;\n  --font-mono:\"IBM Plex Mono\",ui-monospace,SFMono-Regular,\"D2Coding\",Menlo,Consolas,monospace;\n  --font-brand:\"Space Grotesk\",\"IBM Plex Sans KR\",Pretendard,\"Noto Sans KR\",system-ui,sans-serif;\n  --font-display:var(--font-sans);\n  /* 타입 스케일: 최소 12px (현행 9~10px 제거) */\n  --fs-eyebrow:11.5px; --fs-note:12px; --fs-body:13px; --fs-sub:15px; --fs-title:19px; --fs-page:27px;\n  --r-sm:7px; --r-md:11px; --r-lg:15px;\n  --motion:.16s;\n  --top-h:58px; --side-w:224px;\n  --scrim:rgba(8,12,20,.64);\n}\n@media (prefers-reduced-motion:reduce){:root{--motion:0s}*{animation:none!important;scroll-behavior:auto!important}}\n\nbody{font:var(--fs-body)/1.65 var(--font-sans);color:var(--text);background:var(--page-bg,#d9dbe0);word-break:keep-all;overflow-wrap:break-word;-webkit-text-size-adjust:100%}\nbutton,input,select,textarea{font:inherit;color:inherit}\nbutton{cursor:pointer}\ncode,pre,kbd,textarea{font-family:var(--font-mono);word-break:break-all}\n.ic{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:-3px}\n.ic--sm{width:15px;height:15px}.ic--lg{width:22px;height:22px}\n:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:2px}\n.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}\n[hidden]{display:none!important}\n.muted{color:var(--text2)}.faint{color:var(--text3)}.mono{font-family:var(--font-mono)}.num{font-variant-numeric:tabular-nums}\n\n/* ---------- 시안 도구줄 (제품 UI 아님) ---------- */\n.proto-bar{position:sticky;top:0;z-index:100;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 14px;background:#14161b;color:#e9ecf2;font:12px/1.4 var(--font-sans)}\n.proto-bar a{color:#9fc1ff;text-decoration:none}.proto-bar a:hover{text-decoration:underline}\n.proto-bar b{font-weight:700}\n.proto-bar .proto-note{margin-left:auto;padding:2px 10px;border:1px dashed #6b7488;border-radius:99px;color:#c9d0e0;font-size:11.5px}\n.proto-bar .grp{display:inline-flex;align-items:center;gap:4px}\n.proto-bar .grp>span{color:#9aa3b5;margin-right:2px}\n.proto-bar button{border:1px solid #3a4152;background:#1d212a;color:#e9ecf2;padding:4px 10px;border-radius:6px;font-size:12px}\n.proto-bar button[aria-pressed=true]{background:#e9ecf2;color:#14161b;border-color:#e9ecf2;font-weight:700}\n.stage{display:flex;justify-content:center;padding:14px}\n.frame{container:app/inline-size;width:min(1200px,100%);height:min(830px,calc(100dvh - 78px));min-height:560px;position:relative}\n.frame[data-device=tablet]{width:820px}\n.frame[data-device=mobile]{width:390px}\n\n/* ---------- 앱 셸 ---------- */\n.app{position:relative;width:100%;height:100%;display:grid;grid-template-columns:var(--side-w) minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr);grid-template-areas:\"top top\" \"side main\";background:var(--app-bg);border:1px solid var(--border2);border-radius:var(--r-lg);overflow:clip;color:var(--text);box-shadow:0 14px 40px rgba(10,14,24,.22)}\n.topbar{grid-area:top;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--top-bg,var(--surface));color:var(--top-text,var(--text));border-bottom:1px solid var(--top-line,var(--border))}\n.brand{display:flex;align-items:center;gap:10px;min-width:0}\n.brand__mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--brand-bg,var(--accent));color:var(--brand-ink,var(--on-accent));flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}.brand__mark .brand__symbol{display:block;width:66%;height:66%}\n.brand__name{font:700 17px/1.15 var(--font-brand);letter-spacing:.08em;text-transform:uppercase;overflow-wrap:normal}\n.brand>div:last-child{min-width:0}\n.brand__ver{font:11.5px/1.2 var(--font-mono);opacity:.72;margin-top:2px}\n.scope{display:flex;align-items:center;gap:7px;min-width:0;margin-left:6px;padding-left:14px;border-left:1px solid var(--top-line,var(--border));font-size:12.5px;color:var(--top-text2,var(--text2))}\n.scope b{color:var(--top-text,var(--text));font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.scope span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.grow{flex:1;min-width:0}\n.health{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;font:650 12px/1.3 var(--font-sans);border:1px solid transparent;white-space:nowrap}\n.health i{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}\n.health--ok{background:var(--ok-soft);color:var(--ok-ink);border-color:var(--ok-line)}\n.health--warn{background:var(--warn-soft);color:var(--warn-ink);border-color:var(--warn-line)}\n.health--danger{background:var(--danger-soft);color:var(--danger-ink);border-color:var(--danger-line)}\n.menu{position:relative}\n.menu__panel{position:absolute;right:0;top:calc(100% + 6px);min-width:200px;padding:6px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-md);box-shadow:0 14px 36px rgba(0,0,0,.28);z-index:30;display:none}\n.menu.is-open .menu__panel{display:grid}\n.menu__panel button{display:flex;align-items:center;gap:9px;min-height:40px;padding:8px 12px;border:0;background:transparent;text-align:left;border-radius:var(--r-sm);color:var(--text);font-size:13px}\n.menu__panel button:hover{background:var(--surface2)}\n\n.sidebar{grid-area:side;display:flex;flex-direction:column;min-height:0;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-line,var(--border));padding:14px 12px;overflow:auto}\n.nav-label{margin:14px 10px 6px;font:700 11.5px/1.3 var(--font-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--side-label,var(--side-text));opacity:.75}\n.nav-label:first-child{margin-top:2px}\n.nav-item{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:8px 11px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--side-text);text-align:left;font:600 13.5px/1.3 var(--font-sans);transition:background-color var(--motion)}\n.nav-item:hover{background:var(--side-hover)}\n.nav-item[aria-current=page]{background:var(--side-active-bg);color:var(--side-active-text);border-color:var(--side-active-line,transparent)}\n.nav-item .count{margin-left:auto;min-width:22px;padding:0 7px;text-align:center;border-radius:99px;font:700 11.5px/1.7 var(--font-sans);background:var(--side-count-bg);color:var(--side-count-text)}\n.nav-item .count--alert{background:var(--danger);color:#fff}\n.side-foot{margin-top:auto;padding:12px;border:1px solid var(--side-line,var(--border));border-radius:var(--r-md);font-size:12px;color:var(--side-text);background:var(--side-foot-bg,transparent)}\n.side-foot b{display:block;font-size:12.5px}\n.side-foot span{opacity:.8}\n\n.main{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--main-bg,var(--app-bg))}\n.page-body{flex:1;min-height:0;overflow:auto;padding:26px 30px 34px;scrollbar-gutter:stable}\n.page{display:none}.page.is-active{display:block}\n.page-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 20px;margin-bottom:20px}\n.page-head__copy{flex:1;min-width:240px}\n.eyebrow{font:700 var(--fs-eyebrow)/1.3 var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--text3)}\n.page-title{margin:3px 0 0;font:800 var(--fs-page)/1.25 var(--font-display);letter-spacing:-.02em}\n.page-desc{margin:6px 0 0;max-width:68ch;color:var(--text2);font-size:13.5px}\n.page-actions{display:flex;flex-wrap:wrap;gap:8px}\n.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.stack--lg{gap:22px}.stack--sm{gap:10px}\n.cluster{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n.split{display:flex;align-items:center;justify-content:space-between;gap:12px}\n.grid{display:grid;gap:14px}.grid>.field{align-self:start}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}\n.g-side{grid-template-columns:minmax(260px,.9fr) minmax(0,1.5fr)}\n.g-side--a{grid-template-columns:minmax(250px,.8fr) minmax(0,1.6fr)}\n.g-side--b{grid-template-columns:minmax(230px,.7fr) minmax(0,1.6fr)}\n.g-side--r{grid-template-columns:minmax(0,1.5fr) minmax(260px,.9fr)}\n\n/* ---------- 카드 / 상태 ---------- */\n.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);padding:20px}\n.card--flat{background:var(--surface2)}\n.card--tight{padding:14px 16px}\n.card--accent{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}\n.card__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}\n.card__title{margin:0;font:700 var(--fs-sub)/1.4 var(--font-display);letter-spacing:-.01em}\n.card__desc{margin:3px 0 0;color:var(--text2);font-size:var(--fs-note)}\n.section-title{margin:0 0 10px;font:700 14px/1.4 var(--font-display);color:var(--text)}\n.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:99px;font:650 12px/1.6 var(--font-sans);border:1px solid var(--border2);background:var(--surface2);color:var(--text2);white-space:nowrap}\n.badge--ok{background:var(--ok-soft);border-color:var(--ok-line);color:var(--ok-ink)}\n.badge--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.badge--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.badge--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent));color:var(--accent-ink)}\n.badge--solid{background:var(--text);border-color:var(--text);color:var(--surface)}\n.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border:1px solid var(--border2);border-radius:99px;font-size:12px;background:var(--surface);color:var(--text2)}\n.banner{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:15px 18px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface2)}\n.banner__icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--surface);border:1px solid var(--border2)}\n.banner b{display:block;font-size:14px}.banner strong{font-weight:750;color:var(--text)}.banner span{color:var(--text2);font-size:var(--fs-note)}\n.banner--ok{background:var(--ok-soft);border-color:var(--ok-line)}.banner--ok .banner__icon{background:var(--ok);color:#fff;border-color:var(--ok)}.banner--ok b{color:var(--ok-ink)}\n.banner--warn{background:var(--warn-soft);border-color:var(--warn-line)}.banner--warn .banner__icon{background:var(--warn);color:#fff;border-color:var(--warn)}.banner--warn b{color:var(--warn-ink)}\n.banner--danger{background:var(--danger-soft);border-color:var(--danger-line)}.banner--danger .banner__icon{background:var(--danger);color:#fff;border-color:var(--danger)}.banner--danger b{color:var(--danger-ink)}\n.banner--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent))}.banner--info .banner__icon{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}\n.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden}\n.stat{background:var(--surface);padding:15px 18px}\n.stat__label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--text2)}\n.stat__value{margin-top:5px;font:800 28px/1.15 var(--font-display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}\n.stat__meta{margin-top:2px;font-size:12px;color:var(--text3)}\n.empty{display:grid;justify-items:center;gap:6px;padding:34px 20px;border:1px dashed var(--border2);border-radius:var(--r-md);background:var(--surface2);text-align:center;color:var(--text2)}\n.empty b{color:var(--text);font-size:14px}\n\n/* ---------- 버튼 / 폼 ---------- */\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:7px 14px;border:1px solid var(--border2);background:var(--surface);color:var(--text);border-radius:var(--r-sm);font:650 12.5px/1.25 var(--font-sans);transition:background-color var(--motion),border-color var(--motion);white-space:nowrap}\n.btn:hover{background:var(--surface3)}\n.btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn--primary:hover{background:var(--accent-hover)}\n.btn--danger{color:var(--danger-ink);border-color:var(--danger-line);background:var(--danger-soft)}.btn--danger:hover{background:var(--danger-soft2,var(--danger-soft))}\n.btn--danger-solid{background:var(--danger);border-color:var(--danger);color:#fff}.btn--danger-solid:hover{background:var(--danger-ink)}\n.btn--ghost{background:transparent;border-color:transparent;color:var(--text2)}.btn--ghost:hover{background:var(--surface3)}\n.btn--sm{min-height:32px;padding:4px 11px;font-size:12px}\n.btn--icon{width:38px;padding:0}\n.btn:disabled,.btn[aria-disabled=true]{opacity:.5;cursor:not-allowed}\n.topbar .btn{--surface:transparent;background:transparent;border-color:var(--top-line,var(--border2));color:var(--top-text,var(--text))}\n.topbar .btn:hover{background:var(--top-hover,var(--surface3))}\n.topbar .btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.field{display:grid;gap:5px}\n.field>label,.label{font-weight:650;font-size:12.5px}\n.hint{font-size:var(--fs-note);color:var(--text3)}\n.input,.select,.textarea{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--input-bg,var(--surface));color:var(--text);font-size:13px}\n.textarea{min-height:104px;font-family:var(--font-mono);font-size:12.5px;line-height:1.65;resize:vertical}\n.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);outline:2px solid var(--accent-soft);outline-offset:0}\n.search{position:relative}.search .ic{position:absolute;left:11px;top:11px;color:var(--text3)}.search .input{padding-left:36px}\n.switch{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;cursor:pointer}\n.switch input{position:absolute;inset:0;margin:0;opacity:0;width:1px;height:1px;pointer-events:none}\n.switch__track{width:42px;height:24px;border-radius:99px;background:var(--border2);position:relative;transition:background-color var(--motion);border:1px solid var(--border2)}\n.switch__track::after{content:\"\";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform var(--motion);box-shadow:0 1px 2px rgba(0,0,0,.3)}\n.switch input:checked+.switch__track{background:var(--accent);border-color:var(--accent)}\n.switch input:checked+.switch__track::after{transform:translateX(18px)}\n.switch input:focus-visible+.switch__track{outline:2px solid var(--focus,var(--accent));outline-offset:2px}.switch input:disabled+.switch__track{opacity:.45;cursor:not-allowed}\n.switch__text b{display:block;font-size:13px}.switch__text small{display:block;color:var(--text3);font-size:12px;line-height:1.5}\n.check{display:flex;gap:9px;align-items:flex-start}.check input{width:18px;height:18px;margin-top:2px;accent-color:var(--accent)}\n.seg{display:inline-flex;gap:2px;padding:3px;background:var(--surface3);border:1px solid var(--border);border-radius:var(--r-sm)}\n.seg button{min-height:32px;padding:4px 13px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--text2);font:650 12.5px/1.2 var(--font-sans)}\n.seg button[aria-pressed=true]{background:var(--surface);border-color:var(--border2);color:var(--text);font-weight:800}\n.range{display:grid;gap:4px}.range input{width:100%;accent-color:var(--accent)}\n.range__row{display:flex;justify-content:space-between;font-size:12px;color:var(--text2)}\n\n.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}\n.choice{position:relative;display:grid;gap:4px;align-content:start;padding:14px 15px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);text-align:left;color:var(--text);transition:border-color var(--motion),background-color var(--motion)}\n.choice:hover{border-color:var(--accent)}\n.choice:disabled,.choice[aria-disabled=true]{opacity:.58;cursor:not-allowed;background:var(--surface2)}.choice:disabled:hover,.choice[aria-disabled=true]:hover{border-color:var(--border2)}\n.choice b{font-size:13.5px;padding-right:56px}.choice span{font-size:12.5px;color:var(--text2)}.choice small{font-size:12px;color:var(--text3)}\n.choice.is-on{border-color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice.is-on::after{content:\"선택됨\";position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;background:var(--accent);color:var(--on-accent);font:700 11px/1.7 var(--font-sans)}\n.choice .tag-rec{position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;border:1px solid var(--ok-line);background:var(--ok-soft);color:var(--ok-ink);font:700 11px/1.7 var(--font-sans)}\n.choice.is-on .tag-rec{display:none}\n\n.tabs{display:flex;gap:2px;border-bottom:1px solid var(--border2);overflow-x:auto;margin-bottom:18px;scrollbar-width:none}\n.tab{min-height:42px;padding:9px 15px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:transparent;color:var(--text2);font:650 13px/1.2 var(--font-sans);white-space:nowrap}\n.tab[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent);font-weight:800}\n.tab .count{margin-left:6px;padding:0 7px;border-radius:99px;background:var(--surface3);font-size:11.5px}\n[data-subpanel]{display:none}[data-subpanel].is-active{display:block}\n\n.list{border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:13px 16px;border-top:1px solid var(--border);background:var(--surface);width:100%;text-align:left;border-left:0;border-right:0;border-bottom:0;color:var(--text)}\n.list>.row:first-child{border-top:0}\nbutton.row:hover{background:var(--surface2)}\n.row[aria-current=true],.row.is-on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.row__title{font-weight:650;font-size:13.5px}.row__meta{font-size:12px;color:var(--text3)}\n.row__icon{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--surface3);color:var(--text2)}\n.kv{display:grid;grid-template-columns:minmax(96px,150px) minmax(0,1fr);gap:9px 16px;margin:0;font-size:12.5px}\n.kv dt{color:var(--text3)}.kv dd{margin:0}\n.table{width:100%;border-collapse:collapse;font-size:12.5px}\n.table th{padding:9px 12px;text-align:left;font-size:12px;color:var(--text2);background:var(--surface2);border-bottom:1px solid var(--border2);white-space:nowrap}\n.table td{padding:10px 12px;border-bottom:1px solid var(--border)}\n.table-wrap{overflow:auto;border:1px solid var(--border);border-radius:var(--r-md)}\n.setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 22px;align-items:center;padding:15px 0;border-top:1px solid var(--border)}\n.setting:first-of-type{border-top:0}\n.setting__name{font-weight:700;font-size:13.5px}.setting__desc{font-size:12.5px;color:var(--text2)}\n.argtag{display:inline-block;margin-top:3px;padding:0 7px;border:1px solid var(--border);border-radius:5px;font:11.5px/1.7 var(--font-mono);color:var(--text3);background:var(--surface2)}\n.divider{height:1px;background:var(--border);margin:6px 0}\ndetails.fold{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\ndetails.fold>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;padding:10px 16px;font-weight:650;cursor:pointer;list-style:none}\ndetails.fold>summary::-webkit-details-marker{display:none}\ndetails.fold>summary::after{content:\"\";width:8px;height:8px;border-right:2px solid var(--text3);border-bottom:2px solid var(--text3);transform:rotate(45deg);margin-right:3px;transition:transform var(--motion)}\ndetails.fold[open]>summary::after{transform:rotate(-135deg)}\ndetails.fold[open]>summary{border-bottom:1px solid var(--border)}\ndetails.fold>.fold__body{padding:16px}\n\n/* 단계 표시 */\n.steps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;counter-reset:s}\n.step{position:relative;display:grid;gap:3px;padding:0 12px 0 0;align-content:start}\n.step::before{content:\"\";position:absolute;left:34px;right:6px;top:15px;height:2px;background:var(--border2)}\n.step:last-child::before{display:none}\n.step__no{position:relative;z-index:1;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:800 13px/1 var(--font-sans);background:var(--surface);border:2px solid var(--border2);color:var(--text2);margin-bottom:6px}\n.step b{font-size:13px}.step span{font-size:12px;color:var(--text3);line-height:1.5}\n.step.is-done .step__no{background:var(--ok);border-color:var(--ok);color:#fff}\n.step.is-done::before{background:var(--ok)}\n.step.is-active .step__no{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.step.is-fail .step__no{background:var(--danger);border-color:var(--danger);color:#fff}\n.progress{height:9px;border-radius:99px;background:var(--surface3);overflow:hidden;border:1px solid var(--border)}\n.progress>i{display:block;height:100%;width:var(--v,0%);background:var(--accent);transition:width .3s}\n\n/* ---------- 오버레이 (blur 없음: 명도 낮춤 + 불투명 대화상자) ---------- */\n.overlay{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;padding:20px;background:var(--scrim)}\n.overlay.is-open{display:flex}\n.overlay--right{justify-content:flex-end;align-items:stretch;padding:0}\n.overlay--bottom{align-items:flex-end;padding:0}\n.dialog{width:min(540px,100%);max-height:100%;overflow:auto;padding:24px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-lg);box-shadow:0 20px 50px rgba(0,0,0,.36)}\n.dialog--wide{width:min(860px,100%)}\n.dialog--danger{border-top:4px solid var(--danger)}\n.dialog h2{margin:4px 0 8px;font:800 20px/1.35 var(--font-display);letter-spacing:-.01em}\n.dialog p{margin:0 0 10px;color:var(--text2)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}\n.note{padding:11px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.note--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.note--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.drawer{width:min(560px,100%);height:100%;display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--border2);box-shadow:-14px 0 36px rgba(0,0,0,.3)}\n.drawer__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--border)}\n.drawer__head h2{margin:2px 0 0;font:800 19px/1.3 var(--font-display)}\n.drawer__body{flex:1;overflow:auto;padding:18px 20px}\n.drawer__foot{display:flex;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--border);background:var(--surface2)}\n.sheet{width:min(560px,100%);max-height:88%;overflow:auto;background:var(--surface);border:1px solid var(--border2);border-bottom:0;border-radius:20px 20px 0 0;padding:8px 18px 20px;box-shadow:0 -12px 32px rgba(0,0,0,.28)}\n.sheet::before{content:\"\";display:block;width:42px;height:4px;border-radius:9px;background:var(--border2);margin:6px auto 14px}\n\n.savebar{display:flex;align-items:center;gap:14px;padding:12px 24px;border-top:1px solid var(--border2);background:var(--surface)}\n.savebar__copy{flex:1;min-width:0}.savebar__copy b{display:block;font-size:13px}.savebar__copy span{font-size:12px;color:var(--text3)}\n.savebar.is-dirty{background:var(--warn-soft);border-top-color:var(--warn-line)}\n.savebar.is-dirty b{color:var(--warn-ink)}\n.toasts{position:absolute;right:16px;bottom:16px;z-index:70;display:grid;gap:8px;pointer-events:none}\n.toast{padding:10px 15px;background:#1c212c;color:#fff;border-radius:var(--r-md);font-size:12.5px;box-shadow:0 10px 26px rgba(0,0,0,.32);display:flex;gap:8px;align-items:center}\n\n.tabbar{grid-area:tab;display:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--surface);border-top:1px solid var(--border2)}\n.tabbar button{display:grid;justify-items:center;align-content:center;gap:2px;min-height:58px;padding:6px 2px;border:0;border-top:3px solid transparent;background:transparent;color:var(--text2);font:650 11.5px/1.2 var(--font-sans)}\n.tabbar button[aria-current=page]{color:var(--accent-ink);background:var(--accent-soft);border-top-color:var(--accent);font-weight:800}\n\n/* ---------- 컨테이너 반응형: 좁으면 하단 탭바 ---------- */\n@container app (max-width:900px){\n  .app{grid-template-columns:minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr) auto;grid-template-areas:\"top\" \"main\" \"tab\";border-radius:0}\n  .sidebar{display:none}.tabbar{display:grid}\n  .page-body{padding:20px 18px 26px}\n  .scope{display:none}\n  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g-side,.g-side--a,.g-side--b,.g-side--r{grid-template-columns:minmax(0,1fr)}\n  .toasts{bottom:72px}\n}\n@container app (max-width:640px){\n  .app{box-shadow:none}\n  .g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}\n  .page-title{font-size:23px}\n  .page-body{padding:16px 14px 22px}\n  .topbar{padding:0 12px;gap:8px}\n  .topbar .hide-narrow{display:none}\n  .btn{min-height:44px}.btn--sm{min-height:38px}\n  .banner{grid-template-columns:auto minmax(0,1fr)}.banner>.btn,.banner>.cluster{grid-column:1/-1}\n  .steps{grid-auto-flow:row;gap:12px}\n  .step{grid-template-columns:34px minmax(0,1fr);column-gap:10px;padding:0}.step .step__no{grid-row:span 2;margin:0}\n  .step::before{left:15px;top:34px;bottom:-12px;right:auto;width:2px;height:auto}\n  .setting{grid-template-columns:minmax(0,1fr)}\n  .savebar{padding:12px 14px;flex-wrap:wrap}.savebar .cluster{width:100%}.savebar .btn{flex:1}\n  .overlay{padding:0;align-items:flex-end}.dialog{border-radius:20px 20px 0 0;width:100%;max-height:92%}\n  .kv{grid-template-columns:minmax(0,1fr)}.kv dt{margin-top:6px}\n}\n\n/* 저장하지 않은 변경이 있는 화면 표시 (색에만 의존하지 않도록 ● 기호) */\n.nav-item.is-unsaved .nav-text::after{content:\" ●\";color:var(--warn,#c9822a);font-size:11px}\n.btn.is-unsaved::after{content:\"●\";margin-left:4px;color:var(--warn,#c9822a);font-size:10px}\n.tabbar [data-go].is-unsaved::after{content:\"●\";position:absolute;top:6px;right:calc(50% - 20px);color:var(--warn,#c9822a);font-size:11px}\n.tabbar [data-go]{position:relative}\n\n/* 작업 트레이 · 읽기 전용 선택지 */\n.job-tray{margin-left:8px}.job-tray[hidden]{display:none}\n[data-job-tray].is-busy{border-color:var(--accent);color:var(--accent-ink)}\n[data-job-tray].is-done{border-color:var(--ok,#2f7d4f);color:var(--ok-ink,#1f5c39)}\n.choices[data-readonly] .choice:not(.is-on){opacity:.6;cursor:not-allowed}\n.dialog{display:grid;gap:16px}\n.dialog__head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px 16px}\n.dialog__head h2{margin:4px 0 4px;font-size:var(--fs-title);line-height:1.25}\n.dialog__head p{margin:0;color:var(--text2);font-size:var(--fs-body)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:4px}\n.recapture-list{max-height:min(52vh,460px);overflow:auto}\n.recapture-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 12px;border-top:1px solid var(--border);background:var(--surface)}\n.recapture-row:first-child{border-top:0}\n.recapture-row .pk-row{display:grid;grid-template-columns:22px 48px minmax(0,1fr) auto;gap:10px;align-items:center;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;text-align:left;min-width:0;transition:background var(--motion),border-color var(--motion)}\n.recapture-row .pk-row:not(:disabled):hover{background:var(--surface2);border-color:var(--border2)}\n.recapture-row .pk-row[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}\n.recapture-row .pk-row:disabled{opacity:.72;cursor:not-allowed}\n.recapture-row .pk-check{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:5px;border:1.5px solid var(--border2);background:var(--surface);font-size:12px;font-weight:800;line-height:1;color:var(--text3)}\n.recapture-row .pk-row[aria-pressed=true] .pk-check{background:var(--accent);border-color:var(--accent);color:#fff}\n.recapture-row .pk-turn{justify-self:start;padding:2px 8px;border-radius:6px;background:var(--surface3);font:700 12.5px var(--font-mono);color:var(--accent-ink);white-space:nowrap}\n.recapture-row .pk-label{font-size:13px;color:var(--text);overflow-wrap:anywhere}\n.recapture-row .pk-count{font-size:12px;color:var(--text3);white-space:nowrap}\n.detail-view-status{margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.detail-view-packets{display:grid;gap:12px;max-height:min(55vh,480px);overflow:auto}\n.detail-view .card header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;margin-bottom:10px}\n.detail-view .card pre,.detail-view .source-view pre{margin:0;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-height:360px;overflow:auto}\n.detail-view .source-view{margin-top:10px}\n";
+  const HAYAKU_GUI_SUITE_CSS = "/* =====================================================================\n   Librarian Suite GUI — 공용 디자인 시스템 (시안 v1)\n   규칙 (Librarian-Mobile-GPU-UI-IMPLEMENTATION-GUIDE 준수)\n   - backdrop-filter / filter:blur 금지, 큰 반투명 면 금지\n   - Surface 단계 + 1px border 로 깊이를 만들고, 그림자는 떠 있는 요소(메뉴·모달)에만\n   - 선택 상태는 색 대비 + 텍스트/아이콘 병기 (색만으로 구분하지 않음)\n   - 모바일: 컨테이너 쿼리로 하단 탭바 전환, 외곽 그림자 제거, reduced-motion 대응\n   ===================================================================== */\n\n/* System & host font stack — no embedded base64 WOFF2 fonts */\n*{box-sizing:border-box}\nhtml,body{margin:0;min-height:100%}\n:root{\n  --font-sans:\"IBM Plex Sans KR\",Pretendard,\"Pretendard Variable\",\"Noto Sans KR\",\"Apple SD Gothic Neo\",\"Malgun Gothic\",system-ui,-apple-system,\"Segoe UI\",sans-serif;\n  --font-mono:\"IBM Plex Mono\",ui-monospace,SFMono-Regular,\"D2Coding\",Menlo,Consolas,monospace;\n  --font-brand:\"Space Grotesk\",\"IBM Plex Sans KR\",Pretendard,\"Noto Sans KR\",system-ui,sans-serif;\n  --font-display:var(--font-sans);\n  /* 타입 스케일: 최소 12px (현행 9~10px 제거) */\n  --fs-eyebrow:11.5px; --fs-note:12px; --fs-body:13px; --fs-sub:15px; --fs-title:19px; --fs-page:27px;\n  --r-sm:7px; --r-md:11px; --r-lg:15px;\n  --motion:.16s;\n  --top-h:58px; --side-w:224px;\n  --scrim:rgba(8,12,20,.64);\n}\n@media (prefers-reduced-motion:reduce){:root{--motion:0s}*{animation:none!important;scroll-behavior:auto!important}}\n\nbody{font:var(--fs-body)/1.65 var(--font-sans);color:var(--text);background:var(--page-bg,#d9dbe0);word-break:keep-all;overflow-wrap:break-word;-webkit-text-size-adjust:100%}\nbutton,input,select,textarea{font:inherit;color:inherit}\nbutton{cursor:pointer}\ncode,pre,kbd,textarea{font-family:var(--font-mono);word-break:break-all}\n.ic{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:-3px}\n.ic--sm{width:15px;height:15px}.ic--lg{width:22px;height:22px}\n:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:2px}\n.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}\n[hidden]{display:none!important}\n.muted{color:var(--text2)}.faint{color:var(--text3)}.mono{font-family:var(--font-mono)}.num{font-variant-numeric:tabular-nums}\n\n/* ---------- 시안 도구줄 (제품 UI 아님) ---------- */\n.proto-bar{position:sticky;top:0;z-index:100;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 14px;background:#14161b;color:#e9ecf2;font:12px/1.4 var(--font-sans)}\n.proto-bar a{color:#9fc1ff;text-decoration:none}.proto-bar a:hover{text-decoration:underline}\n.proto-bar b{font-weight:700}\n.proto-bar .proto-note{margin-left:auto;padding:2px 10px;border:1px dashed #6b7488;border-radius:99px;color:#c9d0e0;font-size:11.5px}\n.proto-bar .grp{display:inline-flex;align-items:center;gap:4px}\n.proto-bar .grp>span{color:#9aa3b5;margin-right:2px}\n.proto-bar button{border:1px solid #3a4152;background:#1d212a;color:#e9ecf2;padding:4px 10px;border-radius:6px;font-size:12px}\n.proto-bar button[aria-pressed=true]{background:#e9ecf2;color:#14161b;border-color:#e9ecf2;font-weight:700}\n.stage{display:flex;justify-content:center;padding:14px}\n.frame{container:app/inline-size;width:min(1200px,100%);height:min(830px,calc(100dvh - 78px));min-height:560px;position:relative}\n.frame[data-device=tablet]{width:820px}\n.frame[data-device=mobile]{width:390px}\n\n/* ---------- 앱 셸 ---------- */\n.app{position:relative;width:100%;height:100%;display:grid;grid-template-columns:var(--side-w) minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr);grid-template-areas:\"top top\" \"side main\";background:var(--app-bg);border:1px solid var(--border2);border-radius:var(--r-lg);overflow:clip;color:var(--text);box-shadow:0 14px 40px rgba(10,14,24,.22)}\n.topbar{grid-area:top;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--top-bg,var(--surface));color:var(--top-text,var(--text));border-bottom:1px solid var(--top-line,var(--border))}\n.brand{display:flex;align-items:center;gap:10px;min-width:0}\n.brand__mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--brand-bg,var(--accent));color:var(--brand-ink,var(--on-accent));flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}.brand__mark .brand__symbol{display:block;width:66%;height:66%}\n.brand__name{font:700 17px/1.15 var(--font-brand);letter-spacing:.08em;text-transform:uppercase;overflow-wrap:normal}\n.brand>div:last-child{min-width:0}\n.brand__ver{font:11.5px/1.2 var(--font-mono);opacity:.72;margin-top:2px}\n.scope{display:flex;align-items:center;gap:7px;min-width:0;margin-left:6px;padding-left:14px;border-left:1px solid var(--top-line,var(--border));font-size:12.5px;color:var(--top-text2,var(--text2))}\n.scope b{color:var(--top-text,var(--text));font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.scope span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.grow{flex:1;min-width:0}\n.health{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;font:650 12px/1.3 var(--font-sans);border:1px solid transparent;white-space:nowrap}\n.health i{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}\n.health--ok{background:var(--ok-soft);color:var(--ok-ink);border-color:var(--ok-line)}\n.health--warn{background:var(--warn-soft);color:var(--warn-ink);border-color:var(--warn-line)}\n.health--danger{background:var(--danger-soft);color:var(--danger-ink);border-color:var(--danger-line)}\n.menu{position:relative}\n.menu__panel{position:absolute;right:0;top:calc(100% + 6px);min-width:200px;padding:6px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-md);box-shadow:0 14px 36px rgba(0,0,0,.28);z-index:30;display:none}\n.menu.is-open .menu__panel{display:grid}\n.menu__panel button{display:flex;align-items:center;gap:9px;min-height:40px;padding:8px 12px;border:0;background:transparent;text-align:left;border-radius:var(--r-sm);color:var(--text);font-size:13px}\n.menu__panel button:hover{background:var(--surface2)}\n\n.sidebar{grid-area:side;display:flex;flex-direction:column;min-height:0;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-line,var(--border));padding:14px 12px;overflow:auto}\n.nav-label{margin:14px 10px 6px;font:700 11.5px/1.3 var(--font-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--side-label,var(--side-text));opacity:.75}\n.nav-label:first-child{margin-top:2px}\n.nav-item{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:8px 11px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--side-text);text-align:left;font:600 13.5px/1.3 var(--font-sans);transition:background-color var(--motion)}\n.nav-item:hover{background:var(--side-hover)}\n.nav-item[aria-current=page]{background:var(--side-active-bg);color:var(--side-active-text);border-color:var(--side-active-line,transparent)}\n.nav-item .count{margin-left:auto;min-width:22px;padding:0 7px;text-align:center;border-radius:99px;font:700 11.5px/1.7 var(--font-sans);background:var(--side-count-bg);color:var(--side-count-text)}\n.nav-item .count--alert{background:var(--danger);color:#fff}\n.side-foot{margin-top:auto;padding:12px;border:1px solid var(--side-line,var(--border));border-radius:var(--r-md);font-size:12px;color:var(--side-text);background:var(--side-foot-bg,transparent)}\n.side-foot b{display:block;font-size:12.5px}\n.side-foot span{opacity:.8}\n\n.main{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--main-bg,var(--app-bg))}\n.page-body{flex:1;min-height:0;overflow:auto;padding:26px 30px 34px;scrollbar-gutter:stable}\n.page{display:none}.page.is-active{display:block}\n.page-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 20px;margin-bottom:20px}\n.page-head__copy{flex:1;min-width:240px}\n.eyebrow{font:700 var(--fs-eyebrow)/1.3 var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--text3)}\n.page-title{margin:3px 0 0;font:800 var(--fs-page)/1.25 var(--font-display);letter-spacing:-.02em}\n.page-desc{margin:6px 0 0;max-width:68ch;color:var(--text2);font-size:13.5px}\n.page-actions{display:flex;flex-wrap:wrap;gap:8px}\n.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.stack--lg{gap:22px}.stack--sm{gap:10px}\n.cluster{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n.split{display:flex;align-items:center;justify-content:space-between;gap:12px}\n.grid{display:grid;gap:14px}.grid>.field{align-self:start}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}\n.g-side{grid-template-columns:minmax(260px,.9fr) minmax(0,1.5fr)}\n.g-side--a{grid-template-columns:minmax(250px,.8fr) minmax(0,1.6fr)}\n.g-side--b{grid-template-columns:minmax(230px,.7fr) minmax(0,1.6fr)}\n.g-side--r{grid-template-columns:minmax(0,1.5fr) minmax(260px,.9fr)}\n\n/* ---------- 카드 / 상태 ---------- */\n.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);padding:20px}\n.card--flat{background:var(--surface2)}\n.card--tight{padding:14px 16px}\n.card--accent{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}\n.card__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}\n.card__title{margin:0;font:700 var(--fs-sub)/1.4 var(--font-display);letter-spacing:-.01em}\n.card__desc{margin:3px 0 0;color:var(--text2);font-size:var(--fs-note)}\n.section-title{margin:0 0 10px;font:700 14px/1.4 var(--font-display);color:var(--text)}\n.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:99px;font:650 12px/1.6 var(--font-sans);border:1px solid var(--border2);background:var(--surface2);color:var(--text2);white-space:nowrap}\n.badge--ok{background:var(--ok-soft);border-color:var(--ok-line);color:var(--ok-ink)}\n.badge--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.badge--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.badge--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent));color:var(--accent-ink)}\n.badge--solid{background:var(--text);border-color:var(--text);color:var(--surface)}\n.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border:1px solid var(--border2);border-radius:99px;font-size:12px;background:var(--surface);color:var(--text2)}\n.banner{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:15px 18px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface2)}\n.banner__icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--surface);border:1px solid var(--border2)}\n.banner b{display:block;font-size:14px}.banner strong{font-weight:750;color:var(--text)}.banner span{color:var(--text2);font-size:var(--fs-note)}\n.banner--ok{background:var(--ok-soft);border-color:var(--ok-line)}.banner--ok .banner__icon{background:var(--ok);color:#fff;border-color:var(--ok)}.banner--ok b{color:var(--ok-ink)}\n.banner--warn{background:var(--warn-soft);border-color:var(--warn-line)}.banner--warn .banner__icon{background:var(--warn);color:#fff;border-color:var(--warn)}.banner--warn b{color:var(--warn-ink)}\n.banner--danger{background:var(--danger-soft);border-color:var(--danger-line)}.banner--danger .banner__icon{background:var(--danger);color:#fff;border-color:var(--danger)}.banner--danger b{color:var(--danger-ink)}\n.banner--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent))}.banner--info .banner__icon{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}\n.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden}\n.stat{background:var(--surface);padding:15px 18px}\n.stat__label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--text2)}\n.stat__value{margin-top:5px;font:800 28px/1.15 var(--font-display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}\n.stat__meta{margin-top:2px;font-size:12px;color:var(--text3)}\n.empty{display:grid;justify-items:center;gap:6px;padding:34px 20px;border:1px dashed var(--border2);border-radius:var(--r-md);background:var(--surface2);text-align:center;color:var(--text2)}\n.empty b{color:var(--text);font-size:14px}\n\n/* ---------- 버튼 / 폼 ---------- */\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:7px 14px;border:1px solid var(--border2);background:var(--surface);color:var(--text);border-radius:var(--r-sm);font:650 12.5px/1.25 var(--font-sans);transition:background-color var(--motion),border-color var(--motion);white-space:nowrap}\n.btn:hover{background:var(--surface3)}\n.btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn--primary:hover{background:var(--accent-hover)}\n.btn--danger{color:var(--danger-ink);border-color:var(--danger-line);background:var(--danger-soft)}.btn--danger:hover{background:var(--danger-soft2,var(--danger-soft))}\n.btn--danger-solid{background:var(--danger);border-color:var(--danger);color:#fff}.btn--danger-solid:hover{background:var(--danger-ink)}\n.btn--ghost{background:transparent;border-color:transparent;color:var(--text2)}.btn--ghost:hover{background:var(--surface3)}\n.btn--sm{min-height:32px;padding:4px 11px;font-size:12px}\n.btn--icon{width:38px;padding:0}\n.btn:disabled,.btn[aria-disabled=true]{opacity:.5;cursor:not-allowed}\n.topbar .btn{--surface:transparent;background:transparent;border-color:var(--top-line,var(--border2));color:var(--top-text,var(--text))}\n.topbar .btn:hover{background:var(--top-hover,var(--surface3))}\n.topbar .btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.field{display:grid;gap:5px}\n.field>label,.label{font-weight:650;font-size:12.5px}\n.hint{font-size:var(--fs-note);color:var(--text3)}\n.input,.select,.textarea{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--input-bg,var(--surface));color:var(--text);font-size:13px}\n.textarea{min-height:104px;font-family:var(--font-mono);font-size:12.5px;line-height:1.65;resize:vertical}\n.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);outline:2px solid var(--accent-soft);outline-offset:0}\n.search{position:relative}.search .ic{position:absolute;left:11px;top:11px;color:var(--text3)}.search .input{padding-left:36px}\n.switch{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;cursor:pointer}\n.switch input{position:absolute;inset:0;margin:0;opacity:0;width:1px;height:1px;pointer-events:none}\n.switch__track{width:42px;height:24px;border-radius:99px;background:var(--border2);position:relative;transition:background-color var(--motion);border:1px solid var(--border2)}\n.switch__track::after{content:\"\";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform var(--motion);box-shadow:0 1px 2px rgba(0,0,0,.3)}\n.switch input:checked+.switch__track{background:var(--accent);border-color:var(--accent)}\n.switch input:checked+.switch__track::after{transform:translateX(18px)}\n.switch input:focus-visible+.switch__track{outline:2px solid var(--focus,var(--accent));outline-offset:2px}.switch input:disabled+.switch__track{opacity:.45;cursor:not-allowed}\n.switch__text b{display:block;font-size:13px}.switch__text small{display:block;color:var(--text3);font-size:12px;line-height:1.5}\n.check{display:flex;gap:9px;align-items:flex-start}.check input{width:18px;height:18px;margin-top:2px;accent-color:var(--accent)}\n.seg{display:inline-flex;gap:2px;padding:3px;background:var(--surface3);border:1px solid var(--border);border-radius:var(--r-sm)}\n.seg button{min-height:32px;padding:4px 13px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--text2);font:650 12.5px/1.2 var(--font-sans)}\n.seg button[aria-pressed=true]{background:var(--surface);border-color:var(--border2);color:var(--text);font-weight:800}\n.range{display:grid;gap:4px}.range input{width:100%;accent-color:var(--accent)}\n.range__row{display:flex;justify-content:space-between;font-size:12px;color:var(--text2)}\n\n.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}\n.choice{position:relative;display:grid;gap:4px;align-content:start;padding:14px 15px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);text-align:left;color:var(--text);transition:border-color var(--motion),background-color var(--motion)}\n.choice:hover{border-color:var(--accent)}\n.choice:disabled,.choice[aria-disabled=true]{opacity:.58;cursor:not-allowed;background:var(--surface2)}.choice:disabled:hover,.choice[aria-disabled=true]:hover{border-color:var(--border2)}\n.choice b{font-size:13.5px;padding-right:56px}.choice span{font-size:12.5px;color:var(--text2)}.choice small{font-size:12px;color:var(--text3)}\n.choice.is-on{border-color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice.is-on::after{content:\"선택됨\";position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;background:var(--accent);color:var(--on-accent);font:700 11px/1.7 var(--font-sans)}\n.choice .tag-rec{position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;border:1px solid var(--ok-line);background:var(--ok-soft);color:var(--ok-ink);font:700 11px/1.7 var(--font-sans)}\n.choice.is-on .tag-rec{display:none}\n\n.tabs{display:flex;gap:2px;border-bottom:1px solid var(--border2);overflow-x:auto;margin-bottom:18px;scrollbar-width:none}\n.tab{min-height:42px;padding:9px 15px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:transparent;color:var(--text2);font:650 13px/1.2 var(--font-sans);white-space:nowrap}\n.tab[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent);font-weight:800}\n.tab .count{margin-left:6px;padding:0 7px;border-radius:99px;background:var(--surface3);font-size:11.5px}\n[data-subpanel]{display:none}[data-subpanel].is-active{display:block}\n\n.list{border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:13px 16px;border-top:1px solid var(--border);background:var(--surface);width:100%;text-align:left;border-left:0;border-right:0;border-bottom:0;color:var(--text)}\n.list>.row:first-child{border-top:0}\nbutton.row:hover{background:var(--surface2)}\n.row[aria-current=true],.row.is-on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.row__title{font-weight:650;font-size:13.5px}.row__meta{font-size:12px;color:var(--text3)}\n.row__icon{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--surface3);color:var(--text2)}\n.kv{display:grid;grid-template-columns:minmax(96px,150px) minmax(0,1fr);gap:9px 16px;margin:0;font-size:12.5px}\n.kv dt{color:var(--text3)}.kv dd{margin:0}\n.table{width:100%;border-collapse:collapse;font-size:12.5px}\n.table th{padding:9px 12px;text-align:left;font-size:12px;color:var(--text2);background:var(--surface2);border-bottom:1px solid var(--border2);white-space:nowrap}\n.table td{padding:10px 12px;border-bottom:1px solid var(--border)}\n.table-wrap{overflow:auto;border:1px solid var(--border);border-radius:var(--r-md)}\n.setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 22px;align-items:center;padding:15px 0;border-top:1px solid var(--border)}\n.setting:first-of-type{border-top:0}\n.setting__name{font-weight:700;font-size:13.5px}.setting__desc{font-size:12.5px;color:var(--text2)}\n.argtag{display:inline-block;margin-top:3px;padding:0 7px;border:1px solid var(--border);border-radius:5px;font:11.5px/1.7 var(--font-mono);color:var(--text3);background:var(--surface2)}\n.divider{height:1px;background:var(--border);margin:6px 0}\ndetails.fold{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\ndetails.fold>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;padding:10px 16px;font-weight:650;cursor:pointer;list-style:none}\ndetails.fold>summary::-webkit-details-marker{display:none}\ndetails.fold>summary::after{content:\"\";width:8px;height:8px;border-right:2px solid var(--text3);border-bottom:2px solid var(--text3);transform:rotate(45deg);margin-right:3px;transition:transform var(--motion)}\ndetails.fold[open]>summary::after{transform:rotate(-135deg)}\ndetails.fold[open]>summary{border-bottom:1px solid var(--border)}\ndetails.fold>.fold__body{padding:16px}\n\n/* 단계 표시 */\n.steps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;counter-reset:s}\n.step{position:relative;display:grid;gap:3px;padding:0 12px 0 0;align-content:start}\n.step::before{content:\"\";position:absolute;left:34px;right:6px;top:15px;height:2px;background:var(--border2)}\n.step:last-child::before{display:none}\n.step__no{position:relative;z-index:1;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:800 13px/1 var(--font-sans);background:var(--surface);border:2px solid var(--border2);color:var(--text2);margin-bottom:6px}\n.step b{font-size:13px}.step span{font-size:12px;color:var(--text3);line-height:1.5}\n.step.is-done .step__no{background:var(--ok);border-color:var(--ok);color:#fff}\n.step.is-done::before{background:var(--ok)}\n.step.is-active .step__no{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.step.is-fail .step__no{background:var(--danger);border-color:var(--danger);color:#fff}\n.progress{height:9px;border-radius:99px;background:var(--surface3);overflow:hidden;border:1px solid var(--border)}\n.progress>i{display:block;height:100%;width:var(--v,0%);background:var(--accent);transition:width .3s}\n\n/* ---------- 오버레이 (blur 없음: 명도 낮춤 + 불투명 대화상자) ---------- */\n.overlay{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;padding:20px;background:var(--scrim)}\n.overlay.is-open{display:flex}\n.overlay--right{justify-content:flex-end;align-items:stretch;padding:0}\n.overlay--bottom{align-items:flex-end;padding:0}\n.dialog{width:min(540px,100%);max-height:100%;overflow:auto;padding:24px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-lg);box-shadow:0 20px 50px rgba(0,0,0,.36)}\n.dialog--wide{width:min(860px,100%)}\n.dialog--danger{border-top:4px solid var(--danger)}\n.dialog h2{margin:4px 0 8px;font:800 20px/1.35 var(--font-display);letter-spacing:-.01em}\n.dialog p{margin:0 0 10px;color:var(--text2)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}\n.note{padding:11px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.note--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.note--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.drawer{width:min(560px,100%);height:100%;display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--border2);box-shadow:-14px 0 36px rgba(0,0,0,.3)}\n.drawer__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--border)}\n.drawer__head h2{margin:2px 0 0;font:800 19px/1.3 var(--font-display)}\n.drawer__body{flex:1;overflow:auto;padding:18px 20px}\n.drawer__foot{display:flex;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--border);background:var(--surface2)}\n.sheet{width:min(560px,100%);max-height:88%;overflow:auto;background:var(--surface);border:1px solid var(--border2);border-bottom:0;border-radius:20px 20px 0 0;padding:8px 18px 20px;box-shadow:0 -12px 32px rgba(0,0,0,.28)}\n.sheet::before{content:\"\";display:block;width:42px;height:4px;border-radius:9px;background:var(--border2);margin:6px auto 14px}\n\n.savebar{display:flex;align-items:center;gap:14px;padding:12px 24px;border-top:1px solid var(--border2);background:var(--surface)}\n.savebar__copy{flex:1;min-width:0}.savebar__copy b{display:block;font-size:13px}.savebar__copy span{font-size:12px;color:var(--text3)}\n.savebar.is-dirty{background:var(--warn-soft);border-top-color:var(--warn-line)}\n.savebar.is-dirty b{color:var(--warn-ink)}\n.toasts{position:absolute;right:16px;bottom:16px;z-index:70;display:grid;gap:8px;pointer-events:none}\n.toast{padding:10px 15px;background:#1c212c;color:#fff;border-radius:var(--r-md);font-size:12.5px;box-shadow:0 10px 26px rgba(0,0,0,.32);display:flex;gap:8px;align-items:center}\n\n.tabbar{grid-area:tab;display:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--surface);border-top:1px solid var(--border2)}\n.tabbar button{display:grid;justify-items:center;align-content:center;gap:2px;min-height:58px;padding:6px 2px;border:0;border-top:3px solid transparent;background:transparent;color:var(--text2);font:650 11.5px/1.2 var(--font-sans)}\n.tabbar button[aria-current=page]{color:var(--accent-ink);background:var(--accent-soft);border-top-color:var(--accent);font-weight:800}\n\n/* ---------- 컨테이너 반응형: 좁으면 하단 탭바 ---------- */\n@container app (max-width:900px){\n  .app{grid-template-columns:minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr) auto;grid-template-areas:\"top\" \"main\" \"tab\";border-radius:0}\n  .sidebar{display:none}.tabbar{display:grid}\n  .page-body{padding:20px 18px 26px}\n  .scope{display:none}\n  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g-side,.g-side--a,.g-side--b,.g-side--r{grid-template-columns:minmax(0,1fr)}\n  .toasts{bottom:72px}\n}\n@container app (max-width:640px){\n  .app{box-shadow:none}\n  .g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}\n  .page-title{font-size:23px}\n  .page-body{padding:16px 14px 22px}\n  .topbar{padding:0 12px;gap:8px}\n  .topbar .hide-narrow{display:none}\n  .btn{min-height:44px}.btn--sm{min-height:38px}\n  .banner{grid-template-columns:auto minmax(0,1fr)}.banner>.btn,.banner>.cluster{grid-column:1/-1}\n  .steps{grid-auto-flow:row;gap:12px}\n  .step{grid-template-columns:34px minmax(0,1fr);column-gap:10px;padding:0}.step .step__no{grid-row:span 2;margin:0}\n  .step::before{left:15px;top:34px;bottom:-12px;right:auto;width:2px;height:auto}\n  .setting{grid-template-columns:minmax(0,1fr)}\n  .savebar{padding:12px 14px;flex-wrap:wrap}.savebar .cluster{width:100%}.savebar .btn{flex:1}\n  .overlay{padding:0;align-items:flex-end}.dialog{border-radius:20px 20px 0 0;width:100%;max-height:92%}\n  .kv{grid-template-columns:minmax(0,1fr)}.kv dt{margin-top:6px}\n}\n\n/* 저장하지 않은 변경이 있는 화면 표시 (색에만 의존하지 않도록 ● 기호) */\n.nav-item.is-unsaved .nav-text::after{content:\" ●\";color:var(--warn,#c9822a);font-size:11px}\n.btn.is-unsaved::after{content:\"●\";margin-left:4px;color:var(--warn,#c9822a);font-size:10px}\n.tabbar [data-go].is-unsaved::after{content:\"●\";position:absolute;top:6px;right:calc(50% - 20px);color:var(--warn,#c9822a);font-size:11px}\n.tabbar [data-go]{position:relative}\n\n/* 작업 트레이 · 읽기 전용 선택지 */\n.job-tray{margin-left:8px}.job-tray[hidden]{display:none}\n[data-job-tray].is-busy{border-color:var(--accent);color:var(--accent-ink)}\n[data-job-tray].is-done{border-color:var(--ok,#2f7d4f);color:var(--ok-ink,#1f5c39)}\n.choices[data-readonly] .choice:not(.is-on){opacity:.6;cursor:not-allowed}\n.dialog{display:grid;gap:16px}\n.dialog__head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px 16px}\n.dialog__head h2{margin:4px 0 4px;font-size:var(--fs-title);line-height:1.25}\n.dialog__head p{margin:0;color:var(--text2);font-size:var(--fs-body)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:4px}\n.recapture-list{max-height:min(52vh,460px);overflow:auto}\n.recapture-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 12px;border-top:1px solid var(--border);background:var(--surface)}\n.recapture-row:first-child{border-top:0}\n.recapture-row .pk-row{display:grid;grid-template-columns:22px 48px minmax(0,1fr) auto;gap:10px;align-items:center;width:100%;padding:8px 10px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;text-align:left;min-width:0;transition:background var(--motion),border-color var(--motion)}\n.recapture-row .pk-row:not(:disabled):hover{background:var(--surface2);border-color:var(--border2)}\n.recapture-row .pk-row[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent)}\n.recapture-row .pk-row:disabled{opacity:.72;cursor:not-allowed}\n.recapture-row .pk-check{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:5px;border:1.5px solid var(--border2);background:var(--surface);font-size:12px;font-weight:800;line-height:1;color:var(--text3)}\n.recapture-row .pk-row[aria-pressed=true] .pk-check{background:var(--accent);border-color:var(--accent);color:#fff}\n.recapture-row .pk-turn{justify-self:start;padding:2px 8px;border-radius:6px;background:var(--surface3);font:700 12.5px var(--font-mono);color:var(--accent-ink);white-space:nowrap}\n.recapture-row .pk-label{font-size:13px;color:var(--text);overflow-wrap:anywhere}\n.recapture-row .pk-count{font-size:12px;color:var(--text3);white-space:nowrap}\n.detail-view-status{margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.detail-view-packets{display:grid;gap:12px;max-height:min(55vh,480px);overflow:auto}\n.detail-view .card header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;margin-bottom:10px}\n.detail-view .card pre,.detail-view .source-view pre{margin:0;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-height:360px;overflow:auto}\n.detail-view .source-view{margin-top:10px}\n";
   const HAYAKU_GUI_THEME_CSS = "/* =====================================================================\n   플러그인별 테마 — 같은 컴포넌트, 다른 정체성\n   \"복제해야 하는 것은 색이 아니라 구조\" (모바일 GPU 가이드 §7)\n   본문 텍스트 대비 4.5:1 이상을 목표로 값 선정\n   ===================================================================== */\n\n/* ---- LIBRA · 서고: 상아색 페이지 + 서재 녹색 + 황동 ---- */\n.t-libra{\n  --page-bg:#cfd3cb;\n  --app-bg:#ebe6d8; --main-bg:#ebe6d8; --surface:#fbf8f0; --surface2:#f3eee1; --surface3:#e7e0cd;\n  --border:#d9d0ba; --border2:#bdb298;\n  --text:#27261f; --text2:#55523f; --text3:#6b6752;\n  --accent:#7d5416; --accent-hover:#6a4510; --on-accent:#fff; --accent-soft:#f1e5c9; --accent-ink:#5e3d0b; --accent-line:#c9a766;\n  --ok:#2f6a4a; --ok-soft:#e1efe5; --ok-line:#a9cdb6; --ok-ink:#1f5136;\n  --warn:#946212; --warn-soft:#f7ebcc; --warn-line:#dcc07e; --warn-ink:#6f4a07;\n  --danger:#a23a30; --danger-soft:#f6e1dc; --danger-line:#dfaaa2; --danger-ink:#7f2a21;\n  --top-bg:#fbf8f0; --brand-bg:#2f3f8f; --brand-ink:#fff;\n  --side-bg:#1f3a33; --side-text:#d4e2d9; --side-label:#a9c4b6; --side-hover:#294a41; --side-active-bg:#f3eddc; --side-active-text:#1f3a33; --side-line:#173029; --side-count-bg:#33564b; --side-count-text:#e6f0ea; --side-foot-bg:#193129;\n   --scrim:rgba(14,18,16,.66);\n}\n.t-libra .eyebrow{color:var(--accent)}\n.t-libra .page-title{font-weight:700}\n\n/* ---- HAYAKU · 관제실: 슬레이트 + 청록 + 노선도 ---- */\n.t-hayaku{\n  --page-bg:#cdd5d8;\n  --app-bg:#e9eff1; --main-bg:#e9eff1; --surface:#f8fbfc; --surface2:#eef3f5; --surface3:#dde7ea;\n  --border:#cfdbe0; --border2:#a9bcc4;\n  --text:#14303c; --text2:#43606c; --text3:#5a7480;\n  --accent:#126457; --accent-hover:#0d4f45; --on-accent:#fff; --accent-soft:#d9ece8; --accent-ink:#0d4f45; --accent-line:#8cc3b9;\n  --ok:#17795f; --ok-soft:#dcefe9; --ok-line:#9ccdbf; --ok-ink:#0f5a45;\n  --warn:#9a6a10; --warn-soft:#f6ebc9; --warn-line:#dcc27d; --warn-ink:#6b4905;\n  --danger:#b13a35; --danger-soft:#f8e3e0; --danger-line:#e0aaa5; --danger-ink:#852621;\n  --top-bg:#10212b; --top-text:#eaf1f2; --top-text2:#b7ccd2; --top-line:#2f4651; --top-hover:#1c3340; --brand-bg:#126457; --brand-ink:#fff;\n  --side-bg:#16303c; --side-text:#c3d6dc; --side-label:#9bb7c0; --side-hover:#1f4050; --side-active-bg:#e9eff1; --side-active-text:#10303a; --side-line:#10212b; --side-count-bg:#27505f; --side-count-text:#e1f0f2; --side-foot-bg:#10252f;\n  --scrim:rgba(7,16,22,.68);\n}\n\n/* ---- Flashback · 현상실: 웜 페이퍼 + 차콜 + 벽돌 (현행 구현 유지) ---- */\n.t-flashback{\n  --page-bg:#cfc9bd;\n  --app-bg:#e9e5dd; --main-bg:#e9e5dd; --surface:#faf8f2; --surface2:#f0ece3; --surface3:#e6e0d4;\n  --border:#d6d0c4; --border2:#b6ad9d;\n  --text:#302b28; --text2:#62594f; --text3:#71685d;\n  --accent:#8f4a3e; --accent-hover:#763a30; --on-accent:#fff9f2; --accent-soft:#f1dfd8; --accent-ink:#763a30; --accent-line:#d3a79c;\n  --ok:#287052; --ok-soft:#e0eee4; --ok-line:#a6cdb5; --ok-ink:#1c553e;\n  --warn:#8b601b; --warn-soft:#f4e9d0; --warn-line:#dcc487; --warn-ink:#654410;\n  --danger:#ad3331; --danger-soft:#f9e2df; --danger-line:#e1aaa5; --danger-ink:#82241f;\n  --top-bg:#faf8f2;\n  --brand-bg:#a3530a; --brand-ink:#fff;\n  --side-bg:#e9e5dd; --side-text:#554d44; --side-label:#71685d; --side-hover:#ded8cb; --side-active-bg:#332e2a; --side-active-text:#fff9ee; --side-line:#d6d0c4; --side-count-bg:#d6d0c4; --side-count-text:#4a423a; --side-foot-bg:#f0ece3;\n  --font-display:var(--font-sans);\n  --scrim:rgba(10,8,6,.64);\n}\n.t-flashback .eyebrow{letter-spacing:.17em}\n\n/* ---- GRADIA · 계조: 흑연 + 단계별 색 사다리 ---- */\n.t-gradia{\n  --page-bg:#0a0c11;\n  --app-bg:#0f1219; --main-bg:#0f1219; --surface:#161b26; --surface2:#1c2331; --surface3:#252e41;\n  --border:#2a3446; --border2:#3b475e;\n  --text:#edf0f7; --text2:#b0bace; --text3:#8995ad;\n  --accent:#5568e8; --accent-hover:#6b7cf0; --on-accent:#fff; --accent-soft:#222a52; --accent-ink:#c9d1ff; --accent-line:#4a5bd0;\n  --ok:#3fb27f; --ok-soft:#14352a; --ok-line:#256b4f; --ok-ink:#8fe0bb;\n  --warn:#d9a441; --warn-soft:#3a2d12; --warn-line:#7a5d1f; --warn-ink:#f2cd80;\n  --danger:#e0566b; --danger-soft:#3b1a22; --danger-line:#7d3342; --danger-ink:#f6a3b0;\n  --top-bg:#0b0d13; --top-line:#232c3c; --brand-bg:#6b3fa0; --brand-ink:#fff;\n  --side-bg:#0b0d13; --side-text:#aab5cb; --side-label:#7f8ba3; --side-hover:#171d2a; --side-active-bg:#252e41; --side-active-text:#ffffff; --side-line:#1d2432; --side-count-bg:#252e41; --side-count-text:#c8d0e4; --side-foot-bg:#121722;\n  --stage1:#6aa6ff; --stage2:#8f8cff; --stage3:#c48cff; --stage4:#ff8db4; --stage5:#ffc063;\n  --scrim:rgba(2,4,8,.76);\n  color-scheme:dark;\n}\n.t-gradia .input,.t-gradia .select,.t-gradia .textarea{--input-bg:#0c0f16}\n.t-gradia .banner--ok .banner__icon,.t-gradia .banner--warn .banner__icon,.t-gradia .banner--danger .banner__icon{color:#0b0d13}\n\n/* ---- LIA · 포켓: 연보라 + 화이트 (모바일 우선) ---- */\n.t-lia{\n  --page-bg:#e6e3ec;\n  --app-bg:#f8f7fa; --main-bg:#f8f7fa; --surface:#ffffff; --surface2:#f3eef8; --surface3:#ece5f4;\n  --border:#ebe6f0; --border2:#cfc4dc;\n  --text:#292731; --text2:#554b62; --text3:#6f6580;\n  --accent:#7352a3; --accent-hover:#5f4189; --on-accent:#fff; --accent-soft:#eee5f7; --accent-ink:#5a3d85; --accent-line:#c2a9dc;\n  --ok:#3d7258; --ok-soft:#e2f0e8; --ok-line:#a9cfba; --ok-ink:#2b5640;\n  --warn:#8a5f17; --warn-soft:#f8ecd3; --warn-line:#dfc588; --warn-ink:#654309;\n  --danger:#ab3453; --danger-soft:#fbe4ea; --danger-line:#e6aebe; --danger-ink:#802039;\n  --top-bg:#f8f7fa; --top-line:transparent; --brand-bg:#a3365a; --brand-ink:#fff;\n  --side-bg:#fff; --side-text:#554b62; --side-hover:#f3eef8; --side-active-bg:#eee5f7; --side-active-text:#5a3d85; --side-line:#ebe6f0; --side-count-bg:#ece5f4; --side-count-text:#5a3d85;\n  --scrim:rgba(38,26,56,.56);\n  --r-sm:12px; --r-md:18px; --r-lg:26px;\n}\n.t-lia .page-title{font-size:25px;letter-spacing:-.04em}\n\n/* ---- RE:TRACE · 인계소: 네이비 + 신호 앰버 ---- */\n.t-retrace{\n  --page-bg:#c9d0dc;\n  --app-bg:#e8ecf3; --main-bg:#e8ecf3; --surface:#fbfcfe; --surface2:#f0f3f8; --surface3:#dfe5ef;\n  --border:#d3dae6; --border2:#a9b5c9;\n  --text:#18202f; --text2:#46526a; --text3:#5c6881;\n  --accent:#2a55c4; --accent-hover:#1f43a3; --on-accent:#fff; --accent-soft:#dfe8fb; --accent-ink:#1c3f9a; --accent-line:#9cb4ee;\n  --ok:#1f7a55; --ok-soft:#dff0e8; --ok-line:#9fceb7; --ok-ink:#145a3e;\n  --warn:#96600a; --warn-soft:#fbeccb; --warn-line:#e1c27a; --warn-ink:#6a4204;\n  --danger:#b3342f; --danger-soft:#f9e1de; --danger-line:#e3a9a4; --danger-ink:#85221e;\n  --top-bg:#18253f; --top-text:#eaf0fb; --top-text2:#b5c3df; --top-line:#32456b; --top-hover:#233559; --brand-bg:#3e5566; --brand-ink:#fff;\n  --side-bg:#1d2b48; --side-text:#c1cde4; --side-label:#97a8c9; --side-hover:#283a5e; --side-active-bg:#e8ecf3; --side-active-text:#18253f; --side-line:#18253f; --side-count-bg:#33476d; --side-count-text:#e3eaf7; --side-foot-bg:#172339;\n  --scrim:rgba(8,12,22,.7);\n}\n";
   const HAYAKU_GUI_COMPONENT_CSS = "\n/* HAYAKU 전용: 관제실 / 노선도 컨셉 */\n.route{overflow-x:auto;padding:6px 4px 12px}\n.route__track{display:flex;min-width:max-content}\n.stop{position:relative;flex:1 0 82px;width:82px;display:grid;justify-items:center;gap:4px;padding:6px 4px;border:0;background:transparent;color:var(--text);border-radius:var(--r-sm)}\n.stop:hover{background:var(--surface3)}\n.stop::before{content:\"\";position:absolute;top:34px;left:-50%;width:100%;height:4px;background:var(--ok)}\n.stop:first-child::before{display:none}\n.stop b{font:700 12px var(--font-mono)}\n.stop i{position:relative;z-index:1;width:20px;height:20px;border-radius:50%;border:4px solid var(--ok);background:var(--surface)}\n.stop small{font-size:11.5px;color:var(--text2)}\n.stop--miss::before{background:repeating-linear-gradient(90deg,var(--warn) 0 7px,transparent 7px 13px)}\n.stop--miss i{border:3px dashed var(--warn);background:var(--warn-soft)}\n.stop--wait i{border-color:var(--warn);border-radius:4px;transform:rotate(45deg)}\n.stop--fail i{border-color:var(--danger);border-radius:3px;background:var(--danger-soft)}\n.stop--fail::before{background:var(--danger)}\n.stop--skip i{border-color:var(--border2);background:var(--surface3)}.stop--skip::before{background:var(--border2)}\n.stop.is-now b::before{content:\"▼ \";color:var(--accent)}\n.legend{display:flex;flex-wrap:wrap;gap:6px 18px;padding-top:12px;border-top:1px solid var(--border);font-size:12px;color:var(--text2)}\n.legend span{display:inline-flex;align-items:center;gap:6px}\n.legend i{width:11px;height:11px;border-radius:50%;border:3px solid var(--ok);display:inline-block}\n.legend .m{border:2px dashed var(--warn)}.legend .w{border-color:var(--warn);border-radius:2px;transform:rotate(45deg)}.legend .f{border-color:var(--danger);border-radius:2px}.legend .s{border-color:var(--border2)}\n.metric-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}\n.dash{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:14px}\n.rec{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center;padding:11px 0;border-top:1px solid var(--border)}\n.rec:first-child{border-top:0}\n.rec .score{font:700 12px var(--font-mono);padding:3px 8px;border-radius:5px;background:var(--accent-soft);color:var(--accent-ink)}\n.rec p{margin:0;font-size:12.5px;color:var(--text2)}\n.pk-layout{display:grid;grid-template-columns:minmax(280px,.9fr) minmax(0,1.4fr);gap:14px;align-items:start}\n.pk-list{max-height:520px;overflow:auto}\n.pk-row{display:grid;grid-template-columns:54px minmax(0,1fr) auto;gap:10px;align-items:center;padding:12px 14px;border:0;border-top:1px solid var(--border);background:var(--surface);width:100%;text-align:left;color:var(--text)}\n.pk-row:first-child{border-top:0}.pk-row:hover{background:var(--surface2)}\n.pk-row.is-on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.pk-row b{font:700 13px var(--font-mono);color:var(--accent-ink)}\n.pk-row strong{display:block;font-size:13px}.pk-row small{color:var(--text3);font-size:12px}\n.axes{display:grid;grid-template-columns:1fr 1fr;gap:10px}\n.axis{padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2)}\n.axis h4{margin:0 0 6px;font-size:12.5px;color:var(--accent-ink)}.axis p{margin:0;font-size:12.5px;color:var(--text2)}\npre.json{margin:0;padding:14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:12px;line-height:1.6;overflow:auto;max-height:220px;white-space:pre-wrap}\n.cost{display:flex;gap:10px;align-items:flex-start}\n.mt-summary{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 12px}\n.mt-chip{display:inline-flex;align-items:baseline;gap:6px;padding:6px 12px;border:1px solid var(--border);border-radius:999px;background:var(--surface2);font-size:12.5px;color:var(--text2)}\n.mt-chip b{font:700 14px var(--font-mono);color:var(--text)}\n.mt-chip--accent{border-color:var(--accent);background:var(--accent-soft);color:var(--accent-ink);font-weight:700}\n.mt-toolbar{display:flex;flex-wrap:wrap;gap:8px;padding:10px 0;margin-bottom:12px;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}\n.mt-list{display:grid;border:1px solid var(--border2);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.mt-row{display:grid;grid-template-columns:20px 52px minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px 14px;border-top:1px solid var(--border);cursor:pointer;min-width:0}\n.mt-row:first-child{border-top:0}.mt-row:hover{background:var(--surface2)}\n.mt-row input{width:17px;height:17px;margin:0;accent-color:var(--accent)}\n.mt-row:has(input:checked){background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.mt-row:has(input:disabled){cursor:default}\n.mt-turn{justify-self:start;padding:2px 8px;border-radius:6px;background:var(--surface3);font:700 13px var(--font-mono);color:var(--accent-ink);white-space:nowrap}\n.mt-text{display:grid;gap:2px;min-width:0}\n.mt-label{font-size:13.5px;font-weight:650;color:var(--text);overflow-wrap:anywhere;word-break:keep-all}\n.mt-why{font-size:12px;color:var(--text3);overflow-wrap:anywhere;word-break:keep-all}\n.mt-tag{padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:700;white-space:nowrap;border:1px solid var(--border2);color:var(--text2);background:var(--surface2)}\n.mt-row[data-state=ready] .mt-tag{border-color:var(--ok-line,var(--ok));color:var(--ok-ink);background:var(--ok-soft)}\n.mt-row[data-state=held] .mt-tag{border-color:var(--warn-line,var(--warn));color:var(--warn-ink);background:var(--warn-soft)}\n@container app (max-width:520px){.mt-row{grid-template-columns:20px 44px minmax(0,1fr)}.mt-tag{grid-column:3;justify-self:start}}\n.st-layout{display:grid;grid-template-columns:200px minmax(0,1fr);gap:20px;align-items:start}\n.st-nav{display:grid;gap:3px;position:sticky;top:0}\n.st-nav button{text-align:left;padding:10px 12px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--text)}\n.st-nav b{display:block;font-size:13.5px}.st-nav small{color:var(--text3);font-size:12px}\n.st-nav button[aria-selected=true]{background:var(--surface);border-color:var(--border2);box-shadow:inset 3px 0 0 var(--accent)}\n.lvl{display:inline-flex;margin-left:6px;padding:0 7px;border-radius:99px;font:650 11px/1.7 var(--font-sans);background:var(--surface3);color:var(--text2)}\nhtml[data-scenario=ok] [data-scenario-show]:not([data-scenario-show~=ok]),html[data-scenario=warn] [data-scenario-show]:not([data-scenario-show~=warn]),html[data-scenario=fail] [data-scenario-show]:not([data-scenario-show~=fail]),html:not([data-scenario]) [data-scenario-show]:not([data-scenario-show~=ok]){display:none!important}\n.pk-list.is-world{border-left:3px solid var(--accent);border-radius:0 var(--r-md) var(--r-md) 0;padding-left:6px}\n.pk-list.is-world .pk-row{position:relative}.pk-list.is-world .pk-row::before{content:\"\";position:absolute;left:-14px;top:50%;width:11px;height:11px;margin-top:-6px;border-radius:50%;background:var(--surface);border:3px solid var(--accent)}\n.fail-box{display:none}\nhtml[data-scenario=fail] .fail-box{display:block}\n.cost-table{display:grid;grid-template-columns:minmax(110px,160px) minmax(0,1fr);gap:6px 14px;margin:0;font-size:12.5px}.cost-table dt{color:var(--text3)}.cost-table dd{margin:0}\n.res-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:9px 12px;border-top:1px solid var(--border);font-size:12.5px}.res-row:first-child{border-top:0}.res-row small{grid-column:1;color:var(--text3)}\n.fd-grid{display:grid;grid-template-columns:minmax(240px,.7fr) minmax(0,1.6fr);gap:14px}\n.cmp{display:grid;grid-template-columns:1fr 1fr;gap:10px}.cmp>div{padding:10px 12px;border:1px solid var(--border2);border-radius:10px;background:var(--surface2);font-size:12.5px}.cmp b{display:block;font-size:12px;color:var(--text3);margin-bottom:3px}\n.cmp ins{background:var(--ok-soft);color:var(--ok-ink);text-decoration:none;padding:0 3px;border-radius:3px}.cmp del{background:var(--danger-soft);color:var(--danger-ink);padding:0 3px;border-radius:3px}\n.btn[disabled]+.why{display:block}.why{display:none;font-size:12px;color:var(--danger-ink);margin-top:4px}\n.why.on{display:block}\n@container app (max-width:900px){.fd-grid,.cmp{grid-template-columns:1fr}}\n@container app (max-width:640px){.cost-table{grid-template-columns:1fr}}\n@container app (max-width:900px){\n  .metric-row{grid-template-columns:repeat(2,1fr)}.dash,.pk-layout,.axes{grid-template-columns:1fr}\n  .st-layout{grid-template-columns:1fr}.st-nav{grid-auto-flow:column;grid-auto-columns:max-content;overflow:auto;position:static}.st-nav small{display:none}\n  .pk-list{max-height:260px}\n}\n";
   // Settings easy/full view (outside the approved mockup stylesheet).
@@ -65525,10 +67316,6 @@ function mountMemorySuiteReanalysisReview(container,config) {
     if (hayakuAttentionPageHidden()) {
       HayakuAttention.hiddenSkips += 1;
       HayakuAttention.quietChecks = 0;
-      if (!HayakuAttention.visibilityHandler && !Memory.unloaded) {
-        HayakuAttention.pollTimer = setTimeout(() => void pollHayakuAttention(), HAYAKU_ATTENTION_IDLE_POLL_MS);
-        HayakuAttention.pollTimer?.unref?.();
-      }
       return;
     }
     const disabled = Memory.settings?.enabled === false;
@@ -65543,19 +67330,12 @@ function mountMemorySuiteReanalysisReview(container,config) {
           if (indexes !== HayakuAttention.lastIndexes) {
             HayakuAttention.lastIndexes = indexes;
             HayakuAttention.quietChecks = 0;
-            scheduleHayakuAttentionRefresh('chat_switch', 500);
+            scheduleHayakuAttentionRefresh('chat_switch', 250);
           } else {
             HayakuAttention.quietChecks += 1;
           }
         }
       } catch (_) {}
-    }
-    if (!Memory.unloaded) {
-      const delayMs = disabled || HayakuAttention.quietChecks >= HAYAKU_ATTENTION_IDLE_AFTER_QUIET_CHECKS
-        ? HAYAKU_ATTENTION_IDLE_POLL_MS
-        : HAYAKU_ATTENTION_POLL_MS;
-      HayakuAttention.pollTimer = setTimeout(() => void pollHayakuAttention(), delayMs);
-      HayakuAttention.pollTimer?.unref?.();
     }
   };
   const startHayakuAttention = () => {
@@ -65882,6 +67662,27 @@ function mountMemorySuiteReanalysisReview(container,config) {
         repairOwner: 'hayaku'
       },
       settings: () => clone(Memory.settings, {}),
+      getChatSettingsOverride: async (scopeKey = '') => {
+        const target = hayakuNormalizeScopeKeyString(scopeKey) || (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        return clone(await loadChatSettingsOverride(target), {});
+      },
+      saveChatSettingsOverride: async (scopeKey = '', patch = {}) => {
+        const hasExplicitScope = typeof scopeKey === 'string' && scopeKey.trim().length > 0;
+        const target = hasExplicitScope ? hayakuNormalizeScopeKeyString(scopeKey) : (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        const actualPatch = typeof scopeKey === 'object' && scopeKey !== null ? scopeKey : patch;
+        return clone(await saveChatSettingsOverride(target, actualPatch), {});
+      },
+      clearChatSettingsOverride: async (scopeKey = '') => {
+        const target = hayakuNormalizeScopeKeyString(scopeKey) || (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        return await clearChatSettingsOverride(target);
+      },
+      getEffectiveSettings: async (scopeKey = '') => {
+        const target = hayakuNormalizeScopeKeyString(scopeKey) || (await RisuCompat.currentChatScope().catch(() => null))?.key || '';
+        return clone(await loadEffectiveSettings(target), {});
+      },
+      debugComputeStoryClock: (packets = [], options = {}) => clone(computeHayakuStoryClock(packets, options), null),
+      debugReadLibraStoryClockViaIpc: (scope = null, options = {}) => readLibraStoryClockViaIpc(scope, options),
+      debugPruneInactiveWorldlineNodes: (worldline, records = [], maxInactive) => clone(pruneInactiveWorldlineNodes(worldline, records, maxInactive), null),
       settingsControl: {
         schema: () => clone(HAYAKU_GUI_SETTING_SPECS, []),
         current: async () => clone(normalizeViewerSettingsInput(viewerSettingsValues(await loadSettings(true))), {}),
@@ -65906,6 +67707,8 @@ function mountMemorySuiteReanalysisReview(container,config) {
       },
       runtime: () => clone(hayakuRuntimeSnapshot(), {}),
       currentTurn: messages => clone(resolveHayakuCurrentTurn(messages), {}),
+      syncNow: (options = {}) => runHayakuAutoSync(null, 'manual_api', options),
+      syncStatus: () => clone(Memory.syncStatus || {}, {}),
       showUi: showLedgerViewer,
       closeUi: closeLedgerViewer,
       refreshUi: refreshLedgerViewer,
@@ -66249,7 +68052,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         writeRecoveryVaultDirect,
         recoveryVaultStorageFingerprint,
         recoveryDebtRepairTarget,
-        admitHayakuPacketRecords, admitRegularPacket, historyPacketDiagnosticsFromBody, assertHayakuSourceScope, hayakuRecoveryBlocked, loadStorageLedger, getHayakuSourceInput, listHayakuReanalysisRanges, runHayakuSelectedReanalysis, viewerContinuityModel,
+        admitHayakuPacketRecords, admitRegularPacket, historyPacketDiagnosticsFromBody, assertHayakuSourceScope, hayakuRecoveryBlocked, loadStorageLedger, getHayakuSourceInput, listHayakuReanalysisRanges, runHayakuSelectedReanalysis, viewerContinuityModel, viewerAuditCopyVisibility, viewerRecordOrigin,
         recoveryCoverageProjection, exactHayakuTurnCoverage, stripIllustrationOnlyCarriers, canonicalHistoryTextLegacy, viewerRecordOriginBadge, viewerRecordPartialApply, conservativeJsonSyntaxRepair,
         reconcileRecoveryVaultWorldlineLifecycleDirect,
         inspectRecoveryDebtsForNativeRepair,
@@ -66271,6 +68074,15 @@ function mountMemorySuiteReanalysisReview(container,config) {
         nativePacketNormalizationLosses,
         normalizeColdStartBatchTurns,
         buildNativeColdStartBatches,
+        compactNativeWireContext,
+        nativeAnalysisUserPrompt,
+        nativeColdStartBatchUserPrompt,
+        resolveHayakuLlmMode,
+        syncLiveChatHayaku,
+        runHayakuAutoSync,
+        probeHayakuChatSwitch,
+        hayakuRecordSortKey,
+        compareHayakuRecords,
         executeNativeColdStartBatchAttempt,
         executeNativeAnalysisAttempt,
         repairCurrentPacketInsideAfterRequest,
@@ -66652,7 +68464,16 @@ function mountMemorySuiteReanalysisReview(container,config) {
         packetCoverageAuditQuerySignal,
         selectPacketCoverageFallbackRows,
         createRequestRetrievalCache,
-        requestRetrievalCacheSnapshot
+        requestRetrievalCacheSnapshot,
+        evalLightCbs,
+        runEditProcessRegexScripts,
+        collectEditProcessScripts,
+        preprocessHayakuProjectionText,
+        runCoalescedAutoCatchup,
+        autoCatchupState: Memory.autoCatchupState,
+        setModelReqLease: until => { Memory.modelReqActiveUntil = Number(until || 0) || 0; },
+        mergeConcurrentLedgerCas,
+        computeHayakuLedgerDigest
       }
     };
     Memory.exposedApi = exposedApi;
@@ -66703,40 +68524,42 @@ function mountMemorySuiteReanalysisReview(container,config) {
         try { await persistHayakuRetraceCompatibilityBeacon(false); } catch (_) {}
         debugError('install:bridge_ipc_failed', error);
       }
-      try {
-        // RE:TRACE may already have created the target chat before this HAYAKU
-        // build was installed. A valid immutable marker is sufficient for the owner
-        // to complete its own durable archive link without asking the user to
-        // recreate the target session.
-        const handoffScope = await RisuCompat.currentChatScope();
-        if (handoffScope?.bridgeHandoffValid === true) {
-          const computedSourceScopeKey = handoffScope.bridgeHandoffSourceChatId && handoffScope.characterId
-            ? `chat_${stableHash64(`${handoffScope.characterId}\n${handoffScope.bridgeHandoffSourceChatId}`)}`
-            : '';
-          const sourceScopeKey = compact(handoffScope.bridgeHandoffSourceScopeKey || computedSourceScopeKey, 196);
-          const handoffOptions = {
-            targetChatId: compact(handoffScope.chatId || '', 160),
-            transferId: compact(handoffScope.bridgeHandoffTransferId || '', 160),
-            sourceScopeKey
-          };
-          const markerExpectedRecords = Math.max(0, Number(handoffScope.bridgeHandoffExpectedRecords || 0) || 0);
-          if (markerExpectedRecords > 0) handoffOptions.expectedRecords = markerExpectedRecords;
-          const sessionAdoption = await adoptBridgeSessionHandoff(handoffOptions);
-          if (sessionAdoption?.verified === true && sessionAdoption?.durable === true) {
-            debugLog('install:bridge_session_handoff_adopted', sessionAdoption);
-          } else {
-            debugError('install:bridge_session_handoff_adoption_pending', new Error(sessionAdoption?.reason || 'session_handoff_adoption_pending'));
+      const deferredBootTimer = setTimeout(() => {
+        if (Memory.unloaded || !ownsRuntime()) return;
+        Promise.resolve().then(async () => {
+          try {
+            const handoffScope = await RisuCompat.currentChatScope();
+            if (handoffScope?.bridgeHandoffValid === true) {
+              const computedSourceScopeKey = handoffScope.bridgeHandoffSourceChatId && handoffScope.characterId
+                ? `chat_${stableHash64(`${handoffScope.characterId}\n${handoffScope.bridgeHandoffSourceChatId}`)}`
+                : '';
+              const sourceScopeKey = compact(handoffScope.bridgeHandoffSourceScopeKey || computedSourceScopeKey, 196);
+              const handoffOptions = {
+                targetChatId: compact(handoffScope.chatId || '', 160),
+                transferId: compact(handoffScope.bridgeHandoffTransferId || '', 160),
+                sourceScopeKey
+              };
+              const markerExpectedRecords = Math.max(0, Number(handoffScope.bridgeHandoffExpectedRecords || 0) || 0);
+              if (markerExpectedRecords > 0) handoffOptions.expectedRecords = markerExpectedRecords;
+              const sessionAdoption = await adoptBridgeSessionHandoff(handoffOptions);
+              if (sessionAdoption?.verified === true && sessionAdoption?.durable === true) {
+                debugLog('install:bridge_session_handoff_adopted', sessionAdoption);
+              } else {
+                debugError('install:bridge_session_handoff_adoption_pending', new Error(sessionAdoption?.reason || 'session_handoff_adoption_pending'));
+              }
+            }
+          } catch (error) {
+            debugError('install:bridge_session_handoff_adoption_failed', error);
           }
-        }
-      } catch (error) {
-        debugError('install:bridge_session_handoff_adoption_failed', error);
-      }
-      try {
-        const unboundRepair = await repairCurrentSelectedUnboundLedger();
-        if (unboundRepair.repaired > 0) debugLog('install:unbound_identity_repaired', unboundRepair);
-      } catch (error) {
-        debugError('install:unbound_identity_repair_failed', error);
-      }
+          try {
+            const unboundRepair = await repairCurrentSelectedUnboundLedger();
+            if (unboundRepair.repaired > 0) debugLog('install:unbound_identity_repaired', unboundRepair);
+          } catch (error) {
+            debugError('install:unbound_identity_repair_failed', error);
+          }
+        }).catch(() => {});
+      }, 0);
+      try { deferredBootTimer?.unref?.(); } catch (_) {}
       const registered = await RisuCompat.addBeforeRequest(handleBeforeRequest);
       if (!registered) {
         console.warn(`[HAYAKU] beforeRequest participation disabled: ${Memory.replacer.registerError || 'registration_failed'}`);
@@ -66767,7 +68590,11 @@ function mountMemorySuiteReanalysisReview(container,config) {
         console.warn(`[HAYAKU] committed chat-output listener unavailable; selecting a legacy capture backend: ${Memory.chatOutputListener.registerError || 'registration_failed'}`);
       }
       const afterRequestRegistered = await RisuCompat.addAfterRequest(async (content, requestType) => {
-        if(text(requestType||'model').trim().toLowerCase()==='model')hayakuInputRequestActive=false;
+        const reqKind = text(requestType || 'model').trim().toLowerCase();
+        if (reqKind === 'model' || reqKind === 'main') {
+          hayakuInputRequestActive = false;
+          Memory.modelReqActiveUntil = 0;
+        }
         const isOocTurn = (Memory.lastOocRequest?.active === true && (now() - Number(Memory.lastOocRequest?.at || 0)) <= 120000) || isOocResponseContent(content);
         if (isOocTurn) {
           Memory.lastOocRequest = null;
@@ -66778,33 +68605,19 @@ function mountMemorySuiteReanalysisReview(container,config) {
           debugLog('afterRequest:source_input_deferred', { reason: hayakuSourceInputReadyError });
           return scrubHayakuRuntimeInstructionEchoForReturn(content, 'afterRequest');
         }
-        if (Memory.captureBackend === HAYAKU_CAPTURE_BACKENDS.CHAT_OUTPUT_V3
-          && text(requestType || 'model').trim().toLowerCase() === 'model') {
-          Memory.captureBackendHealthPending = {
-            schema: 'hayaku.capture_backend_health.v1',
-            at: now(),
-            requestType: text(requestType || 'model'),
-            observedRunsAtAfter: Number(Memory.captureBackendObservedRuns || 0)
-          };
-          // Listeners run sequentially in the host; a starved listener must not
-          // leave this turn uncaptured until the next request's health check.
-          const pendingHealth = Memory.captureBackendHealthPending;
-          setTimeout(() => {
-            if (Memory.unloaded || Memory.captureBackendHealthPending !== pendingHealth) return;
-            if (Memory.captureBackendObservedRuns > Number(pendingHealth.observedRunsAtAfter || 0)) { Memory.captureBackendHealthPending = null; return; }
-            Memory.captureBackendHealthChecks += 1;
-            failoverSilentChatOutputBackend(clone(pendingHealth, {})).catch(() => false);
-          }, 30000);
-        }
-        const repairedContent = concealBarePacketMarkers(await repairCurrentPacketInsideAfterRequest(content, requestType));
-        if (Memory.captureBackend !== HAYAKU_CAPTURE_BACKENDS.AFTER_REQUEST_RECONCILE) {
-          return scrubHayakuRuntimeInstructionEchoForReturn(repairedContent, 'afterRequest');
-        }
         Memory.captureBackendObservedRuns += 1;
         Memory.captureBackendLastEventAt = now();
-        const captured = await captureHayakuOutput(repairedContent, 'afterRequest', requestType);
-        try { await markFinalizedBindingOutputObserved(captured); } catch (_e) { try { globalThis.__librarianDiag && globalThis.__librarianDiag('hayaku', 'capture.finalized.binding.mark', _e); } catch (__) {} }
-        return scrubHayakuRuntimeInstructionEchoForReturn(captured, 'afterRequest');
+        // The in-band repair writes the missing current packet into this response with its
+        // request lineage (one bounded Other AX call). The pull sync only backs it up; it
+        // starts after the repair so both never analyze the same turn at once.
+        const concealed = concealBarePacketMarkers(await repairCurrentPacketInsideAfterRequest(content, requestType, { deferOtherAxCanonical: true }));
+        Promise.resolve().then(() => runHayakuAutoSync(null, 'after_request')).catch(() => {});
+        if (Memory.captureBackend === HAYAKU_CAPTURE_BACKENDS.AFTER_REQUEST_RECONCILE) {
+          const captured = await captureHayakuOutput(concealed, 'afterRequest', requestType);
+          try { await markFinalizedBindingOutputObserved(captured); } catch (_e) { try { globalThis.__librarianDiag && globalThis.__librarianDiag('hayaku', 'capture.finalized.binding.mark', _e); } catch (__) {} }
+          return scrubHayakuRuntimeInstructionEchoForReturn(captured, 'afterRequest');
+        }
+        return scrubHayakuRuntimeInstructionEchoForReturn(concealed, 'afterRequest');
       });
       if (!afterRequestRegistered) {
         Memory.captureBackendFallbackReason += `${Memory.captureBackendFallbackReason ? ';' : ''}afterRequest_registration_failed:${Memory.afterRequest.registerError || 'unavailable'}`;
@@ -66854,15 +68667,14 @@ function mountMemorySuiteReanalysisReview(container,config) {
         backend: Memory.captureBackend, registered: Memory.captureBackendRegistered,
         fallbackReason: Memory.captureBackendFallbackReason, chatOutputRegistered, afterRequestRegistered, outputRegistered
       });
-      if (Memory.settings.displayScrubber === true) {
-        const displayRegistered = await RisuCompat.addDisplayHandler(stripHayakuDisplayArtifacts);
-        if (!displayRegistered) {
-          console.warn(`[HAYAKU] display packet scrubber unavailable: ${Memory.displayHandler.registerError || 'registration_failed'}`);
-        }
-      } else {
-        Memory.displayHandler.registered = false;
-        Memory.displayHandler.registerError = 'disabled_by_setting';
+      const displayRegistered = await RisuCompat.addDisplayHandler(value => {
+        probeHayakuChatSwitch();
+        return Memory.settings?.displayScrubber === true ? stripHayakuDisplayArtifacts(value) : value;
+      });
+      if (!displayRegistered) {
+        console.warn(`[HAYAKU] display handler unavailable: ${Memory.displayHandler.registerError || 'registration_failed'}`);
       }
+      await RisuCompat.addProcessHandler(content => (Memory.settings?.enabled !== false && typeof content === 'string') ? stripHayakuDisplayArtifacts(content) : content);
       await RisuCompat.onUnload(async () => {
         try { hayakuStorageTransitionUnsubscribe?.(); } catch (_) {}
         hayakuStorageTransitionUnsubscribe = null;
@@ -66904,8 +68716,19 @@ function mountMemorySuiteReanalysisReview(container,config) {
         Memory.captureBackendRegistered = false;
         Memory.packetScanCache.clear();
         Memory.projectionCache.clear();
+        Memory.scopeLedgerCache?.clear?.();
+        Memory.autoSyncInFlight?.clear?.();
+        Memory.pendingAutoSync?.clear?.();
+        Memory.autoSyncPromises?.clear?.();
+        Memory.autoSyncBackoff?.clear?.();
+        Memory.syncStatus = {};
+        Memory.lastObservedChatIdx = '';
+        Memory.lastChatIdxProbeAt = 0;
+        Memory.chatIdxProbeInFlight = false;
         Memory.recoveryVaultCache.clear();
         Memory.copiedChatSourceCache.clear();
+        Memory.chatSettingsOverrides.clear();
+        Memory.writtenLedgerChunkHashes.clear();
         HayakuArchiveBodyCache.clear();
         HayakuHydratedArchiveCache.clear();
         Memory.compatRequestDeadlines.clear();
@@ -66919,6 +68742,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
         await RisuCompat.removeOutputHandler();
         await RisuCompat.removeChatOutputListener();
         await RisuCompat.removeDisplayHandler();
+        await RisuCompat.removeProcessHandler();
         try { await closeLedgerViewer(); } catch (_) {}
         try { await MemorySuiteStorageBridge.dispose?.(); } catch (_) {}
         if (Memory.ledgerViewer.root?.remove) {

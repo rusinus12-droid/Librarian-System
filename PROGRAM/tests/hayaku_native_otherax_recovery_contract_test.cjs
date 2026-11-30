@@ -62,7 +62,7 @@ const nativeTransport = section(hayaku, 'const runNativeOtherAx = async (message
 requireText(hayaku, "add(API, 'captured_startup_api');", 'startup API retention');
 requireText(hayaku, "for (const alias of RISU_API_ALIASES) push(globalThis[alias]);", 'OFF THE SCREEN API alias parity');
 requireText(nativeTransport, 'api.runLLMModel({', 'official LLM requester');
-requireText(nativeTransport, "mode: 'otherAx'", 'Other Ax mode');
+requireText(nativeTransport, "mode: resolvedMode", 'Configurable auxiliary LLM mode');
 requireText(nativeTransport, 'allowPlugins', 'plugin-provider setting reaches the host call');
 requireText(nativeTransport, 'enqueueNativeOtherAxCall', 'serialized physical-call queue');
 requireText(hayaku, "readArg('risuai_aux_allow_plugins', '')", 'shared auxiliary plugin-model argument');

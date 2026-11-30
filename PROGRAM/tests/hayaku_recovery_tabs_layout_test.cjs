@@ -259,7 +259,7 @@ test('HAYAKU removes the 8 always-on internal toggles from Settings UI and marks
   const specsBlock = source.slice(specsStart, wireStart);
 
   assert.match(settingsMarkup, /data-hayaku-settings-section-button="pick"><b>기억 선택<\/b><small>회상 기준 · 문맥 \(6\+5\)<\/small>/);
-  assert.match(settingsMarkup, /data-hayaku-settings-section-button="safe"><b>복구 · 안전<\/b><small>누락 · Cold Start \(7\)<\/small>/);
+  assert.match(settingsMarkup, /data-hayaku-settings-section-button="safe"><b>복구 · 안전<\/b><small>누락 · Cold Start \(11\)<\/small>/);
 
   const retiredKeys = [
     'hayaku_adaptive_context_window',

@@ -302,23 +302,81 @@ test('6. Mode B budget freedom, wrapper placement, curly-quote grounding, and ed
     }));
 
     const afterText = await h.callAfterRequest(`<Answer>${assistantText}</Answer>`, 'model');
-    assert.match(afterText, /HAYAKU_STATE_PACKET_START[\s\S]*<\/Answer>\s*$/, 'Mode B inserts packet inside </Answer> wrapper');
+    assert.equal(afterText, `<Answer>${assistantText}</Answer>`, 'Mode B (otherAX) returns immediately without mutating response text');
 
-    // Simulate downstream editOutput regex stripping all HTML comments before chat commit
-    const strippedByEditOutput = `<Answer>${assistantText}</Answer>`;
-    rows.push(assistant('modeb-a1', strippedByEditOutput));
+    rows.push(assistant('modeb-a1', afterText));
     h.setMessages(rows);
-    await t.processRisuChatOutputEvent({ char: h.character, chat: h.chat, characterIndex: 0, chatIndex: 0, messageIndex: 1 });
+    await t.processRisuChatOutputEvent({ char: h.character, chat: h.chat, characterIndex: 0, chatIndex: 0, messageIndex: 1 }, { awaitSync: true });
 
     let rescued = null;
     for (const started = Date.now(); !rescued && Date.now() - started < 15000; await new Promise(resolve => setTimeout(resolve, 50))) {
       rescued = Array.from((await h.hayaku.ledger.inspect({ includeRecords: true })).records || [])
-        .find(r => r.recordState === 'active' && Number(r.targetPairIndex) === 1) || null;
+        .find(r => r.recordState === 'active' && r.analysisState !== 'pending' && Number(r.targetPairIndex) === 1) || null;
     }
-    assert.ok(rescued, 'verified afterRequest packet rescued into ledger despite downstream comment strip');
+    assert.ok(rescued, 'otherAX packet written to ledger via chat_output AutoSync');
     assert.equal(rescued.packetAuthor, 'otherax_canonical');
   } finally {
     await h.dispose();
+  }
+
+  // Companion Mode A check: afterRequest auto-repair inserts packet inside </Answer> wrapper
+  // and downstream editOutput HTML-comment-strip rescue still preserves the verified record.
+  const rowsA = [user('modea-u1', 'Open the door.')];
+  const storeA = createStore();
+  await storeA.setItem('hayaku.v2.settings.source-tracking.v1', JSON.stringify({ mode: 'off', epoch: 0 }));
+  const hA = await createHayakuRuntime({
+    pluginStorage: storeA,
+    messages: rowsA,
+    afterRequestAutoRepair: true,
+    backgroundAutoRepair: false
+  });
+  try {
+    hA.hayaku._test.stopWorldlineTopologyObserver();
+    const tA = hA.hayaku._test;
+    await hA.callBeforeRequest([
+      { role: 'system', content: 'Wrap your actual response strictly inside <Answer>...</Answer> tags only.' },
+      { role: 'user', chatId: 'modea-u1', id: 'modea-u1', content: 'Open the door.' }
+    ], 'model');
+    const scopeA = await tA.currentChatScope();
+    const pendingA = tA.selectPendingCapture([], scopeA, 'model');
+    assert.equal(pendingA?.packetPlacement?.mode, 'inside_terminal_wrapper', 'Mode A pending remembers </Answer> wrapper placement');
+
+    const pOutA = createValidPacket({ turn: 1, summary: assistantText });
+    pOutA.meta.packet_type = 'current_snapshot';
+    pOutA.meta.lineage = {
+      parent_turn_node_id: pendingA.lineage.parentTurnNodeId || '', logical_turn_id: pendingA.lineage.logicalTurnId,
+      request_nonce: pendingA.lineage.requestNonce, identity_version: 2, lineage_schema: pendingA.lineage.lineageSchema,
+      turn_owner_key: pendingA.lineage.turnOwnerKey, generation_attempt_id: pendingA.lineage.generationAttemptId
+    };
+    pOutA.meta.turn_anchor = assistantText;
+    pOutA.meta.summary_memory = { summary: assistantText, directEvidenceSnippets: [assistantText], confidence: 0.9 };
+    for (const ax of ['entity', 'world', 'narrative', 'planner']) for (const [k, v] of Object.entries(pOutA[ax])) if (Array.isArray(v)) pOutA[ax][k] = [];
+    hA.setLlmResponder(async () => ({
+      type: 'success',
+      result: JSON.stringify({
+        schema: 'hayaku.native_repair_output.v1',
+        packet: pOutA,
+        grounding: [{ path: 'meta.summary_memory.summary', source: 'target', evidence: [assistantText] }]
+      })
+    }));
+
+    const afterTextA = await hA.callAfterRequest(`<Answer>${assistantText}</Answer>`, 'model');
+    assert.match(afterTextA, /HAYAKU_STATE_PACKET_START[\s\S]*<\/Answer>\s*$/, 'Mode A inserts packet inside </Answer> wrapper');
+
+    const strippedByEditOutput = `<Answer>${assistantText}</Answer>`;
+    rowsA.push(assistant('modea-a1', strippedByEditOutput));
+    hA.setMessages(rowsA);
+    await tA.processRisuChatOutputEvent({ char: hA.character, chat: hA.chat, characterIndex: 0, chatIndex: 0, messageIndex: 1 }, { awaitSync: true });
+
+    let rescuedA = null;
+    for (const started = Date.now(); !rescuedA && Date.now() - started < 15000; await new Promise(resolve => setTimeout(resolve, 50))) {
+      rescuedA = Array.from((await hA.hayaku.ledger.inspect({ includeRecords: true })).records || [])
+        .find(r => r.recordState === 'active' && r.analysisState !== 'pending' && Number(r.targetPairIndex) === 1) || null;
+    }
+    assert.ok(rescuedA, 'verified Mode A afterRequest packet rescued into ledger despite downstream comment strip');
+    assert.equal(rescuedA.packetAuthor, 'after_request_repair');
+  } finally {
+    await hA.dispose();
   }
 });
 

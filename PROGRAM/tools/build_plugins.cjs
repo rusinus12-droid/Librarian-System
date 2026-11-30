@@ -726,6 +726,534 @@ const stripTestSurface = (src, options = {}) => {
   return { src: out, blocks: cuts.length, bytes };
 };
 
+// Apply non-overlapping AST node cuts (from end to start) while cleaning up ObjectExpression commas cleanly.
+const applyPropertyCuts = (src, cuts, acorn) => {
+  if (!cuts.length) return { src, count: 0, bytes: 0 };
+  const sorted = cuts.slice().sort((a, b) => b.start - a.start);
+  let out = src;
+  let bytes = 0;
+  for (const cut of sorted) {
+    let start = cut.start;
+    let end = cut.end;
+    let after = end;
+    while (after < out.length && /\s/.test(out[after])) after += 1;
+    if (out[after] === ',') {
+      end = after + 1;
+    } else {
+      let before = start - 1;
+      while (before >= 0 && /\s/.test(out[before])) before -= 1;
+      if (out[before] === ',') start = before;
+    }
+    const removed = out.slice(start, end);
+    out = out.slice(0, start) + out.slice(end);
+    bytes += Buffer.byteLength(removed);
+  }
+  acorn.parse(out, { ecmaVersion: 'latest', sourceType: 'script' });
+  return { src: out, count: sorted.length, bytes };
+};
+
+// Release-only AST pass 1: strip `publicApi.debug*` test/diagnostic hooks when not referenced anywhere else.
+const stripReleaseDebugApiSurface = (src, plugin = '') => {
+  if (!['gradia', 'libra'].includes(plugin)) return { src, blocks: 0, bytes: 0 };
+  const acorn = resolveAcorn();
+  if (!acorn) throw new Error('release_debug_surface_acorn_unavailable');
+  const ast = acorn.parse(src, { ecmaVersion: 'latest', sourceType: 'script', ranges: true });
+  const targetObjects = [];
+  const walkFind = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) walkFind(x); return; }
+    if (
+      node.type === 'VariableDeclarator'
+      && node.id?.type === 'Identifier'
+      && node.id.name === 'publicApi'
+      && node.init?.type === 'CallExpression'
+      && node.init.callee?.type === 'MemberExpression'
+      && node.init.callee.object?.name === 'Object'
+      && node.init.callee.property?.name === 'freeze'
+      && node.init.arguments?.[0]?.type === 'ObjectExpression'
+    ) {
+      targetObjects.push(node.init.arguments[0]);
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      walkFind(node[k]);
+    }
+  };
+  walkFind(ast);
+  if (!targetObjects.length) return { src, blocks: 0, bytes: 0 };
+
+  const inTargets = (start, end) => targetObjects.some(o => start >= o.start && end <= o.end);
+  const externalDebugRefs = new Set();
+  const collectRefs = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) collectRefs(x); return; }
+    if (inTargets(node.start ?? -1, node.end ?? -1)) return;
+    if (node.type === 'MemberExpression') {
+      const name = !node.computed ? node.property?.name : (node.property?.type === 'Literal' ? String(node.property.value) : '');
+      if (name && /^debug[A-Z]/.test(name)) externalDebugRefs.add(name);
+    } else if (node.type === 'Property' && !inTargets(node.start ?? -1, node.end ?? -1)) {
+      const keyName = node.key?.type === 'Identifier' ? node.key.name : (node.key?.type === 'Literal' ? String(node.key.value) : '');
+      if (keyName && /^debug[A-Z]/.test(keyName)) externalDebugRefs.add(keyName);
+    } else if (node.type === 'Literal' && typeof node.value === 'string' && /^debug[A-Z]/.test(node.value)) {
+      externalDebugRefs.add(node.value);
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      collectRefs(node[k]);
+    }
+  };
+  collectRefs(ast);
+
+  const cuts = [];
+  for (const obj of targetObjects) {
+    for (const prop of obj.properties) {
+      if (prop.type !== 'Property') continue;
+      const keyName = prop.key?.type === 'Identifier' ? prop.key.name : (prop.key?.type === 'Literal' ? String(prop.key.value) : '');
+      if (!keyName || !/^debug[A-Z]/.test(keyName) || externalDebugRefs.has(keyName)) continue;
+      cuts.push({ start: prop.start, end: prop.end });
+    }
+  }
+  const applied = applyPropertyCuts(src, cuts, acorn);
+  return { src: applied.src, blocks: applied.count, bytes: applied.bytes };
+};
+
+// Release-only AST pass 2: shake unreferenced exports on StorageBridge (`const bridge = Object.freeze({ ... })`)
+// so Terser can DCE unreachable multi-owner SDK functions per plugin.
+const STORAGE_BRIDGE_KEEP_ALLOWLIST = new Set([
+  'namespace', 'pluginId', 'init', 'ready', 'dispose', 'status',
+  'mountConnectionPanel', 'getStatus', 'getMode', 'getDiagnostics', 'subscribe',
+  'getSyncJob', 'getSyncJobState', 'setMode', 'reset', 'getItem', 'setItem', 'removeItem', 'keys'
+]);
+
+const shakeStorageBridgeForOwner = (src, plugin = '') => {
+  if (!['libra', 'hayaku', 'flashback'].includes(plugin)) return { src, blocks: 0, bytes: 0 };
+  const acorn = resolveAcorn();
+  if (!acorn) throw new Error('release_storage_shake_acorn_unavailable');
+  let workSrc = src;
+  let ast = acorn.parse(workSrc, { ecmaVersion: 'latest', sourceType: 'script', ranges: true });
+
+  let bridgeFn = null;
+  const findBridgeFn = node => {
+    if (!node || typeof node !== 'object' || bridgeFn) return;
+    if (Array.isArray(node)) { for (const x of node) findBridgeFn(x); return; }
+    if (
+      (node.type === 'FunctionDeclaration' && node.id?.name === 'createMemorySuiteStorageBridge')
+      || (node.type === 'VariableDeclarator' && node.id?.name === 'createMemorySuiteStorageBridge'
+        && (node.init?.type === 'FunctionExpression' || node.init?.type === 'ArrowFunctionExpression'))
+    ) {
+      bridgeFn = node;
+      return;
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      findBridgeFn(node[k]);
+    }
+  };
+  findBridgeFn(ast);
+  if (!bridgeFn) return { src, blocks: 0, bytes: 0 };
+
+  // Specialize per-owner constant boolean flags inside createMemorySuiteStorageBridge
+  // before Terser DCE. Never specialize localOnlyOwner / scopeRoutingEnabled for libra
+  // because libra instantiates both MemorySuiteConfigStorageBridge (local_only) and MemorySuiteStorageBridge.
+  const flagValues = { managementButtonEnabled: 'false', managerOnly: 'false' };
+  if (plugin === 'hayaku' || plugin === 'flashback') {
+    flagValues.localOnlyOwner = 'false';
+    flagValues.scopeRoutingEnabled = 'true';
+  }
+  const flagEdits = [];
+  const collectFlagInits = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) collectFlagInits(x); return; }
+    if (
+      node.type === 'VariableDeclarator'
+      && node.id?.type === 'Identifier'
+      && Object.prototype.hasOwnProperty.call(flagValues, node.id.name)
+      && node.init
+    ) {
+      const rep = flagValues[node.id.name];
+      if (workSrc.slice(node.init.start, node.init.end) !== rep) {
+        flagEdits.push({ start: node.init.start, end: node.init.end, rep });
+      }
+      return;
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      collectFlagInits(node[k]);
+    }
+  };
+  collectFlagInits(bridgeFn);
+  let flagBytesSaved = 0;
+  if (flagEdits.length) {
+    flagEdits.sort((a, b) => b.start - a.start);
+    for (const e of flagEdits) {
+      flagBytesSaved += Math.max(0, Buffer.byteLength(workSrc.slice(e.start, e.end)) - Buffer.byteLength(e.rep));
+      workSrc = workSrc.slice(0, e.start) + e.rep + workSrc.slice(e.end);
+    }
+    ast = acorn.parse(workSrc, { ecmaVersion: 'latest', sourceType: 'script', ranges: true });
+    bridgeFn = null;
+    findBridgeFn(ast);
+    if (!bridgeFn) return { src, blocks: 0, bytes: 0 };
+  }
+
+  let bridgeObj = null;
+  const findBridgeObj = node => {
+    if (!node || typeof node !== 'object' || bridgeObj) return;
+    if (Array.isArray(node)) { for (const x of node) findBridgeObj(x); return; }
+    if (
+      node.type === 'VariableDeclarator'
+      && node.id?.type === 'Identifier'
+      && node.id.name === 'bridge'
+      && node.init?.type === 'CallExpression'
+      && node.init.callee?.type === 'MemberExpression'
+      && node.init.callee.object?.name === 'Object'
+      && node.init.callee.property?.name === 'freeze'
+      && node.init.arguments?.[0]?.type === 'ObjectExpression'
+    ) {
+      bridgeObj = node.init.arguments[0];
+      return;
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      findBridgeObj(node[k]);
+    }
+  };
+  findBridgeObj(bridgeFn);
+  if (!bridgeObj) return { src: workSrc, blocks: flagEdits.length, bytes: flagBytesSaved };
+
+  const candidateKeys = new Set();
+  for (const prop of bridgeObj.properties) {
+    if (prop.type !== 'Property') continue;
+    const keyName = prop.key?.type === 'Identifier' ? prop.key.name : (prop.key?.type === 'Literal' ? String(prop.key.value) : '');
+    if (keyName) candidateKeys.add(keyName);
+  }
+
+  const usedKeys = new Set(STORAGE_BRIDGE_KEEP_ALLOWLIST);
+  const insideFn = (s, e) => s >= bridgeFn.start && e <= bridgeFn.end;
+  const insideObj = (s, e) => s >= bridgeObj.start && e <= bridgeObj.end;
+
+  const scanUsage = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) scanUsage(x); return; }
+    if (insideObj(node.start ?? -1, node.end ?? -1)) return;
+    if (!insideFn(node.start ?? -1, node.end ?? -1)) {
+      // Anywhere outside createMemorySuiteStorageBridge: record any Identifier or StringLiteral match.
+      if (node.type === 'Identifier' && candidateKeys.has(node.name)) usedKeys.add(node.name);
+      else if (node.type === 'Literal' && typeof node.value === 'string' && candidateKeys.has(node.value)) usedKeys.add(node.value);
+    } else {
+      // Inside createMemorySuiteStorageBridge: record member lookups on `bridge` itself.
+      if (node.type === 'MemberExpression' && node.object?.type === 'Identifier' && node.object.name === 'bridge') {
+        const name = !node.computed ? node.property?.name : (node.property?.type === 'Literal' ? String(node.property.value) : '');
+        if (name) usedKeys.add(name);
+      }
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      scanUsage(node[k]);
+    }
+  };
+  scanUsage(ast);
+
+  const cuts = [];
+  for (const prop of bridgeObj.properties) {
+    if (prop.type !== 'Property') continue;
+    const keyName = prop.key?.type === 'Identifier' ? prop.key.name : (prop.key?.type === 'Literal' ? String(prop.key.value) : '');
+    if (!keyName || usedKeys.has(keyName)) continue;
+    cuts.push({ start: prop.start, end: prop.end });
+  }
+  const applied = applyPropertyCuts(workSrc, cuts, acorn);
+  return { src: applied.src, blocks: applied.count, bytes: applied.bytes + flagBytesSaved };
+};
+
+// Release-only AST pass 2b: shake unreferenced exports on internal modules and bridges
+// (`LibraMemoryCore`, `LibraProviderBridge`, `EmbeddingProviderRegistry`, `createLibraStateMemoryEngine`,
+// `MemorySuiteExecutionContract`, `RecallKeywordFeatures`, `RisuCompat`, `LibReadConnection`, `createMemorySuiteComputeBridge`)
+// so Terser can DCE unreachable internal subgraphs per plugin.
+const LIBRA_MEMORY_CORE_KEEP_ALLOWLIST = new Set([
+  'VERSION', 'BATCH_SIZE', 'STAGE_ORDER', 'STAGE_LABELS', 'state', 'providerBridge'
+]);
+
+const INTERNAL_MODULE_SPECS = Object.freeze({
+  LibraMemoryCore: LIBRA_MEMORY_CORE_KEEP_ALLOWLIST,
+  LibraProviderBridge: new Set(['sourceVersion', 'storage', 'settingsKey', 'embeddingRegistry']),
+  EmbeddingProviderRegistry: new Set(),
+  createLibraStateMemoryEngine: new Set(),
+  MemorySuiteExecutionContract: new Set(),
+  RecallKeywordFeatures: new Set(),
+  RisuCompat: new Set(),
+  LibReadConnection: new Set()
+});
+
+const COMPUTE_BRIDGE_KEEP_ALLOWLIST = new Set([
+  'namespace', 'pluginId', 'modes', 'status', 'subscribe', 'dispose', 'whenIdle'
+]);
+
+const findFreezeObjectArg = node => {
+  if (
+    node?.type === 'CallExpression'
+    && node.callee?.type === 'MemberExpression'
+    && node.callee.object?.name === 'Object'
+    && node.callee.property?.name === 'freeze'
+    && node.arguments?.[0]?.type === 'ObjectExpression'
+  ) {
+    return node.arguments[0];
+  }
+  return null;
+};
+
+const findReturnedFreezeObject = blockStmt => {
+  if (blockStmt?.type !== 'BlockStatement') return null;
+  for (let i = blockStmt.body.length - 1; i >= 0; i -= 1) {
+    const stmt = blockStmt.body[i];
+    if (stmt.type === 'ReturnStatement') {
+      const obj = findFreezeObjectArg(stmt.argument);
+      if (obj) return obj;
+    }
+  }
+  return null;
+};
+
+const shakeModuleSpecsPass = (src, targetSpecs, includeComputeBridge = false) => {
+  const acorn = resolveAcorn();
+  if (!acorn) throw new Error('release_internal_module_shake_acorn_unavailable');
+  let workSrc = src;
+  let totalBlocks = 0;
+  let totalBytes = 0;
+
+  for (let round = 0; round < 2; round += 1) {
+    const ast = acorn.parse(workSrc, { ecmaVersion: 'latest', sourceType: 'script', ranges: true });
+    const targets = [];
+
+    const collectTargets = node => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { for (const x of node) collectTargets(x); return; }
+
+      if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && Object.prototype.hasOwnProperty.call(targetSpecs, node.id.name)) {
+        let body = null;
+        if (
+          node.init?.type === 'CallExpression'
+          && (node.init.callee?.type === 'ArrowFunctionExpression' || node.init.callee?.type === 'FunctionExpression')
+          && node.init.callee.body?.type === 'BlockStatement'
+        ) {
+          body = node.init.callee.body;
+        } else if (
+          (node.init?.type === 'ArrowFunctionExpression' || node.init?.type === 'FunctionExpression')
+          && node.init.body?.type === 'BlockStatement'
+        ) {
+          body = node.init.body;
+        }
+        const exportObj = findReturnedFreezeObject(body);
+        if (exportObj) {
+          targets.push({ name: node.id.name, memberVar: node.id.name, modNode: node, exportObj, allowlist: targetSpecs[node.id.name] });
+        }
+      } else if (
+        includeComputeBridge
+        && (
+          (node.type === 'FunctionDeclaration' && node.id?.name === 'createMemorySuiteComputeBridge')
+          || (node.type === 'VariableDeclarator' && node.id?.name === 'createMemorySuiteComputeBridge'
+            && (node.init?.type === 'FunctionExpression' || node.init?.type === 'ArrowFunctionExpression'))
+        )
+      ) {
+        let bridgeObj = null;
+        const findBridgeObj = inner => {
+          if (!inner || typeof inner !== 'object' || bridgeObj) return;
+          if (Array.isArray(inner)) { for (const x of inner) findBridgeObj(x); return; }
+          if (inner.type === 'VariableDeclarator' && inner.id?.type === 'Identifier' && inner.id.name === 'bridge') {
+            const obj = findFreezeObjectArg(inner.init);
+            if (obj) { bridgeObj = obj; return; }
+          }
+          for (const k of Object.keys(inner)) {
+            if (k === 'type' || k === 'start' || k === 'end') continue;
+            findBridgeObj(inner[k]);
+          }
+        };
+        findBridgeObj(node);
+        if (bridgeObj) {
+          targets.push({ name: 'createMemorySuiteComputeBridge', memberVar: 'bridge', modNode: node, exportObj: bridgeObj, allowlist: COMPUTE_BRIDGE_KEEP_ALLOWLIST });
+        }
+      }
+
+      for (const k of Object.keys(node)) {
+        if (k === 'type' || k === 'start' || k === 'end') continue;
+        collectTargets(node[k]);
+      }
+    };
+    collectTargets(ast);
+    if (!targets.length) break;
+
+    const roundCuts = [];
+    for (const target of targets) {
+      const candidateKeys = new Set();
+      for (const prop of target.exportObj.properties) {
+        if (prop.type !== 'Property') continue;
+        const keyName = prop.key?.type === 'Identifier' ? prop.key.name : (prop.key?.type === 'Literal' ? String(prop.key.value) : '');
+        if (keyName) candidateKeys.add(keyName);
+      }
+      if (!candidateKeys.size) continue;
+
+      const usedKeys = new Set(target.allowlist);
+      const insideMod = (s, e) => s >= target.modNode.start && e <= target.modNode.end;
+      const insideExportObj = (s, e) => s >= target.exportObj.start && e <= target.exportObj.end;
+
+      const scanUsage = node => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { for (const x of node) scanUsage(x); return; }
+        const s = node.start ?? -1;
+        const e = node.end ?? -1;
+        if (insideExportObj(s, e)) {
+          if (node.type === 'MemberExpression' && node.object?.type === 'ThisExpression') {
+            const name = !node.computed ? node.property?.name : (node.property?.type === 'Literal' ? String(node.property.value) : '');
+            if (name) usedKeys.add(name);
+          }
+          for (const k of Object.keys(node)) {
+            if (k === 'type' || k === 'start' || k === 'end') continue;
+            scanUsage(node[k]);
+          }
+          return;
+        }
+        if (!insideMod(s, e)) {
+          if (node.type === 'Identifier' && candidateKeys.has(node.name)) usedKeys.add(node.name);
+          else if (node.type === 'Literal' && typeof node.value === 'string' && candidateKeys.has(node.value)) usedKeys.add(node.value);
+        } else if (node.type === 'MemberExpression' && node.object?.type === 'Identifier' && node.object.name === target.memberVar) {
+          const name = !node.computed ? node.property?.name : (node.property?.type === 'Literal' ? String(node.property.value) : '');
+          if (name) usedKeys.add(name);
+        } else if (node.type === 'MemberExpression' && node.object?.type === 'ThisExpression') {
+          const name = !node.computed ? node.property?.name : (node.property?.type === 'Literal' ? String(node.property.value) : '');
+          if (name) usedKeys.add(name);
+        }
+        for (const k of Object.keys(node)) {
+          if (k === 'type' || k === 'start' || k === 'end') continue;
+          scanUsage(node[k]);
+        }
+      };
+      scanUsage(ast);
+
+      for (const prop of target.exportObj.properties) {
+        if (prop.type !== 'Property') continue;
+        const keyName = prop.key?.type === 'Identifier' ? prop.key.name : (prop.key?.type === 'Literal' ? String(prop.key.value) : '');
+        if (!keyName || usedKeys.has(keyName)) continue;
+        roundCuts.push({ start: prop.start, end: prop.end });
+      }
+    }
+
+    // Deduplicate and drop any nested cut contained inside another cut before applying back-to-front.
+    roundCuts.sort((a, b) => a.start - b.start || b.end - a.end);
+    const nonOverlapping = [];
+    for (const cut of roundCuts) {
+      const prev = nonOverlapping[nonOverlapping.length - 1];
+      if (!prev || cut.start >= prev.end) nonOverlapping.push(cut);
+    }
+    if (!nonOverlapping.length) break;
+    const applied = applyPropertyCuts(workSrc, nonOverlapping, acorn);
+    workSrc = applied.src;
+    totalBlocks += applied.count;
+    totalBytes += applied.bytes;
+  }
+
+  return { src: workSrc, blocks: totalBlocks, bytes: totalBytes };
+};
+
+const shakeLibraMemoryCoreExports = (src, plugin = '') => {
+  if (plugin !== 'libra') return { src, blocks: 0, bytes: 0 };
+  return shakeModuleSpecsPass(src, { LibraMemoryCore: LIBRA_MEMORY_CORE_KEEP_ALLOWLIST }, false);
+};
+
+const shakeInternalModuleExports = (src, plugin = '') => {
+  const specs = { ...INTERNAL_MODULE_SPECS };
+  if (plugin !== 'libra') delete specs.LibraMemoryCore;
+  return shakeModuleSpecsPass(src, specs, true);
+};
+
+// Release-only AST pass 3: safely minify large embedded CSS literals and strip other-plugin theme blocks.
+const minifyCssText = (css, plugin = '') => {
+  const tokens = [];
+  let work = css.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\([^)]*\))/g, m => {
+    const id = `__CSS_TOK_${tokens.length}__`;
+    tokens.push(m);
+    return id;
+  });
+  work = work.replace(/\/\*[\s\S]*?\*\//g, '');
+  if (['libra', 'hayaku', 'flashback', 'gradia', 'lia', 'retrace'].includes(plugin)) {
+    work = work.replace(/^\s*\.t-(libra|hayaku|flashback|gradia|lia|retrace)\b[^{}]*\{[^{}]*\}/gm, (rule, owner) => (
+      owner === plugin ? rule : ''
+    ));
+  }
+  work = work
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([{};,])\s*/g, '$1')
+    .replace(/:\s+/g, ':')
+    .replace(/;}/g, '}')
+    .trim();
+  return work.replace(/__CSS_TOK_(\d+)__/g, (_, i) => tokens[Number(i)]);
+};
+
+const minifyEmbeddedCssLiterals = (src, plugin = '') => {
+  const acorn = resolveAcorn();
+  if (!acorn) throw new Error('release_css_minify_acorn_unavailable');
+  const ast = acorn.parse(src, { ecmaVersion: 'latest', sourceType: 'script', ranges: true });
+  const edits = [];
+  const looksLikeCss = textValue => (
+    textValue.includes('box-sizing:')
+    || textValue.includes('--accent:')
+    || textValue.includes('--surface:')
+    || /(?:^|\n|\})\s*[.#@][^{]+\{[^{}]*:[^{}]*\}/.test(textValue)
+  );
+  const walkCss = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const x of node) walkCss(x); return; }
+    let textValue = null;
+    if (node.type === 'Literal' && typeof node.value === 'string' && node.value.length >= 1500) {
+      textValue = node.value;
+    } else if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+      const joined = node.quasis.map(q => q.value.cooked ?? '').join('');
+      if (joined.length >= 1500) textValue = joined;
+    }
+    if (
+      textValue
+      && looksLikeCss(textValue)
+      && !/<(?:section|div|button|header|footer|select|form|table|input)\b/i.test(textValue)
+    ) {
+      const minified = minifyCssText(textValue, plugin);
+      if (minified.length < textValue.length) {
+        const replacement = node.type === 'Literal'
+          ? JSON.stringify(minified)
+          : `\`${minified.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${')}\``;
+        edits.push({ start: node.start, end: node.end, text: replacement });
+        return;
+      }
+    }
+    if (node.type === 'TemplateLiteral') {
+      for (const q of node.quasis) {
+        const raw = q.value?.raw || '';
+        if (!raw.includes('<style>') || raw.length < 300) continue;
+        const nextRaw = raw.replace(/<style>([\s\S]*?)<\/style>/g, (full, css) => {
+          if (css.length < 300 || /\\(?![nrt"'\\])/.test(css) || css.includes('${')) return full;
+          const minCss = minifyCssText(css, plugin);
+          return minCss.length < css.length ? `<style>${minCss}</style>` : full;
+        });
+        if (nextRaw !== raw && src.slice(q.start, q.end) === raw) {
+          edits.push({ start: q.start, end: q.end, text: nextRaw });
+        }
+      }
+    }
+    for (const k of Object.keys(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      walkCss(node[k]);
+    }
+  };
+  walkCss(ast);
+  if (!edits.length) return { src, blocks: 0, bytes: 0 };
+  edits.sort((a, b) => b.start - a.start);
+  let out = src;
+  let bytes = 0;
+  for (const e of edits) {
+    const oldSeg = out.slice(e.start, e.end);
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    bytes += Buffer.byteLength(oldSeg) - Buffer.byteLength(e.text);
+  }
+  acorn.parse(out, { ecmaVersion: 'latest', sourceType: 'script' });
+  return { src: out, blocks: edits.length, bytes };
+};
+
 const stripRegions = src => {
   let out = src;
   const rows = [];
@@ -803,9 +1331,24 @@ const poolStaticPropertyKeys = src => {
   const isClass = node => /^(?:ClassDeclaration|ClassExpression)$/.test(node?.type || '');
   const keyChild = (node, child) => node.type === 'MemberExpression' && node.property === child
     || ['Property', 'MethodDefinition', 'PropertyDefinition'].includes(node.type) && node.key === child;
-  const collect = (node, scope = rootScope, inClass = false, excludedValues = false) => {
-    if (node.type === 'WithStatement' || node.type === 'Identifier' && ['eval', 'Function'].includes(node.name)
-      || node.type === 'MemberExpression' && ['eval', 'Function'].includes(node.property?.name || node.property?.value)) unsafe = 'dynamic_scope_or_function_constructor';
+  const isSafeFunctionPrototypeToString = (node, parent, grandParent) => (
+    node.type === 'Identifier'
+    && node.name === 'Function'
+    && parent?.type === 'MemberExpression'
+    && !parent.computed
+    && parent.object === node
+    && parent.property?.name === 'prototype'
+    && grandParent?.type === 'MemberExpression'
+    && !grandParent.computed
+    && grandParent.object === parent
+    && grandParent.property?.name === 'toString'
+  );
+  const collect = (node, scope = rootScope, inClass = false, excludedValues = false, parent = null, grandParent = null) => {
+    if (
+      node.type === 'WithStatement'
+      || (node.type === 'Identifier' && (node.name === 'eval' || (node.name === 'Function' && !isSafeFunctionPrototypeToString(node, parent, grandParent))))
+      || (node.type === 'MemberExpression' && ['eval', 'Function'].includes(node.property?.name || node.property?.value))
+    ) unsafe = 'dynamic_scope_or_function_constructor';
     if (isFunction(node)) {
       const next = { node, parent: scope, bindings: new Map(), groups: new Map(), protected: inClass || node.body.type !== 'BlockStatement', excludedValues };
       if (node.type === 'FunctionDeclaration' && node.id) bind(node.id, scope, node);
@@ -821,7 +1364,7 @@ const poolStaticPropertyKeys = src => {
     }
     if (node.type === 'CatchClause') bind(node.param, scope);
     children(node, child => collect(child, scope, inClass || isClass(node), excludedValues || keyChild(node, child)
-      || ['TemplateLiteral', 'TaggedTemplateExpression'].includes(node.type) || isFunction(node) && node.params.includes(child)));
+      || ['TemplateLiteral', 'TaggedTemplateExpression'].includes(node.type) || isFunction(node) && node.params.includes(child), node, parent));
   };
   const protect = node => {
     for (const scope of scopes) if (scope.node.start >= node.start && scope.node.end <= node.end) scope.protected = true;
@@ -921,6 +1464,14 @@ const poolStaticPropertyKeys = src => {
     // Extraction/call/apply/bind/Reflect.apply still observes the target source.
     // Protect at member access, before any later invocation or aliasing.
     if (node.type === 'MemberExpression' && (node.computed ? literalValues(node.property).includes('toString') : node.property.name === 'toString')) observed(node.object);
+    if (
+      node.type === 'CallExpression'
+      && node.callee.type === 'MemberExpression'
+      && ['call', 'apply', 'bind'].includes(node.callee.property?.name || node.callee.property?.value)
+      && node.callee.object?.type === 'MemberExpression'
+      && (node.callee.object.computed ? literalValues(node.callee.object.property).includes('toString') : node.callee.object.property?.name === 'toString')
+      && node.arguments.length
+    ) observed(node.arguments[0]);
     if (node.type === 'CallExpression') {
       const callee = node.callee;
       if (stringCoercer(callee)) for (const argument of node.arguments) observed(argument);
@@ -1119,7 +1670,11 @@ async function buildPlugins(options = {}) {
       // Dev-surface exclusion (design §11.5): the readable source keeps `_test`;
       // the release artifact does not carry it.
       const testStripped = profile==='source'?{src,blocks:0,bytes:0}:stripTestSurface(src, masked);
-      let working = testStripped.src;
+      const debugStripped = profile==='source'?{src:testStripped.src,blocks:0,bytes:0}:stripReleaseDebugApiSurface(testStripped.src, plugin);
+      const internalShaken = profile==='source'?{src:debugStripped.src,blocks:0,bytes:0}:shakeInternalModuleExports(debugStripped.src, plugin);
+      const bridgeShaken = profile==='source'?{src:internalShaken.src,blocks:0,bytes:0}:shakeStorageBridgeForOwner(internalShaken.src, plugin);
+      const cssMinified = profile==='source'?{src:bridgeShaken.src,blocks:0,bytes:0}:minifyEmbeddedCssLiterals(bridgeShaken.src, plugin);
+      let working = cssMinified.src;
 
       let regionInfo = { rows: [], bytes: 0 };
       if (doStripRegions) {
@@ -1178,6 +1733,16 @@ async function buildPlugins(options = {}) {
         directivesKept: headerInfo.directiveCount,
         testSurfaceBlocksRemoved: testStripped.blocks,
         testSurfaceBytesRemoved: testStripped.bytes,
+        debugSurfaceBlocksRemoved: debugStripped.blocks,
+        debugSurfaceBytesRemoved: debugStripped.bytes,
+        internalModulePropsShaken: internalShaken.blocks,
+        internalModulePropsBytes: internalShaken.bytes,
+        libraCorePropsShaken: plugin === 'libra' ? internalShaken.blocks : 0,
+        libraCorePropsBytes: plugin === 'libra' ? internalShaken.bytes : 0,
+        storageBridgePropsShaken: bridgeShaken.blocks,
+        storageBridgePropsBytes: bridgeShaken.bytes,
+        embeddedCssBlocksMinified: cssMinified.blocks,
+        embeddedCssBytesSaved: cssMinified.bytes,
         embeddedRegionsStripped: regionInfo.bytes,
         regionRows: regionInfo.rows,
         minified: doMinify,
@@ -1197,7 +1762,7 @@ async function buildPlugins(options = {}) {
     if (!r.wrote) { console.log(`${r.plugin.padEnd(10)} REFUSED: ${r.refused}`); continue; }
     const status = r.withinFloor ? 'WITHIN-BASELINE' : 'WARNING: ABOVE-BASELINE';
     console.log(`${r.plugin.padEnd(10)} ${String(r.sourceBytes).padStart(9)} -> ${String(r.bytes).padStart(9)} B  ${status}  floor ${String(r.floor).padStart(9)}  headroom ${String(r.floor - r.bytes).padStart(8)}`);
-    console.log(`           header lead lines ${r.headerKept}, directives kept ${r.directivesKept}, _test blocks removed ${r.testSurfaceBlocksRemoved} (${r.testSurfaceBytesRemoved} B), regions stripped ${r.embeddedRegionsStripped} B`);
+    console.log(`           header lead lines ${r.headerKept}, directives kept ${r.directivesKept}, _test removed ${r.testSurfaceBlocksRemoved} (${r.testSurfaceBytesRemoved} B), debug* removed ${r.debugSurfaceBlocksRemoved} (${r.debugSurfaceBytesRemoved} B), mod shaken ${r.internalModulePropsShaken}, bridge shaken ${r.storageBridgePropsShaken}, css saved ${r.embeddedCssBytesSaved} B`);
   }
   const within = report.rows.filter(r => r.wrote && r.withinFloor).length;
   console.log(`\n${within}/${list.length} built artifacts within their measured floor`);
@@ -1209,7 +1774,7 @@ async function buildPlugins(options = {}) {
 
 // The build is a CLI tool, but the `_test` stripper must be importable so
 // tests/test_surface_strip_test.cjs can verify it directly instead of inferring it from a log.
-module.exports = { PLUGINS, TARGETS, buildPlugins, parseBuildArgs, stripTestSurface, stripRegions, resolveAcorn, resolveNpmPackageBin, minify, poolStaticPropertyKeys };
+module.exports = { PLUGINS, TARGETS, buildPlugins, parseBuildArgs, stripTestSurface, stripReleaseDebugApiSurface, shakeLibraMemoryCoreExports, shakeInternalModuleExports, shakeStorageBridgeForOwner, minifyEmbeddedCssLiterals, stripRegions, resolveAcorn, resolveNpmPackageBin, minify, poolStaticPropertyKeys };
 
 if (require.main === module) {
   Promise.resolve().then(()=>buildPlugins(parseBuildArgs())).catch(error=>{process.stderr.write(`${error.stack||error}\n`);process.exitCode=1;});

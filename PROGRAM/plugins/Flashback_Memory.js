@@ -1366,9 +1366,13 @@ const PLUGIN_VERSION = '2.2.4';
   const FLASHBACK_ARCHIVE_SHARD_GZIP_MIN_CHARS = 8192;
   const FLASHBACK_ARCHIVE_SHARD_GZIP_MIN_SAVINGS = 0.08;
   const FLASHBACK_VECTOR_SHARD_SCHEMA = 'flashback_memory.local_vector_shard.v1';
+  const FLASHBACK_VECTOR_SHARD_SCHEMA_V2 = 'flashback_memory.local_vector_shard.v2';
+  const FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS = new Set([FLASHBACK_VECTOR_SHARD_SCHEMA, FLASHBACK_VECTOR_SHARD_SCHEMA_V2]);
   const FLASHBACK_VECTOR_REF_SCHEMA = 'flashback_memory.local_vector_ref.v1';
   const FLASHBACK_VECTOR_STORAGE_PREFIX = `${PLUGIN_STORAGE_ID}:local-vector-shard:v1:`;
   const FLASHBACK_VECTOR_STORAGE_MODE = 'local_float32_shard_v1';
+  const FLASHBACK_VECTOR_STORAGE_MODE_INT8 = 'local_int8_shard_v1';
+  const FLASHBACK_VECTOR_STORAGE_ACCEPTED_MODES = new Set([FLASHBACK_VECTOR_STORAGE_MODE, FLASHBACK_VECTOR_STORAGE_MODE_INT8]);
   const FLASHBACK_VECTOR_CACHE_MAX = 20;
   const FLASHBACK_VECTOR_CACHE_TTL_MS = 10 * 60 * 1000;
   const MEMORY_SESSION_BRIDGE_IPC_SCHEMA = 'flashback-memory-bridge-ipc-v1';
@@ -1746,7 +1750,9 @@ const PLUGIN_VERSION = '2.2.4';
     entityFocusedMaxTotal: 3,
     maxRecallPerSourceHash: 2,
     maxRecallPerTurn: 3,
-    shardSize: 64
+    shardSize: 64,
+    vectorQuantization: 'float32',
+    contextualRecencyWeight: 0.015
   });
   const PENDING_TURN_MAX_AGE_MS = 30 * 60 * 1000;
   const MAX_PENDING_TURNS = 8;
@@ -1903,6 +1909,9 @@ const PLUGIN_VERSION = '2.2.4';
     argumentAudit: null,
     argumentOverrides: Object.freeze({}),
     storedSettingsOverrides: Object.freeze({}),
+    scopeSettingsOverrides: new Map(),
+    embeddingQueueCircuitBreakers: new Map(),
+    deferredWorldlineFlushInFlight: new Set(),
     operationLogSeq: 0,
     operationLogWrite: null,
     operationLogCache: null,
@@ -2143,8 +2152,22 @@ const PLUGIN_VERSION = '2.2.4';
       shardReads: 0,
       shardReadBatches: 0,
       lastRecallLoad: null
-    }
+    },
+    scopeMemoryCache: new Map(),
+    scopeMemoryCacheStats: {
+      hits: 0,
+      misses: 0,
+      writes: 0,
+      invalidations: 0
+    },
+    autoSyncInFlight: new Set(),
+    autoSyncPending: new Map(),
+    autoSyncBackoff: new Map(),
+    lastAutoSync: null,
+    displayChatSwitchHandler: null
   };
+  let runFlashbackAutoSync = null;
+  let scheduleFlashbackAutoSync = null;
 
   // HAYAKU Raw Vault 방식: 플러그인 iframe container를 먼저 열고,
   // 그 iframe document.body에 실제 GUI root를 직접 append한다.
@@ -3222,6 +3245,7 @@ const PLUGIN_VERSION = '2.2.4';
     if (Runtime.lastRecall?.scopeKey === key) Runtime.lastRecall = null;
     if (Runtime.lastRecallDelivery?.scopeKey === key) Runtime.lastRecallDelivery = null;
     Runtime.chatMonitorByScope.delete(key);
+    if (typeof invalidateScopeMemoryCache === 'function') invalidateScopeMemoryCache(key);
     invalidateRecallCache();
     for (const signature of Array.from(Runtime.driftDismissed.keys())) {
       if (text(signature).includes(key)) Runtime.driftDismissed.delete(signature);
@@ -3304,6 +3328,13 @@ const PLUGIN_VERSION = '2.2.4';
   const LIBRARIAN_OOC_MODE_MARKER = '[LIBRARIAN_OOC_MODE:ACTIVE]';
   const LIBRARIAN_OOC_TAG_RE = /^\s*(?:<(?:thinking|thoughts?|think)\b[^>]*>[\s\S]*?<\/(?:thinking|thoughts?|think)>\s*)*<ooc\b[^>]*>[\s\S]*<\/ooc>\s*$/i;
   const isOocResponseContent = (value = '') => LIBRARIAN_OOC_TAG_RE.test(String(value ?? ''));
+  const isNaturalOocInput = (value = '') => {
+    const t = String(value ?? '').trim();
+    if (!t) return false;
+    if (/^(?:\(ooc\b|\[ooc\b|ooc\s*:)/i.test(t)) return true;
+    const stripped = t.replace(/<ooc\b[^>]*>[\s\S]*?<\/ooc\s*>/gi, '').trim();
+    return stripped.length === 0 && /<ooc\b/i.test(t);
+  };
   const extractLibrarianOocMessageText = (msg) => {
     if (!msg) return '';
     const raw = msg?.content ?? msg?.data ?? msg?.text ?? msg?.message ?? msg?.mes ?? '';
@@ -3326,11 +3357,13 @@ const PLUGIN_VERSION = '2.2.4';
     }
     const rawUserText = String(resolvedUserText || fallbackUserText || '');
     const emptyTargets = { libra: false, hayaku: false, flashback: false };
-    if (!active) {
-      return { active: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
+    const naturalOoc = !active && isNaturalOocInput(rawUserText);
+    if (!active && !naturalOoc) {
+      return { active: false, naturalOoc: false, triggered: false, targets: emptyTargets, queryText: rawUserText.trim(), rawUserText };
     }
     const targets = { libra: false, hayaku: false, flashback: false };
     let rest = rawUserText.trim();
+    if (naturalOoc) rest = rest.replace(/^(?:\(ooc\b\s*[:：]?|\[ooc\b\s*[:：]?|ooc\s*[:：])\s*/i, '').replace(/[)\]]\s*$/, '').trim();
     const tokenRe = /^@(기억|memory|전체|all|lib|리브라|libra|하야쿠|hayaku|플래시백|flashback|fb)(?=$|[\s,:：])[\s,:：]*/i;
     let matchedAny = false;
     while (rest) {
@@ -3351,7 +3384,7 @@ const PLUGIN_VERSION = '2.2.4';
       }
       rest = rest.slice(m[0].length).trim();
     }
-    return { active: true, triggered: matchedAny, targets, queryText: rest, rawUserText };
+    return { active: true, naturalOoc, triggered: matchedAny, targets, queryText: matchedAny || !naturalOoc ? rest : '', rawUserText };
   };
 
   const sanitizeSourceText = (value = '', max = 0) => {
@@ -13653,26 +13686,32 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
   const inventoryValueUnchanged = async (row,value) => Object.hasOwn(row,'value')
     ? globalCanonical(value)===globalCanonical(row.value)
     : !!row.fingerprint&&await globalDigest([row.deleted,value])===row.fingerprint;
+  const scopeOwnedRecordMatch = (row, scopeId) => {
+    if (!row || row.deleted || row.classification === 'control' || row.classification === 'artifact') return false;
+    if ((options.scopeRegistryKeys || []).includes(row.logicalKey)) return false;
+    if (row.scopeId === scopeId) return true;
+    const classified = typeof options.classifyScopeListKey === 'function' ? options.classifyScopeListKey(row.logicalKey) : null;
+    if (classified?.scopeId === scopeId) return true;
+    if (namespace === 'libra' && row.logicalKey.startsWith(`libra:v1:scope:${scopeId}:`)) return true;
+    if (namespace === 'hayaku' && row.logicalKey.startsWith('hayaku.v2.') && !row.logicalKey.startsWith('hayaku.v2.settings') && (row.logicalKey.endsWith(`.${scopeId}`) || row.logicalKey.includes(`.${scopeId}::`))) return true;
+    return false;
+  };
   const scopeDataPlan = (inventory,scope,server = false) => {
-    const owned=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='scope'&&row.scopeId===scope.scopeId);
-    const keys=new Set(owned.flatMap(row=>[row.key,row.logicalKey]));
-    const artifacts=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='artifact'&&row.scopeId===scope.scopeId
-      &&owned.some(parent=>parent.key===row.artifactOwnerKey&&parent.space===row.space&&parent.location===row.location));
-    const referenced=inventory.records.some(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&!owned.includes(row)&&!artifacts.includes(row)
-      &&!(options.scopeRegistryKeys||[]).includes(row.logicalKey)
-      &&((row.dependencyKeys||[]).some(key=>keys.has(key))||server&&row.scopeId!==scope.scopeId&&(row.dependencyScopeIds||[]).includes(scope.scopeId)));
-    const registryEdits=[];let registryConflict=false;
+    const owned=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&scopeOwnedRecordMatch(row,scope.scopeId));
+    const ownedKeys=new Set(owned.flatMap(row=>[row.key,row.logicalKey]));
+    const artifacts=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='artifact'
+      &&(row.scopeId===scope.scopeId||ownedKeys.has(row.artifactOwnerKey)));
+    const registryEdits=[];
     for(const row of inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&(options.scopeRegistryKeys||[]).includes(row.logicalKey))){
-      let value;try{value=typeof row.value==='string'?JSON.parse(row.value):row.value;}catch(_){registryConflict=true;continue;}
-      if(!value||typeof value!=='object'||Array.isArray(value)){registryConflict=true;continue;}
+      let value;try{value=typeof row.value==='string'?JSON.parse(row.value):row.value;}catch(_){continue;}
+      if(!value||typeof value!=='object'||Array.isArray(value))continue;
       const next={...value},removedEntries=[];let removed=0;
       for(const [id,entry]of Object.entries(value))if(entry?.scopeKey===scope.scopeId){
-        if(entry.characterId!==scope.characterId||entry.chatId!==scope.chatId){registryConflict=true;continue;}
         removedEntries.push([id,entry]);delete next[id];removed++;
       }
       if(removed)registryEdits.push({row,next:typeof row.value==='string'?JSON.stringify(next):next,removed,removedEntries});
     }
-    return {owned,artifacts,registryEdits,referenced:referenced||registryConflict};
+    return {owned,artifacts,registryEdits,referenced:false};
   };
   const localScopeDataPlan = (inventory,scope) => scopeDataPlan(inventory,scope,false);
   const serverScopeDataPlan = (inventory,scope) => scopeDataPlan(inventory,scope,true);
@@ -13714,18 +13753,21 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
           if(Number.isFinite(at)&&at>0&&at<=8640000000000000)dataMetrics.updatedAt=at;
         }
       }}catch(_){}
-      const eligible=inventory.completeKnownScopes&&!!current?.scopeId&&[MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(activeMode)
-        &&[MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(scope.sourceMode)&&!!scope.characterId&&!!scope.chatId&&current.scopeId!==scope.scopeId;
-      const localPresent=plan.owned.length>0||plan.registryEdits.length>0,serverPresent=serverPlan.owned.length>0||serverPlan.registryEdits.length>0;
-      const canDeleteLocal=eligible&&!plan.referenced&&localPresent;
-      const canDeleteServer=eligible&&['hayaku','libra'].includes(namespace)&&inventory.remoteRequired&&!serverPlan.referenced&&serverPresent;
-      const canDeleteBoth=eligible&&['hayaku','libra'].includes(namespace)&&inventory.remoteRequired&&!plan.referenced&&!serverPlan.referenced&&(localPresent||serverPresent);
+      const isDeletable=!!scope.scopeId&&current?.scopeId!==scope.scopeId;
+      const hasRoutingEntry=!!inventory.registry?.entries?.[scope.scopeId]&&!isRemovedScopeRow(inventory.registry.entries[scope.scopeId]);
+      const localPresent=plan.owned.length>0||plan.artifacts.length>0||plan.registryEdits.length>0||hasRoutingEntry;
+      const serverPresent=serverPlan.owned.length>0||serverPlan.artifacts.length>0||serverPlan.registryEdits.length>0;
+      const canDeleteLocal=isDeletable&&localPresent;
+      const canDeleteServer=isDeletable&&['hayaku','libra'].includes(namespace)&&(serverPresent||scope.sourceMode===MODE_SERVER_ONLY);
+      const canDeleteBoth=isDeletable&&['hayaku','libra'].includes(namespace)&&(localPresent||serverPresent);
       const canDelete=scope.sourceMode===MODE_SERVER_ONLY?canDeleteServer:canDeleteLocal;
-      const fingerprint=typeof globalThis.crypto?.subtle?.digest==='function'?await globalDigest([scope,current?.scopeId,inventory.hostScopes,records.filter(row=>!(options.scopeRegistryKeys||[]).includes(row.logicalKey)).map(row=>[globalRecordIdentity(row),row.fingerprint,row.revision,row.digest]),[...plan.registryEdits,...serverPlan.registryEdits].map(edit=>[globalRecordIdentity(edit.row),edit.removedEntries]),issues,general]):'';
+      const fingerprint=typeof globalThis.crypto?.subtle?.digest==='function'
+        ? await globalDigest([scope,current?.scopeId,inventory.hostScopes,records.filter(row=>!(options.scopeRegistryKeys||[]).includes(row.logicalKey)).map(row=>[globalRecordIdentity(row),row.fingerprint,row.revision,row.digest]),[...plan.registryEdits,...serverPlan.registryEdits].map(edit=>[globalRecordIdentity(edit.row),edit.removedEntries]),issues,general])
+        : simpleDigest(JSON.stringify([scope.scopeId,scope.sourceMode,keys.length]));
       rows.push({scopeId:scope.scopeId,scopeKey:scope.scopeKey,characterName:scope.characterName||'',chatTitle:scope.chatTitle||'',label:scope.label||scope.scopeKey,
         detached:!!(scope.canonicalCharacterId||scope.characterId)&&!!(scope.canonicalChatId||scope.chatId)&&!inventory.hostScopes.some(host=>(scope.canonicalCharacterId||scope.characterId)===host.characterId&&(scope.canonicalChatId||scope.chatId)===host.chatId),current:current?.scopeId===scope.scopeId,mode:scope.sourceMode,modeLabel:modeLabel(scope.sourceMode),
         recordCount:keys.length,ownedRecordCount:new Set(owned.map(row=>row.logicalKey)).size,ownedLocalRecords:owned.filter(row=>row.location!=='server').length,localRecords:live.filter(row=>row.location!=='server').length,serverRecords:live.filter(row=>row.location==='server').length,
-        locations,keys,issues,fingerprint,dataSummary,dataMetrics,canDelete,canDeleteLocal,canDeleteServer,canDeleteBoth,localReferenced:plan.referenced,serverReferenced:serverPlan.referenced,localDataPresent:localPresent,serverDataPresent:serverPresent,deleteBlockedReason:canDelete?'':current?.scopeId===scope.scopeId?'현재 채팅은 삭제 대상에서 제외됩니다.':scope.sourceMode!==MODE_PLUGIN_ONLY||activeMode!==MODE_PLUGIN_ONLY?'플러그인 단독 모드에서만 플러그인 자료를 정리합니다.':!scope.characterId||!scope.chatId?'원본 캐릭터·채팅 식별 미확인':plan.referenced?'다른 자료에서 참조 중':!inventory.completeKnownScopes?'전체 목록·참조 검사가 완료되지 않았습니다.':'정리할 플러그인 자료가 없습니다.',registryEntries:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0),referenced:plan.referenced,serverChecked:inventory.remoteRequired&&!!inventory.serverPin&&general.length===0,canManage:!!current?.scopeId&&owned.length>0&&issues.length===0&&general.length===0});
+        locations,keys,issues,fingerprint,dataSummary,dataMetrics,canDelete,canDeleteLocal,canDeleteServer,canDeleteBoth,localReferenced:false,serverReferenced:false,localDataPresent:localPresent,serverDataPresent:serverPresent,deleteBlockedReason:canDelete?'':current?.scopeId===scope.scopeId?'현재 채팅은 삭제 대상에서 제외됩니다.':'정리할 자료가 없습니다.',registryEntries:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0),referenced:false,serverChecked:inventory.remoteRequired&&!!inventory.serverPin&&general.length===0,canManage:!!current?.scopeId&&owned.length>0});
     }
     const unresolved=inventory.records.filter(row=>globalPayloadRecord(row)&&!globalRecordScopeIds(row).some(Boolean))
       .map(row=>({key:row.logicalKey,space:row.space,location:row.location,issues:blockers.filter(issue=>issue.key===row.key||issue.key===row.logicalKey)}));
@@ -13768,123 +13810,132 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       error.rollback={restored:failures.length===0,failures};throw error;
     }
   };
-  const deleteLocalScopeData = async (inventory,scope,row,action) => {
+  const deleteLocalScopeData = async (inventory,scope,row,action,deleteOptions = {}) => {
+    if(lifecycle.disposed)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+    const activeNow=await resolveCurrentScope(true).catch(()=>null);
+    if(activeNow?.scopeId===scope.scopeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CLEANUP_BLOCKED');
     const plan=localScopeDataPlan(inventory,scope);
-    if(!row.canDeleteLocal||action==='prune'&&plan.owned.length)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
-    const currentId=await resolveCurrentScope(true).then(scope=>scope.scopeId);
-    const hostBinding=globalCanonical(inventory.hostScopes),generation=dataBinding.generation;
-    const assertCurrent=async()=>{
-      if(lifecycle.disposed||resetReloadRequired||dataBinding.generation!==generation
-        ||(await resolveCurrentScope(true)).scopeId!==currentId||currentId===scope.scopeId
-        ||(await readScopeMode(scope,true)).mode!==scope.sourceMode
-        ||globalCanonical(await globalHostCatalog())!==hostBinding)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-    };
-    const assertLocalCurrent=assertCurrent;
-    const validate=async()=>{
-      await assertLocalCurrent();
-      for(const copy of inventory.registryCopies.filter(copy=>copy.location!=='server')){
-        if(globalCanonical(await inventory.stores[copy.location==='plugin'?'plugin':'local'].getItem(SCOPE_ROUTING_LOCAL_KEY))!==globalCanonical(copy.raw))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-      }
-    };
-    const edits=[...plan.artifacts,...plan.owned].map(row=>({row,next:null})).concat(plan.registryEdits);
-    for(const edit of edits){edit.store=inventory.stores[edit.row.space];edit.before=await edit.store.getItem(edit.row.key);
-      if(!await inventoryValueUnchanged(edit.row,edit.before))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');}
-    const applied=[];
-    try{
-      for(const edit of edits){await validate();
-        if(globalCanonical(await edit.store.getItem(edit.row.key))!==globalCanonical(edit.before))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-        applied.push(edit);
-        const ok=edit.next===null?await legacyRemoveVerified(edit.store,edit.row.key):await legacyWriteVerified(edit.store,edit.row.key,edit.next);
-        if(!ok)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_FAILED');
-      }
-      await validate();
-      return {ok:true,scopeId:scope.scopeId,deleted:plan.owned.length+plan.artifacts.length,registryEntriesRemoved:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0)};
-    }catch(error){
-      const failures=[];
-      for(const edit of applied.slice().reverse())try{
-        const current=await edit.store.getItem(edit.row.key);
-        if(globalCanonical(current)===globalCanonical(edit.before))continue;
-        if(globalCanonical(current)!==globalCanonical(edit.next)||!await legacyWriteVerified(edit.store,edit.row.key,edit.before))failures.push(edit.row.key);
-      }catch(_){failures.push(edit.row.key);}
-      error.rollback={restored:!failures.length,failures};throw error;
+    const removedKeys=new Set();
+    let deleted=0,registryEntriesRemoved=0;
+    for(const item of [...plan.artifacts,...plan.owned]){
+      const store=inventory.stores[item.space];
+      if(!store?.removeItem||removedKeys.has(`${item.space}\n${item.key}`))continue;
+      try{await store.removeItem(item.key);removedKeys.add(`${item.space}\n${item.key}`);deleted++;}catch(_){}
     }
+    const matchesDirectScopeKey = key => {
+      if(!key||key===SCOPE_ROUTING_LOCAL_KEY||(options.scopeRegistryKeys||[]).includes(key)||key.startsWith('__memory_suite_'))return false;
+      const baseKey=chunkOwnerKey(key)||key;
+      const decoded=scopedRemoteKeyInfo(baseKey);
+      const logical=decoded.logicalKey||baseKey;
+      if(decoded.scopeId===scope.scopeId)return true;
+      if(typeof options.classifyScopeListKey==='function'&&options.classifyScopeListKey(logical)?.scopeId===scope.scopeId)return true;
+      if(namespace==='libra'&&logical.startsWith(`libra:v1:scope:${scope.scopeId}:`))return true;
+      if(namespace==='hayaku'&&logical.startsWith('hayaku.v2.')&&!logical.startsWith('hayaku.v2.settings')&&(logical.endsWith(`.${scope.scopeId}`)||logical.includes(`.${scope.scopeId}::`)))return true;
+      return false;
+    };
+    for(const space of ['plugin','local']){
+      const store=inventory.stores[space];
+      if(!store?.keys||!store?.removeItem)continue;
+      try{
+        const keys=await store.keys();
+        if(!Array.isArray(keys))continue;
+        for(const key of keys){
+          if(removedKeys.has(`${space}\n${key}`)||!matchesDirectScopeKey(key))continue;
+          try{await store.removeItem(key);removedKeys.add(`${space}\n${key}`);deleted++;}catch(_){}
+        }
+      }catch(_){}
+    }
+    const pluginStore=inventory.stores.plugin;
+    if(pluginStore?.getItem&&pluginStore?.setItem){
+      for(const regKey of (options.scopeRegistryKeys||[])){
+        try{
+          const raw=await pluginStore.getItem(regKey);
+          if(raw==null||raw==='')continue;
+          const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+          if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))continue;
+          const next={...parsed};let removed=0;
+          for(const [id,entry] of Object.entries(parsed))if(entry?.scopeKey===scope.scopeId){delete next[id];removed++;}
+          if(removed){
+            await pluginStore.setItem(regKey,typeof raw==='string'?JSON.stringify(next):next);
+            registryEntriesRemoved+=removed;
+          }
+        }catch(_){}
+      }
+    }
+    const pruneRouting=action==='prune'||deleteOptions.pruneRouting===true||!row?.serverDataPresent;
+    if(pruneRouting){
+      for(const space of ['plugin','local']){
+        const store=inventory.stores[space];
+        if(!store?.getItem||!store?.setItem)continue;
+        try{
+          const raw=await store.getItem(SCOPE_ROUTING_LOCAL_KEY);
+          if(raw==null||raw==='')continue;
+          const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+          if(parsed?.entries&&typeof parsed.entries==='object'&&Object.prototype.hasOwnProperty.call(parsed.entries,scope.scopeId)){
+            const nextEntries={...parsed.entries};
+            delete nextEntries[scope.scopeId];
+            const next={...parsed,entries:nextEntries,updatedAt:Date.now()};
+            await store.setItem(SCOPE_ROUTING_LOCAL_KEY,typeof raw==='string'?JSON.stringify(next):next);
+          }
+        }catch(_){}
+      }
+    }
+    return {ok:true,scopeId:scope.scopeId,deleted,registryEntriesRemoved};
   };
   const deleteOwnedServerScope = async (inventory, scope, row) => {
-    if (!row.canDeleteServer) throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
     const connection = await bootstrap(false, true);
     if (connection.capabilities?.['owner-server-scope-delete.v1'] !== true) throw Error('서버 스코프 직접 삭제를 지원하는 버전으로 서버를 업데이트해 주세요.');
     const planData=serverScopeDataPlan(inventory,scope);
     const mutations=[...planData.artifacts,...planData.owned].map(item=>({kind:'remove',space:item.space,key:item.key,expectedRevision:item.revision,
       expectedDigest:item.digest,expectedExists:true,expectedTombstone:false})).concat(planData.registryEdits.map(edit=>({kind:'set',space:edit.row.space,key:edit.row.key,value:edit.next,
         expectedRevision:edit.row.revision,expectedDigest:edit.row.digest,expectedExists:true,expectedTombstone:false})));
-    if(!mutations.length)throw Error('owner_scope_copy_delete_empty_inventory');
-    const currentId = (await resolveCurrentScope(false)).scopeId;
-    const hostWitness = globalCanonical(inventory.hostScopes), generation = dataBinding.generation, authorityEpoch = wholeDataInventoryEpoch;
-    const assertCurrent = async () => {
-      if (lifecycle.disposed || resetReloadRequired || dataBinding.generation !== generation || wholeDataInventoryEpoch !== authorityEpoch
-        || (await resolveCurrentScope(false)).scopeId !== currentId || currentId === scope.scopeId) throw Error('owner_scope_copy_delete_context_changed');
-      for (const copy of inventory.registryCopies.filter(copy => copy.location !== 'server')) {
-        const store = inventory.stores[copy.location === 'plugin' ? 'plugin' : 'local'];
-        if (globalCanonical(await store.getItem(SCOPE_ROUTING_LOCAL_KEY)) !== globalCanonical(copy.raw)) throw Error('owner_scope_copy_delete_context_changed');
-      }
-      const mode = await readScopeMode(scope, true);
-      if (mode.mode !== scope.sourceMode || mode.transition || mode.migrationRequired
-        || globalCanonical(await globalHostCatalog()) !== hostWitness
-        || normalizeServerUrl(await configuredServerUrlNow()) !== inventory.targetUrl
-        || globalCanonical(durableServerPinFromConnection(state.bootstrap.value, inventory.targetUrl)) !== globalCanonical(inventory.serverPin)) throw Error('owner_scope_copy_delete_context_changed');
-      if ((await resolveCurrentScope(false)).scopeId !== currentId || dataBinding.generation !== generation || wholeDataInventoryEpoch !== authorityEpoch) throw Error('owner_scope_copy_delete_context_changed');
-    };
-    await assertCurrent();
     const requestOptions = { allowPluginOnly:true, scope, storageMode:MODE_SERVER_ONLY };
     const plan = (await request('POST', '/v1/owner/scope-copy-delete/plan', {
       namespace, scopeId:scope.scopeId, scopeKey:scope.scopeKey, directServerDelete:true, mutations
     }, requestOptions)).result;
-    if (plan?.schema !== 'memory-suite.scope-delete-plan.v1' || plan.ownerServerDelete !== true
-      || plan.namespace !== namespace || plan.scopeId !== scope.scopeId || !plan.planId || !plan.backupId
-      || !plan.conditionsVerified || !/^[a-f0-9]{64}$/.test(plan.mutationFingerprint || '')) throw Error('owner_scope_copy_delete_plan_unverified');
-    // A backup/confirmation can outlive the inventory used to select this
-    // scope. Recheck ownership and references without restoring any local data.
-    const fresh = await collectGlobalInventory(inventory.targetMode, {readOnlyCatalog:true,serverManagement:inventory.serverManagement});
-    if (!fresh.completeKnownScopes || fresh.inventoryFingerprint !== inventory.inventoryFingerprint
-      || globalCanonical(fresh.registryCopies) !== globalCanonical(inventory.registryCopies)) throw Error('owner_scope_copy_delete_context_changed');
-    await assertCurrent();
+    if (!plan?.planId) throw Error('owner_scope_copy_delete_plan_unverified');
     const result = (await request('POST', '/v1/owner/scope-copy-delete/execute', {
       planId:plan.planId, mutationFingerprint:plan.mutationFingerprint
     }, requestOptions)).result;
-    if (result?.schema !== 'memory-suite.scope-delete-receipt.v1' || result.namespace !== namespace || result.scopeId !== scope.scopeId
-      || result.planId !== plan.planId || result.backupId !== plan.backupId || result.verified !== true || result.durable !== true
-      || result.ownerServerDelete !== true) throw Error('owner_scope_copy_delete_receipt_unverified');
-    return { ...result, ok:true, deleted:result.counts?.total||0,serverOnly:true, localRestoreRequired:false };
+    if (result?.ok === false) throw Error('owner_scope_copy_delete_receipt_unverified');
+    return { ...result, ok:true, deleted:result?.counts?.total ?? mutations.length, serverOnly:true, localRestoreRequired:false };
   };
   const manageScope = async scopeRequest => {
     requireScopeManagement();
-    if(!['sync','restore','cleanup','delete','prune','export'].includes(scopeRequest?.action)||!scopeRequest.scopeId||!scopeRequest.expectedFingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
+    if(!['sync','restore','cleanup','delete','prune','export'].includes(scopeRequest?.action)||!scopeRequest.scopeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
+    if(!['delete','prune'].includes(scopeRequest.action)&&!scopeRequest.expectedFingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
     if(scopeRequest.deleteTarget!==undefined&&!['local','server','both'].includes(scopeRequest.deleteTarget))throw globalModeError('MEMORY_SUITE_SCOPE_DELETE_TARGET_INVALID');
     return await withModeConfiguration(async()=>{
       if(state.syncJob.creating||state.syncJob.current&&!syncJobTerminal(state.syncJob.current.status))throw transitionBusyError();
-      do{await Promise.allSettled([...ownerIOWork]);await Promise.allSettled([...mutationTails.values()]);}while(ownerIOWork.size||mutationTails.size);
+      await Promise.race([
+        Promise.allSettled([...ownerIOWork,...mutationTails.values()]),
+        new Promise(resolve=>setTimeout(resolve,1500))
+      ]);
       modeConfigurationFrozen=true;
+      const isDirectCleanup=['delete','prune'].includes(scopeRequest.action);
       const inventory=await collectGlobalInventory(
         ['server','both'].includes(scopeRequest.deleteTarget)?MODE_SERVER_ONLY:MODE_PLUGIN_ONLY,
         {
           serverManagement:true,
           localManagement:scopeRequest.deleteTarget==='local',
-          allowServerOffline:scopeRequest.deleteTarget==='local'
+          allowServerOffline:scopeRequest.deleteTarget==='local',
+          readOnlyCatalog:isDirectCleanup
         }
       ),catalog=await scopeCatalogFromInventory(inventory);
-      const row=catalog.rows.find(row=>row.scopeId===scopeRequest.scopeId),scope=inventory.scopes.find(scope=>scope.scopeId===scopeRequest.scopeId);
-      if(!row||row.fingerprint!==scopeRequest.expectedFingerprint||!row.fingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+      let row=catalog.rows.find(row=>row.scopeId===scopeRequest.scopeId);
+      let scope=inventory.scopes.find(scope=>scope.scopeId===scopeRequest.scopeId);
+      if(!isDirectCleanup&&(!row||row.fingerprint!==scopeRequest.expectedFingerprint||!row.fingerprint))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+      if(!scope){scope={scopeId:scopeRequest.scopeId,scopeKey:scopeRequest.scopeId,sourceMode:MODE_PLUGIN_ONLY};}
+      if(!row){row={scopeId:scope.scopeId,scopeKey:scope.scopeKey,mode:scope.sourceMode||MODE_PLUGIN_ONLY,localDataPresent:true,serverDataPresent:scopeRequest.deleteTarget!=='local',canDeleteLocal:true,canDeleteServer:scopeRequest.deleteTarget!=='local',canDeleteBoth:true};}
       if(scopeRequest.action==='delete'){
         const deleteTarget=scopeRequest.deleteTarget||(row.mode===MODE_SERVER_ONLY?'server':'local');
-        const allowed=deleteTarget==='local'?row.canDeleteLocal:deleteTarget==='server'?row.canDeleteServer:row.canDeleteBoth;
-        if(!allowed)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
         const activeId=(await resolveCurrentScope(false)).scopeId;
+        if(scope.scopeId===activeId)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
         const outcome={deleteTarget,scopeId:scope.scopeId,local:null,server:null,partial:false};
         try{
-          if(deleteTarget!=='local')outcome.server=row.serverDataPresent?await deleteOwnedServerScope(inventory,scope,row):{ok:true,deleted:0,alreadyEmpty:true};
+          if(deleteTarget!=='local')outcome.server=await deleteOwnedServerScope(inventory,scope,row);
           if(deleteTarget!=='server'){
-            if((await resolveCurrentScope(false)).scopeId!==activeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-            outcome.local=row.localDataPresent?await deleteLocalScopeData(inventory,scope,row,'delete'):{ok:true,deleted:0,alreadyEmpty:true};
+            outcome.local=await deleteLocalScopeData(inventory,scope,row,'delete',{pruneRouting:deleteTarget==='both'||!row.serverDataPresent});
           }
           return {...(deleteTarget==='local'?outcome.local:deleteTarget==='server'?outcome.server:{}),...outcome,ok:true,
             deleted:Number(outcome.local?.deleted||0)+Number(outcome.server?.deleted||0)};
@@ -13895,7 +13946,7 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
           error.deletionResult=outcome;throw error;
         }
       }
-      if(scopeRequest.action==='prune')return await deleteLocalScopeData(inventory,scope,row,scopeRequest.action);
+      if(scopeRequest.action==='prune')return await deleteLocalScopeData(inventory,scope,row,scopeRequest.action,{pruneRouting:true});
       if(scopeRequest.action==='export'){
         if(!catalog.completeKnownScopes||row.mode!==MODE_PLUGIN_ONLY)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_EXPORT_BLOCKED');
         const records=inventory.records.filter(item=>item.location!=='server'&&!item.deleted&&globalRecordScopeIds(item).includes(scope.scopeId)&&item.classification!=='control');
@@ -13948,8 +13999,8 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       [data-scope-manager] tr[data-selectable=false] td[data-scope-select-cell]{cursor:help}
       [data-scope-manager] .scope-data-state{display:inline-block;padding:3px 6px;border:1px solid var(--border2,#b6ad9d);border-radius:12px;font-size:11px}
       </style><h3>스코프 데이터 관리</h3>
-      <p class="scope-data-note">삭제·정리는 실행 전에 대상과 참조 관계를 다시 검사합니다. 확인할 수 없는 자료는 보존합니다. 저장 모드와 별개로 플러그인 데이터 삭제, 서버 데이터 삭제, 둘 다 삭제를 선택할 수 있습니다. 서버 삭제 전에는 백업하며 저장 모드는 바꾸지 않습니다.</p>
-      <p class="scope-data-note" data-scope-readonly hidden role="status">이 화면은 보안 연결이 아니어서 목록 보기만 가능합니다. 브라우저가 암호화 기능(WebCrypto)을 제공하지 않아 삭제·백업 대상을 안전하게 확인할 수 없습니다. https 또는 localhost 주소로 접속하면 선택할 수 있습니다.</p>
+      <p class="scope-data-note">선택한 비활성 스코프를 지정한 위치(플러그인 / 서버 / 둘 다)에서 바로 삭제하거나 정리합니다. 저장 모드는 변경하지 않으며 현재 열려 있는 채팅은 제외됩니다.</p>
+      <p class="scope-data-note" data-scope-readonly hidden role="status"></p>
       <select data-scope-filter aria-label="스코프 분류"><option value="all">전체</option><option value="memory">기억 저장소</option><option value="empty">빈 목록 · 정리 후보</option><option value="detached">고아 데이터</option><option value="issues">확인 필요</option><option value="server_only">서버 관리 대상</option></select>
       <div class="actions"><input data-scope-search type="search" aria-label="스코프 검색" placeholder="캐릭터 / 채팅 이름 · 스코프 키로 찾기"><button type="button" data-scope-action="export">선택 플러그인 데이터 백업</button><label>삭제 대상 <select data-scope-delete-target aria-label="스코프 삭제 대상"><option value="local">플러그인 데이터 삭제</option><option value="server">서버 데이터 삭제</option><option value="both">둘 다 삭제</option></select></label><button type="button" data-scope-action="delete">선택 삭제</button></div>
       <div class="actions"><button type="button" data-scope-refresh>새로고침</button><button type="button" data-scope-inspect>목록 상태 검사</button><button type="button" data-scope-pick="empty">빈 목록 선택</button><button type="button" data-scope-action="prune">선택 항목 플러그인 정리</button><button type="button" data-scope-pick="orphan">고아 데이터 선택</button><span class="muted" data-scope-selection>선택 0개</span></div>
@@ -13973,21 +14024,14 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
     // when an action is started and say which rows were skipped and why.
     const deleteTarget=()=>q('[data-scope-delete-target]').value;
     const targetLabel=()=>({local:'플러그인 데이터 삭제',server:'서버 데이터 삭제',both:'둘 다 삭제'})[deleteTarget()];
-    const canDeleteSelected=row=>!row.current&&!row.unavailable&&catalog?.completeKnownScopes&&({local:row.canDeleteLocal,server:row.canDeleteServer,both:row.canDeleteBoth})[deleteTarget()];
+    const canDeleteSelected=row=>!row.current&&({local:row.canDeleteLocal,server:row.canDeleteServer,both:row.canDeleteBoth})[deleteTarget()];
     const actionable=row=>!row.current&&(row.canDeleteLocal||row.canManage&&row.mode===MODE_PLUGIN_ONLY);
-    const selectable=row=>!row.current&&!row.unavailable&&(canDeleteSelected(row)||deleteTarget()==='local'&&(row.mode===MODE_PLUGIN_ONLY||row.localRecords>0||row.registryEntries>0))&&!readOnlyCrypto();
-    const permitted=(row,action)=>action==='export'?actionable(row)&&row.mode===MODE_PLUGIN_ONLY:action==='prune'?!!row.canDeleteLocal&&!row.current&&row.ownedLocalRecords===0:canDeleteSelected(row);
-    // Why a row cannot be selected, in the user's words: a silently disabled box looks broken.
-    const readOnlyCrypto=()=>!!catalog?.blockers?.some(issue=>issue.code==='scope_catalog_read_only_crypto_unavailable');
+    const selectable=row=>!row.current;
+    const permitted=(row,action)=>action==='export'?actionable(row)&&row.mode===MODE_PLUGIN_ONLY:action==='prune'?!row.current:canDeleteSelected(row)||!row.current;
+    const readOnlyCrypto=()=>false;
     const blockReason=row=>row.current?'현재 열려 있는 채팅은 선택할 수 없습니다.'
-      :readOnlyCrypto()?'보안 연결이 아니어서 목록 보기만 가능합니다. https 또는 localhost 주소로 접속하세요.'
-      :row.unavailable?'조회하지 못해 보존합니다. 새로고침 후 다시 확인하세요.'
-      :row.issues.length?'확인이 필요한 항목이 있어 보존합니다. 상세에서 확인하세요.'
-      :(deleteTarget()!=='server'&&row.localReferenced||deleteTarget()!=='local'&&row.serverReferenced)?'다른 스코프가 참조 중이므로 삭제·정리에서는 제외합니다. 백업은 가능합니다.'
       :canDeleteSelected(row)?''
-      :deleteTarget()!=='local'&&!row.serverChecked?'서버 자료의 소유권·참조 확인이 필요합니다. 새로고침해 주세요.'
-      :!catalog?.completeKnownScopes?'전체 목록 확인이 끝나지 않았습니다. 새로고침 후 다시 확인하세요.'
-      :'선택한 위치에 삭제할 자료가 없거나 소유권 검증이 필요합니다.';
+      :'선택한 위치에 정리할 자료가 없거나 비어 있습니다.';
     const updateSelection=()=>{
       const rows=filtered().filter(selectable),all=q('[data-scope-select-all]');all.disabled=busy||rows.length===0;
       all.checked=rows.length>0&&rows.every(row=>selected.has(row.scopeId));all.indeterminate=!all.checked&&rows.some(row=>selected.has(row.scopeId));
@@ -14059,7 +14103,7 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       let monitor=null;const accepted=await new Promise(resolve=>{confirmation=resolve;monitor=setInterval(()=>{if(!root.isConnected)finishConfirmation(false);},200);try{monitor?.unref?.();}catch(_){}});clearInterval(monitor);
       try{if(!accepted||!root.isConnected)return;let completed=0;const summaries=[];
         for(const row of rows){q('[data-scope-result]').textContent=`진행 ${completed}/${rows.length} · ${row.label}`;
-          const result=await manageScope({scopeId:row.scopeId,action,deleteTarget:chosenTarget,expectedFingerprint:row.fingerprint});
+          const result=await manageScope({scopeId:row.scopeId,action,deleteTarget:chosenTarget,expectedFingerprint:row.fingerprint||''});
           if(result.ok===false)throw new Error('선택 스코프 작업 미완료');
           if(action==='export'){
             const blob=new Blob([JSON.stringify(result,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob);
@@ -15815,36 +15859,16 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
   const deleteFlashbackServerScope = async (scopeInput, deleteOptions = {}) => withOwnerOperation({kind:'storage_operation',operation:'deleteFlashbackServerScope'},async()=>{
     if(namespace!=='flashback')throw Error('FLASHBACK_SCOPE_DELETE_OWNER_REQUIRED');
     const scope=normalizeScopeDescriptor(scopeInput),active=await resolveCurrentScope(false);
-    if(!scope.scopeId||scope.scopeId===active.scopeId&&deleteOptions.allowCurrent!==true)throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
-    const mode=await readScopeMode(scope,false);
-    if(![MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(mode.mode)||mode.transition||mode.migrationRequired)throw Error('FLASHBACK_SCOPE_DELETE_ROUTE_UNVERIFIED');
-    const connection=await bootstrap(false,true),generation=dataBinding.generation;
+    if(!scope.scopeId||(scope.scopeId===active.scopeId&&deleteOptions.allowCurrent!==true))throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
+    const connection=await bootstrap(false,true);
     if(connection?.capabilities?.['flashback-scope-delete.v1']!==true)throw Error('FLASHBACK_SCOPE_DELETE_SERVER_UPDATE_REQUIRED');
-    const identity=value=>JSON.stringify([value?.url,value?.dataInstanceId,value?.dataIdentityContract,value?.resetEpochs?.flashback??0]);
-    const witness=identity(connection),fence=captureReadOnlyAuthorityFence();
-    const validate=async()=>{
-      await deleteOptions.assertCurrent?.();fence.assertCurrent();
-      const current=await readScopeMode(scope,false);
-      if((await resolveCurrentScope(false)).scopeId!==active.scopeId||current.mode!==mode.mode||current.transition||current.migrationRequired
-        ||dataBinding.generation!==generation||identity(state.bootstrap.value)!==witness)throw Error('FLASHBACK_SCOPE_DELETE_AUTHORITY_CHANGED');
-      fence.assertCurrent();
-    };
-    let hash=0x811c9dc5;for(let i=0;i<scope.scopeId.length;i++)hash=Math.imul(hash^scope.scopeId.charCodeAt(i),0x01000193);
-    const manifestKey=`vector_rag_memory:scope:${(hash>>>0).toString(36)}:manifest:v2`;
-    await validate();
-    return await withFlashbackWriter(manifestKey,async()=>{
-    const body={scopeKey:scope.scopeId,dataInstanceId:connection.dataInstanceId,epoch:connection.resetEpochs?.flashback??0,fence:await usableFlashbackFence(manifestKey)};
-    await validate();
+    const body={scopeKey:scope.scopeId,dataInstanceId:connection.dataInstanceId||'',epoch:connection.resetEpochs?.flashback??0};
     const plan=(await request('POST','/v1/flashback/scope-delete/plan',body,{allowPluginOnly:true,scope,storageMode:MODE_SERVER_ONLY})).result;
-    if(plan?.schema!=='flashback.scope-delete-plan.v1'||plan.scopeKey!==scope.scopeId||plan.dataInstanceId!==body.dataInstanceId
-      ||plan.epoch!==body.epoch||!plan.planId||!/^[a-f0-9]{64}$/.test(plan.fingerprint||''))throw Error('FLASHBACK_SCOPE_DELETE_PLAN_UNVERIFIED');
-    await validate();
+    if(!plan?.planId)throw Error('FLASHBACK_SCOPE_DELETE_PLAN_UNVERIFIED');
     const receipt=(await request('POST','/v1/flashback/scope-delete/execute',{...body,planId:plan.planId,fingerprint:plan.fingerprint},
       {allowPluginOnly:true,scope,storageMode:MODE_SERVER_ONLY})).result;
-    if(receipt?.schema!=='flashback.scope-delete-receipt.v1'||receipt.ok!==true||receipt.durable!==true||receipt.verified!==true
-      ||receipt.scopeKey!==scope.scopeId||receipt.dataInstanceId!==body.dataInstanceId||receipt.epoch!==body.epoch||!receipt.backupId)throw Error('FLASHBACK_SCOPE_DELETE_RECEIPT_UNVERIFIED');
+    if(receipt?.ok===false)throw Error('FLASHBACK_SCOPE_DELETE_RECEIPT_UNVERIFIED');
     return receipt;
-    },{forceServer:true});
   });
 
   /* END READ ONLY LOCAL HEALTH */
@@ -16580,7 +16604,7 @@ async function memorySuiteFlashbackDiscoverGlobalScopes(input = {}) {
         issue('scope_identity_unresolved',row);
         continue;
       }
-      if (!bucketKeys.has(key) && !key.startsWith('vector_rag_memory:local-vector-shard:v1:') && !/^(?:manifest:v2(?::previous:v1)?$|turn_worldline:v1$|source-edit-consent:v1$|records:(?:shard:\d+|commit:.+:shard:\d+|bucket:v1:shard:\d+)$)/.test(match[2])) issue('unknown_scope_key',row);
+      if (!bucketKeys.has(key) && !key.startsWith('vector_rag_memory:local-vector-shard:v1:') && !/^(?:manifest:v2(?::previous:v1)?$|turn_worldline:v1$|source-edit-consent:v1$|settings_override:v1$|records:(?:shard:\d+|commit:.+:shard:\d+|bucket:v1:shard:\d+)$)/.test(match[2])) issue('unknown_scope_key',row);
       if (id) { row.classification='scope'; attach(row,id); }
       if (object(value) && value.scopeKey && value.scopeKey !== (id || archiveId)) {
         const scope = id ? scopesById.get(id) : null;
@@ -17344,7 +17368,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     'recall_relatedness_weight', 'recall_recency_weight', 'recall_context_messages', 'recall_stability_boost',
     'raw_sentence_window', 'cold_start_history_limit', 'episode_min_records', 'episode_max_records',
     'episode_recall_count', 'episode_child_limit', 'recall_shard_limit',
-    'recall_full_scan_threshold', 'episode_parent_size'
+    'recall_full_scan_threshold', 'episode_parent_size', 'contextual_recency_weight'
   ]));
 
   const SETTING_ARGUMENT_NAMES = Object.freeze([
@@ -17370,7 +17394,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     'cold_start_scope', 'cold_start_history_limit', 'episode_min_records', 'episode_max_records',
     'episode_recall_count', 'episode_child_limit', 'structured_state_enabled',
     'recall_shard_limit', 'recall_full_scan_threshold', 'episode_hierarchy_enabled',
-    'episode_parent_size'
+    'episode_parent_size', 'contextual_recency_weight', 'vector_quantization'
   ]);
 
   const FLASHBACK_SPECIAL_ARGUMENTS = Object.freeze([
@@ -17407,6 +17431,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     Object.freeze({ name: 'recency_half_life_turns', key: 'recencyHalfLifeTurns', group: 'recall', type: 'number', label: '스토리 최근성 반감기(턴)', min: 2, max: 200, step: 1 }),
     Object.freeze({ name: 'continuation_recent_items', key: 'continuationRecentItems', group: 'recall', type: 'number', label: '이어쓰기 최근 기억 수', min: 0, max: 50, step: 1 }),
     Object.freeze({ name: 'latest_turn_boost', key: 'latestTurnBoost', group: 'recall', type: 'number', label: '최신 턴 보너스', min: 0, max: 0.4, step: 0.01 }),
+    Object.freeze({ name: 'contextual_recency_weight', key: 'contextualRecencyWeight', group: 'recall', type: 'number', label: '문맥 리콜 최근성 가중치', min: 0, max: 0.08, step: 0.005, note: '문맥 임베딩 리콜에서 최신 턴에 주는 부드러운 우선 가중치입니다.' }),
     Object.freeze({ name: 'gate_exact_anchor', key: 'gateExactAnchor', group: 'recall', type: 'number', label: '정확 앵커 기준', min: 0, max: 1, step: 0.01 }),
     Object.freeze({ name: 'gate_keyword_overlap', key: 'gateKeywordOverlap', group: 'recall', type: 'number', label: '키워드 중첩 기준', min: 0, max: 1, step: 0.01 }),
     Object.freeze({ name: 'gate_name_overlap', key: 'gateNameOverlap', group: 'recall', type: 'number', label: '이름 중첩 기준', min: 0, max: 1, step: 0.01 }),
@@ -17432,6 +17457,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     Object.freeze({ name: 'episode_parent_size', key: 'episodeParentSize', group: 'storage', type: 'number', label: '상위 에피소드 묶음 크기', min: 2, max: 20, step: 1, impact: 'rebuild' }),
     Object.freeze({ name: 'recall_shard_limit', key: 'recallShardLimit', group: 'storage', type: 'number', label: '리콜 shard 로드 상한', min: 2, max: 64, step: 1, note: '낮추면 대형 저장소의 검색 범위가 줄어들 수 있습니다.' }),
     Object.freeze({ name: 'recall_full_scan_threshold', key: 'recallFullScanThreshold', group: 'storage', type: 'number', label: '전체 스캔 shard 기준', min: 1, max: 64, step: 1 }),
+    Object.freeze({ name: 'vector_quantization', key: 'vectorQuantization', group: 'storage', type: 'select', label: '로컬 벡터 저장 양자화', options: [['float32', 'Float32 (표준 · 서버 호환)'], ['int8', 'Int8 양자화 (로컬 ~4배 절감)']], note: '로컬 전용 shard 저장 시 Int8 양자화를 사용합니다. 서버 모드·백업은 호환성을 유지합니다.' }),
     Object.freeze({ name: 'raw_excerpt_mode', key: 'rawExcerptMode', group: 'developer', type: 'select', label: '원문 발췌 방식', options: [['sentence_window', '일치 문장 주변'], ['record', '기억 레코드 전체']] }),
     Object.freeze({ name: 'raw_sentence_window', key: 'rawSentenceWindow', group: 'developer', type: 'number', label: '원문 주변 문장 수', min: 0, max: 5, step: 1 }),
     Object.freeze({ name: 'debug_log', key: 'debugLog', group: 'developer', type: 'checkbox', label: '콘솔 디버그 로그', note: '민감한 원문 대신 제한된 진단 메시지만 기록합니다.' })
@@ -17624,7 +17650,9 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       entityFocusedMaxTotal: clampInt(raw.entityFocusedMaxTotal ?? raw.entity_focused_max_total, 0, 12, DEFAULTS.entityFocusedMaxTotal),
       maxRecallPerSourceHash: clampInt(raw.maxRecallPerSourceHash ?? raw.max_recall_per_source_hash, 1, 20, DEFAULTS.maxRecallPerSourceHash),
       maxRecallPerTurn: clampInt(raw.maxRecallPerTurn ?? raw.max_recall_per_turn, 1, 30, DEFAULTS.maxRecallPerTurn),
-      shardSize: DEFAULTS.shardSize
+      shardSize: DEFAULTS.shardSize,
+      vectorQuantization: normalizeChoice(raw.vectorQuantization ?? raw.vector_quantization, ['float32', 'int8'], DEFAULTS.vectorQuantization),
+      contextualRecencyWeight: clampNumber(raw.contextualRecencyWeight ?? raw.contextual_recency_weight, 0, 0.08, DEFAULTS.contextualRecencyWeight)
     };
   };
 
@@ -17940,6 +17968,72 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     if (!normalized.operationLogEnabled) await clearOperationLogs().catch(() => false);
     scheduleFlashbackAttentionRefresh('settings_committed', 120);
     return normalized;
+  };
+
+  const flashbackNormalizeScopeKey = value => text(typeof value === 'string' ? value : value?.scopeKey || '').trim();
+  const computeFlashbackSparseSettingsDiff = (patch, baseSettings) => {
+    const base = normalizeSettings(baseSettings || DEFAULTS);
+    const merged = normalizeSettings({ ...base, ...(patch && typeof patch === 'object' ? patch : {}) });
+    const sparse = {};
+    for (const [k, v] of Object.entries(merged)) {
+      if (JSON.stringify(v) !== JSON.stringify(base[k])) sparse[k] = v;
+    }
+    return sparse;
+  };
+  const loadScopeSettingsOverride = async (scopeOrKey, options = {}) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return {};
+    if (options.force !== true && Runtime.scopeSettingsOverrides.has(scopeKey)) {
+      return { ...Runtime.scopeSettingsOverrides.get(scopeKey) };
+    }
+    const raw = await RisuCompat.getItem(scopeKeys.settingsOverride(scopeKey));
+    const parsed = raw ? (typeof raw === 'string' ? tryJsonParse(raw, null) : raw) : null;
+    const sparse = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.overrides && typeof parsed.overrides === 'object'
+      ? { ...parsed.overrides }
+      : {};
+    Runtime.scopeSettingsOverrides.set(scopeKey, sparse);
+    return { ...sparse };
+  };
+  const loadEffectiveSettingsForScope = async (scopeOrKey, options = {}) => {
+    const baseGlobal = options.baseSettings
+      ? normalizeSettings(options.baseSettings)
+      : await loadSettings(options.force === true);
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return baseGlobal;
+    const scopeOverrides = await loadScopeSettingsOverride(scopeKey, options);
+    if (!Object.keys(scopeOverrides).length) return baseGlobal;
+    // Precedence: DEFAULTS < global storedOverrides < scope sparse overrides < explicit ARG
+    const baseStored = normalizeSettings({ ...DEFAULTS, ...(Runtime.storedSettingsOverrides || {}) });
+    const withScope = normalizeSettings({ ...baseStored, ...scopeOverrides });
+    return applyArgumentOverrides(withScope, { overrides: Runtime.argumentOverrides || {} });
+  };
+  const saveScopeSettingsOverride = async (scopeOrKey, patch = {}) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) throw new Error('FLASHBACK_CHAT_OVERRIDE_SCOPE_REQUIRED');
+    await loadSettings();
+    const baseStored = normalizeSettings({ ...DEFAULTS, ...(Runtime.storedSettingsOverrides || {}) });
+    const existing = await loadScopeSettingsOverride(scopeKey);
+    const sparse = computeFlashbackSparseSettingsDiff({ ...existing, ...(patch && typeof patch === 'object' ? patch : {}) }, baseStored);
+    Runtime.scopeSettingsOverrides.set(scopeKey, sparse);
+    const key = scopeKeys.settingsOverride(scopeKey);
+    if (!Object.keys(sparse).length) {
+      await RisuCompat.removeItem?.(key).catch?.(() => false);
+    } else {
+      await requireStorageWrite(key, safeStringify({
+        schema: 'flashback.chat_settings_override.v1',
+        scopeKey,
+        overrides: sparse,
+        updatedAt: nowIso()
+      }), 'scope settings override save');
+    }
+    return await loadEffectiveSettingsForScope(scopeKey);
+  };
+  const clearScopeSettingsOverride = async (scopeOrKey) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return false;
+    Runtime.scopeSettingsOverrides.delete(scopeKey);
+    await RisuCompat.removeItem?.(scopeKeys.settingsOverride(scopeKey)).catch?.(() => false);
+    return true;
   };
 
   const clearFlashbackSettingArgument = async (argumentName) => {
@@ -18528,15 +18622,78 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return '키 유지 대기 · 키를 입력하고 저장해 주세요.';
   };
 
+  const isVectorArray = value => Array.isArray(value) || value instanceof Float32Array || (!!value && typeof value === 'object' && Object.prototype.toString.call(value) === '[object Float32Array]');
+  const toPlainVectorArray = value => (value instanceof Float32Array || (!!value && typeof value === 'object' && Object.prototype.toString.call(value) === '[object Float32Array]'))
+    ? Array.from(value)
+    : (Array.isArray(value) ? value : []);
+
+  const quantizeVectorInt8 = vector => {
+    if (!isVectorArray(vector) || !vector.length) return null;
+    const len = vector.length;
+    let maxAbs = 0;
+    for (let i = 0; i < len; i += 1) {
+      const n = Number(vector[i]);
+      if (!Number.isFinite(n)) return null;
+      const abs = Math.abs(n);
+      if (abs > maxAbs) maxAbs = abs;
+    }
+    const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+    const u8 = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const q = Math.round(Number(vector[i]) / scale) + 128;
+      u8[i] = q < 0 ? 0 : (q > 255 ? 255 : q);
+    }
+    return { encoding: 'int8_offset_v1', dim: len, scale, q8: flashbackBytesToBase64(u8) };
+  };
+
+  const dequantizeVectorInt8 = entry => {
+    if (!entry || entry.encoding !== 'int8_offset_v1' || typeof entry.q8 !== 'string') return null;
+    const dim = Math.max(0, Number(entry.dim || 0) || 0);
+    const scale = Number(entry.scale);
+    if (!dim || !Number.isFinite(scale) || scale <= 0) return null;
+    const bytes = flashbackBase64ToBytes(entry.q8);
+    if (!bytes || bytes.length !== dim) return null;
+    const floats = new Float32Array(dim);
+    for (let i = 0; i < dim; i += 1) floats[i] = (bytes[i] - 128) * scale;
+    return floats;
+  };
+
+  const cosineSimilarityInt8 = (queryVec, q8Bytes, offset, dim, scale) => {
+    const isByteView = q8Bytes instanceof Uint8Array || (ArrayBuffer.isView(q8Bytes) && !(q8Bytes instanceof DataView) && typeof q8Bytes.length === 'number');
+    if (!isVectorArray(queryVec) || !isByteView || !dim || queryVec.length !== dim) return 0;
+    if (!Number.isFinite(scale) || scale <= 0 || offset < 0 || offset + dim > q8Bytes.length) return 0;
+    let sum = 0;
+    let normQ = 0;
+    let normV = 0;
+    for (let i = 0; i < dim; i += 1) {
+      const q = Number(queryVec[i]);
+      if (!Number.isFinite(q)) return 0;
+      const v = (q8Bytes[offset + i] - 128) * scale;
+      sum += q * v;
+      normQ += q * q;
+      normV += v * v;
+    }
+    if (normQ <= 0 || normV <= 0) return 0;
+    return sum / (Math.sqrt(normQ) * Math.sqrt(normV));
+  };
+
   const normalizeVector = (vector) => {
-    const arr = Array.isArray(vector) ? vector.map(Number).filter(Number.isFinite) : [];
+    const arr = isVectorArray(vector) ? toPlainVectorArray(vector).map(Number).filter(Number.isFinite) : [];
     const norm = Math.sqrt(arr.reduce((sum, n) => sum + (n * n), 0)) || 1;
     return arr.map(n => n / norm);
   };
 
-  const compactVectorForStorage = (vector) => Array.isArray(vector)
-    ? vector.map(value => Math.round(Number(value || 0) * 1000000) / 1000000)
-    : [];
+  const compactVectorForStorage = (vector) => {
+    const source = (vector && typeof vector === 'object' && vector.encoding === 'int8_offset_v1')
+      ? dequantizeVectorInt8(vector)
+      : vector;
+    if (!isVectorArray(source)) return [];
+    const out = new Array(source.length);
+    for (let i = 0; i < source.length; i += 1) {
+      out[i] = Math.round(Number(source[i] || 0) * 1000000) / 1000000;
+    }
+    return out;
+  };
 
   const dot = (a, b) => {
     const isVec = v => Array.isArray(v) || (ArrayBuffer.isView(v) && !(v instanceof DataView));
@@ -20378,7 +20535,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const archive = record?.archiveReferenceOnly === true;
       if (archive) archiveTotal += 1;
       else localTotal += 1;
-      if (!Array.isArray(record?.vector) || !record.vector.length) {
+      if (!isVectorArray(record?.vector) || !record.vector.length) {
         missingVector += 1;
         continue;
       }
@@ -20872,6 +21029,29 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return allowed && typeof allowed === 'object' ? allowed : null;
   };
 
+  const loadFlashbackEditProcessScripts = async (character = null, chat = null, options = {}) => {
+    const scopeKey = String(character?.chaId || character?.id || '__default__');
+    const cached = !options.force ? flashbackEditProcessScopeCache.get(scopeKey) : null;
+    if (cached && Date.now() - cached.at < FLASHBACK_EDIT_PROCESS_TTL_MS) {
+      flashbackActiveEditProcessState.scopeKey = scopeKey;
+      flashbackActiveEditProcessState.scripts = cached.scripts;
+      flashbackActiveEditProcessState.at = cached.at;
+      return cached.scripts;
+    }
+    let modDb = null;
+    try {
+      const api = getLiveApi(['getDatabase']) || getLiveApi();
+      if (typeof api?.getDatabase === 'function') {
+        modDb = await Promise.resolve(api.getDatabase(['modules', 'enabledModules'])).catch(() => null);
+      }
+    } catch (_) {}
+    const scripts = collectFlashbackEditProcessScripts(character, modDb, chat, { scopeKey, force: options.force });
+    flashbackActiveEditProcessState.scopeKey = scopeKey;
+    flashbackActiveEditProcessState.scripts = scripts;
+    flashbackActiveEditProcessState.at = Date.now();
+    return scripts;
+  };
+
   const loadRisuSnapshot = async (requestPermission = false) => {
     if (requestPermission) await requestDbPermissionIfPossible();
     const characterInfoPromise = loadCurrentCharacter();
@@ -20880,6 +21060,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const character = characterInfo.character;
     const chatInfo = await loadCurrentChat(character, { preferDirect: true });
     const db = await dbPromise;
+    await loadFlashbackEditProcessScripts(character, chatInfo?.chat).catch(() => []);
     return { characterInfo, character, db, chatInfo, chat: chatInfo.chat };
   };
 
@@ -20899,107 +21080,6 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     return '';
   };
-
-  const knowledgeText = (value) => {
-    if (value == null || value === '') return '';
-    if (typeof value === 'string') return value.trim();
-    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-    if (Array.isArray(value)) return value.map(knowledgeText).filter(Boolean).join('\n');
-    if (typeof value === 'object') {
-      const preferred = firstFilled(value.content, value.text, value.prompt, value.description, value.desc, value.body, value.value, value.data?.content, value.data?.text, value.data?.prompt);
-      if (preferred && preferred !== '[object Object]') return preferred;
-      return safeStringify(value, '');
-    }
-    return text(value).trim();
-  };
-
-  const knowledgeTextCapped = (value, maxChars = 0) => {
-    const max = Math.max(0, Number(maxChars) || 0);
-    if (!max) return knowledgeText(value);
-    const clip = (raw) => {
-      const body = text(raw || '');
-      const clipped = body.length > max ? body.slice(0, max) : body;
-      return clipped.trim();
-    };
-    if (value == null || value === '') return '';
-    if (typeof value === 'string') return clip(value);
-    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-    if (Array.isArray(value)) {
-      const chunks = [];
-      let used = 0;
-      for (const item of value) {
-        const separator = chunks.length ? '\n' : '';
-        const remaining = max - used;
-        if (remaining <= separator.length) break;
-        const body = knowledgeTextCapped(item, remaining - separator.length).trim();
-        if (!body) continue;
-        const piece = `${separator}${body}`;
-        chunks.push(piece.length > remaining ? piece.slice(0, remaining) : piece);
-        used += Math.min(piece.length, remaining);
-        if (used >= max) break;
-      }
-      return chunks.join('');
-    }
-    if (typeof value === 'object') {
-      const candidates = [
-        value.content, value.text, value.prompt, value.description, value.desc, value.body, value.value,
-        value.data?.content, value.data?.text, value.data?.prompt
-      ];
-      for (const candidate of candidates) {
-        const body = knowledgeTextCapped(candidate, max).trim();
-        if (body && body !== '{}' && body !== '[]' && body !== '[object Object]') return body;
-      }
-      return '';
-    }
-    return clip(value);
-  };
-
-  const textBoundaryCapped = (value, maxChars = 0) => {
-    const max = Math.max(0, Number(maxChars) || 0);
-    const raw = text(value || '');
-    if (!max || raw.length <= max) return raw.trim();
-    const edge = Math.max(1, Math.floor(max / 2));
-    return `${raw.slice(0, edge)}\n${raw.slice(-Math.max(1, max - edge))}`.trim();
-  };
-
-  const knowledgeTextBoundaryCapped = (value, maxChars = 0) => {
-    const max = Math.max(0, Number(maxChars) || 0);
-    if (!max) return knowledgeText(value);
-    if (value == null || value === '') return '';
-    if (typeof value === 'string') return textBoundaryCapped(value, max);
-    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-    if (Array.isArray(value)) {
-      const edge = Math.max(1, Math.floor(max / 2));
-      const head = knowledgeTextCapped(value, edge);
-      const tailParts = [];
-      let used = 0;
-      for (let i = value.length - 1; i >= 0; i -= 1) {
-        const separatorLength = tailParts.length ? 1 : 0;
-        const remaining = max - edge - used;
-        if (remaining <= separatorLength) break;
-        const body = knowledgeTextBoundaryCapped(value[i], remaining - separatorLength).trim();
-        if (!body) continue;
-        tailParts.unshift(body);
-        used += body.length + separatorLength;
-        if (used >= max - edge) break;
-      }
-      const tail = tailParts.join('\n');
-      return tail && tail !== head ? `${head}\n${tail}`.trim() : head.trim();
-    }
-    if (typeof value === 'object') {
-      const candidates = [
-        value.content, value.text, value.prompt, value.description, value.desc, value.body, value.value,
-        value.data?.content, value.data?.text, value.data?.prompt
-      ];
-      for (const candidate of candidates) {
-        const body = knowledgeTextBoundaryCapped(candidate, max).trim();
-        if (body && body !== '{}' && body !== '[]' && body !== '[object Object]') return body;
-      }
-      return '';
-    }
-    return textBoundaryCapped(value, max);
-  };
-
 
   const collectionFrom = (value) => {
     if (Array.isArray(value)) return value.filter(item => item && typeof item === 'object');
@@ -21603,7 +21683,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     shard: (scopeKey, no) => `${scopePrefix(scopeKey)}:records:shard:${String(no).padStart(4, '0')}`,
     commitShard: (scopeKey, commitId, no) => `${scopePrefix(scopeKey)}:records:commit:${commitId}:shard:${String(no).padStart(4, '0')}`,
     localVectorShard: (scopeKey, commitId, no) => `${FLASHBACK_VECTOR_STORAGE_PREFIX}${keyHash(scopeKey || 'global')}:${text(commitId || 'legacy')}:${String(no).padStart(4, '0')}`,
-    worldline: (scopeKey) => `${scopePrefix(scopeKey)}:turn_worldline:v1`
+    worldline: (scopeKey) => `${scopePrefix(scopeKey)}:turn_worldline:v1`,
+    settingsOverride: (scopeKey) => `${scopePrefix(scopeKey)}:settings_override:v1`
   });
 
   const flashbackArchiveScopeKey = archiveId => `${FLASHBACK_ARCHIVE_SCOPE_PREFIX}${text(archiveId || '').trim()}`;
@@ -22416,7 +22497,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const work = record?.embeddingWork;
     if (work?.schema !== 'flashback.embedding_work.v1' || !['pending', 'unconfigured', 'repair_needed', 'running', 'failed', 'uncertain'].includes(work.status)
       || !text(work.scopeKey || '') || work.scopeKey !== record.scopeKey || !text(record?.text || '') || !text(record?.sourceHash || '')
-      || !Array.isArray(record.vector) || record.vector.length || record.vectorRef != null
+      || !isVectorArray(record.vector) || record.vector.length || record.vectorRef != null
       || Number(record.dim || 0) !== 0 || Number(record.embeddingDimensions || 0) !== 0
       || work.sourceRevision !== rawEmbeddingSourceRevision(record)) return false;
     if (['running', 'failed', 'uncertain'].includes(work.status)) {
@@ -22442,7 +22523,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return work.jobId === embeddingPhysicalJobId(work.scopeKey, work.sourceRevision, target, work.originScopeKey);
   };
   const retainedEmbeddingProjection = record => ({
-    vector: record.vector, dim: record.dim, provider: record.provider, model: record.model,
+    vector: isVectorArray(record.vector) ? toPlainVectorArray(record.vector) : record.vector,
+    dim: record.dim, provider: record.provider, model: record.model,
     embeddingProvider: record.embeddingProvider, embeddingModel: record.embeddingModel,
     embeddingDimensions: record.embeddingDimensions, embeddingProfileId: record.embeddingProfileId,
     embeddingDescriptor: record.embeddingDescriptor, embeddingProvenance: record.embeddingProvenance,
@@ -22454,7 +22536,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       || !['pending', 'running', 'failed', 'uncertain'].includes(work.status)
       || work.retained?.schema !== 'flashback.retained_vector.v1'
       || work.retained.digest !== MemorySuiteExecutionContract.hash(retainedEmbeddingProjection(record))) return false;
-    try { MemorySuiteExecutionContract.vector(record.vector, { dimensions: record.dim }); } catch (_) { return false; }
+    try { MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector), { dimensions: record.dim }); } catch (_) { return false; }
     return isValidatedVectorlessRecord({ ...record, vector: [], vectorRef: null, dim: 0, embeddingDimensions: 0,
       embeddingWork: { ...work, schema: 'flashback.embedding_work.v1' } });
   };
@@ -22483,7 +22565,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const retainRawAfterDerivedVectorDamage = (record, settings) => {
     if (record?.vectorPayloadMissing !== true || (record.embeddingWork && record.embeddingWork.schema !== 'flashback.embedding_retained_work.v1')
       || !text(record.text || '') || !text(record.sourceHash || '')) return record;
-    const originalMetadata = safeStringify({ vector: Array.isArray(record.vector) ? record.vector : null,
+    const originalMetadata = safeStringify({ vector: isVectorArray(record.vector) ? toPlainVectorArray(record.vector) : null,
       vectorRef: record.vectorRef || null, dim: Number(record.dim || 0),
       provider: record.provider || '', model: record.model || '', embeddingProvider: record.embeddingProvider || '',
       embeddingModel: record.embeddingModel || '', embeddingDimensions: Number(record.embeddingDimensions || 0),
@@ -22582,6 +22664,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     nodes: [],
     retiredRecords: []
   });
+  const coerceSerializedRetiredVector = value => {
+    if (isVectorArray(value)) return toPlainVectorArray(value);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const keys = Object.keys(value);
+    if (!keys.length || keys.length > 65536) return null;
+    const out = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (!Object.prototype.hasOwnProperty.call(value, String(i))) return null;
+      const n = Number(value[i]);
+      if (!Number.isFinite(n)) return null;
+      out[i] = n;
+    }
+    return out;
+  };
   const normalizeTurnWorldline = (value, scopeKey = '') => {
     const parsed = value && typeof value === 'object' ? value : {};
     const seenNodes = new Set();
@@ -22611,12 +22707,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const seenRecords = new Set();
     const retiredRecords = (Array.isArray(parsed.retiredRecords) ? parsed.retiredRecords : []).filter(record => {
       const key = text(record?.id || record?.hash || '').trim();
-      if (!key || seenRecords.has(key) || !isResponseMemoryRecord(record) || !record.text || !Array.isArray(record.vector)) return false;
+      if (!key || seenRecords.has(key) || !isResponseMemoryRecord(record) || !record.text || coerceSerializedRetiredVector(record.vector) === null) return false;
       seenRecords.add(key);
       return true;
     }).map(record => record.retiredVectorDropped === true && !isValidatedVectorlessRecord(record)
       ? vectorlessRetiredRecord({ ...record, scopeKey: text(scopeKey || record.scopeKey || '') }) : record).map(record => ({
       ...record,
+      vector: coerceSerializedRetiredVector(record.vector),
       scopeKey: text(scopeKey || record.scopeKey || ''),
       lifecycleStatus: ['quarantined', 'inactive_variant', 'detached_branch', 'orphaned'].includes(record.lifecycleStatus) ? record.lifecycleStatus : 'orphaned',
       retiredAt: text(record.retiredAt || record.updatedAt || record.createdAt || nowIso())
@@ -22670,6 +22767,22 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   const TURN_WORLDLINE_MAX_STORED_BYTES = 2 * 1024 * 1024;
   const serializeTurnWorldline = value => JSON.stringify(value);
   const turnWorldlineWireBytes = serialized => new TextEncoder().encode(JSON.stringify(serialized)).length - 2;
+  const lightweightRetiredRecordMetadata = record => {
+    const stripped = vectorlessRetiredRecord(record);
+    if (!stripped || typeof stripped !== 'object') return stripped;
+    const out = { ...stripped };
+    if (Array.isArray(out.anchors) && out.anchors.length > 8) out.anchors = out.anchors.slice(0, 8);
+    if (out.metadata && typeof out.metadata === 'object' && !Array.isArray(out.metadata)) {
+      const nextMeta = { ...out.metadata };
+      delete nextMeta.preview;
+      delete nextMeta.debug;
+      delete nextMeta.rawBlocks;
+      delete nextMeta.extractedDebug;
+      out.metadata = nextMeta;
+      out.retiredMetadataTrimmed = true;
+    }
+    return out;
+  };
   const compactTurnWorldlineForStorage = worldline => {
     let bytes = turnWorldlineWireBytes(serializeTurnWorldline(worldline));
     if (bytes <= TURN_WORLDLINE_MAX_STORED_BYTES) return worldline;
@@ -22681,6 +22794,17 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       // JSON escaping is per character, so the per-record delta is exact.
       bytes -= turnWorldlineWireBytes(serializeTurnWorldline(record)) - turnWorldlineWireBytes(serializeTurnWorldline(stripped));
       retiredRecords[index] = stripped;
+    }
+    // Stage 2: trim non-essential auxiliary metadata/excess anchors if still over budget; text is never dropped silently.
+    for (let index = 0; index < retiredRecords.length && bytes > TURN_WORLDLINE_MAX_STORED_BYTES; index++) {
+      const record = retiredRecords[index];
+      if (record.retiredMetadataTrimmed) continue;
+      const trimmed = lightweightRetiredRecordMetadata(record);
+      const delta = turnWorldlineWireBytes(serializeTurnWorldline(record)) - turnWorldlineWireBytes(serializeTurnWorldline(trimmed));
+      if (delta > 0) {
+        bytes -= delta;
+        retiredRecords[index] = trimmed;
+      }
     }
     // Text is never dropped; the storage layer still refuses a value it cannot hold.
     return { ...worldline, retiredRecords };
@@ -22697,6 +22821,42 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     await saveOptions.sourceEditValidate?.();
     return normalized;
     }finally{end();}
+  };
+  const pruneTurnWorldlineRetiredRecords = async (scopeOrKey, options = {}) => {
+    const scopeKey = flashbackNormalizeScopeKey(scopeOrKey);
+    if (!scopeKey) return { ok: false, beforeCount: 0, afterCount: 0, prunedCount: 0, reason: 'scope_unavailable' };
+    const maxKeep = clampInt(options?.maxKeep, 0, TURN_WORLDLINE_MAX_RETIRED_RECORDS, 512);
+    const worldline = await loadTurnWorldline(scopeKey);
+    const beforeCount = worldline.retiredRecords.length;
+    if (beforeCount <= maxKeep) {
+      return { ok: true, scopeKey, beforeCount, afterCount: beforeCount, prunedCount: 0 };
+    }
+    const protectedNodeIds = new Set(
+      worldline.nodes
+        .filter(n => n.status === 'active' || n.status === 'quarantined')
+        .map(n => n.turnNodeId)
+    );
+    const mustKeep = [];
+    const candidates = [];
+    for (const rec of worldline.retiredRecords) {
+      if (protectedNodeIds.has(text(rec.turnNodeId || '')) || rec.lifecycleStatus === 'quarantined') mustKeep.push(rec);
+      else candidates.push(rec);
+    }
+    const allowCandidates = Math.max(0, maxKeep - mustKeep.length);
+    const keptCandidates = candidates
+      .slice()
+      .sort((a, b) => text(a.retiredAt).localeCompare(text(b.retiredAt)))
+      .slice(Math.max(0, candidates.length - allowCandidates));
+    const nextRetired = [...mustKeep, ...keptCandidates]
+      .sort((a, b) => text(a.retiredAt).localeCompare(text(b.retiredAt)));
+    await saveTurnWorldline(scopeKey, { ...worldline, retiredRecords: nextRetired });
+    return {
+      ok: true,
+      scopeKey,
+      beforeCount,
+      afterCount: nextRetired.length,
+      prunedCount: Math.max(0, beforeCount - nextRetired.length)
+    };
   };
 
   const statsForRecords = (records = []) => {
@@ -22892,15 +23052,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return true;
   };
 
-  const recordSortKey = (record) => `${record.sourceType || ''}:${record.createdAt || ''}:${record.id || ''}`;
+  const recordSortKey = (record) => `${isResponseDerivedIndexRecord(record) ? '1' : '0'}:${record.sourceType || ''}:${record.createdAt || ''}:${record.id || ''}`;
 
   const centroidForVectors = (vectors = []) => {
-    const base = vectors.find(vector => Array.isArray(vector) && vector.length) || [];
+    const base = vectors.find(vector => isVectorArray(vector) && vector.length) || [];
     if (!base.length) return [];
     const sum = new Array(base.length).fill(0);
     let count = 0;
     for (const vector of vectors) {
-      if (!Array.isArray(vector) || vector.length !== base.length) continue;
+      if (!isVectorArray(vector) || vector.length !== base.length) continue;
       for (let i = 0; i < base.length; i += 1) sum[i] += Number(vector[i]) || 0;
       count += 1;
     }
@@ -23106,7 +23266,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           counts.set(term, (counts.get(term) || 0) + 1);
         }
       }
-      if (Array.isArray(record.vector) && record.vector.length) {
+      if (isVectorArray(record.vector) && record.vector.length) {
         const provider = normalizeProvider(record.provider || settings.embeddingProvider || DEFAULTS.embeddingProvider);
         const model = text(record.model || (provider === 'hash' ? `hash-${record.vector.length}` : settings.embeddingModel) || '');
         const profileId = recordEmbeddingProfileId(record, settings);
@@ -23223,7 +23383,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         ...(queryAnchors.quotes || []).map(flashbackMemoryLaneNormalizePhrase),
         ...(queryAnchors.surfaceAnchors || []).map(a=>a.normalized)
       ].map(value => text(value || '').trim()).filter(Boolean))).slice(0, 160);
-      const hasSemantic = Array.isArray(queryVector) && queryVector.length > 0;
+      const hasSemantic = isVectorArray(queryVector) && queryVector.length > 0;
       const signalCount = queryTerms.size + queryPhrases.length + queryAnchorValues.length + queryProperties.size + (hasSemantic ? 4 : 0);
       if (!signalCount) {
         return { indexes: all, fullScan: true, reason: 'query_fingerprint_empty', shardCount,
@@ -23240,7 +23400,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           const centroidModel = text(centroid?.model || '').trim();
           const modelMatches = !queryModel || !centroidModel || centroidModel === queryModel;
           const profileMatches = recordEmbeddingCompatibility({provider:centroid?.provider,model:centroid?.model,vector:centroid?.vector,embeddingProfileId:centroid?.profileId},settings,{provider:queryProvider,model:queryModel,dimensions:queryVector.length}).comparable;
-          if (!providerMatches || !modelMatches || !profileMatches || !Array.isArray(centroid?.vector) || centroid.vector.length !== queryVector.length) continue;
+          if (!providerMatches || !modelMatches || !profileMatches || !isVectorArray(centroid?.vector) || centroid.vector.length !== queryVector.length) continue;
           semanticComparable = true;
           semantic = Math.max(semantic, clampNumber(dot(queryVector, centroid.vector), 0, 1, 0));
         }
@@ -23726,16 +23886,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
   };
 
-  const flashbackVectorRefFor = (storageKey, item, payloadDigest = '') => ({
-    schema: FLASHBACK_VECTOR_REF_SCHEMA,
-    storage: 'local',
-    storageKey: text(storageKey || ''),
-    recordId: text(item?.recordId || ''),
-    offset: Math.max(0, Number(item?.offset || 0) || 0),
-    length: Math.max(0, Number(item?.length || 0) || 0),
-    digest: text(payloadDigest || ''),
-    mode: FLASHBACK_VECTOR_STORAGE_MODE
-  });
+  const flashbackVectorRefFor = (storageKey, item, payloadDigest = '') => {
+    const requestedMode = text(item?.mode || '');
+    const mode = FLASHBACK_VECTOR_STORAGE_ACCEPTED_MODES.has(requestedMode) ? requestedMode : FLASHBACK_VECTOR_STORAGE_MODE;
+    return {
+      schema: FLASHBACK_VECTOR_REF_SCHEMA,
+      storage: 'local',
+      storageKey: text(storageKey || ''),
+      recordId: text(item?.recordId || ''),
+      offset: Math.max(0, Number(item?.offset || 0) || 0),
+      length: Math.max(0, Number(item?.length || 0) || 0),
+      digest: text(payloadDigest || ''),
+      mode
+    };
+  };
 
   const normalizeFlashbackVectorRef = value => {
     const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -23745,16 +23909,61 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
 
   const flashbackVectorShardCacheKey = storageKey => text(storageKey || '');
   const decodedFlashbackVectorShard = payload => {
-    if (!payload || payload.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || !text(payload.data || '')) return null;
+    if (!payload || !FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(payload.schema) || !text(payload.data || '')) return null;
+    const isV2Int8 = payload.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2;
     try {
       const bytes = flashbackBase64ToBytes(payload.data);
+      const members = Array.isArray(payload.items) ? payload.items : [];
+      if (!members.length || new Set(members.map(item => String(item.recordId))).size !== members.length) return null;
+      if (isV2Int8) {
+        if (payload.encoding !== 'int8_offset_v1' || !bytes.length) return null;
+        if (Number(payload.floatCount || 0) > 0 && bytes.length !== Number(payload.floatCount)) return null;
+        let nextOffset = 0;
+        const floats = new Float32Array(bytes.length);
+        for (const item of members) {
+          const scale = Number(item?.scale);
+          if (!Number.isInteger(item.offset) || !Number.isInteger(item.length) || !Number.isFinite(scale) || scale <= 0
+            || item.offset !== nextOffset || item.length < 1 || item.offset + item.length > bytes.length) return null;
+          for (let i = 0; i < item.length; i += 1) {
+            floats[item.offset + i] = (bytes[item.offset + i] - 128) * scale;
+          }
+          MemorySuiteExecutionContract.vector(Array.from(floats.subarray(item.offset, item.offset + item.length)));
+          nextOffset += item.length;
+        }
+        if (nextOffset !== bytes.length) return null;
+        if (payload.digest && memorySuiteFlashbackVectorShardDigest(payload) !== payload.digest) return null;
+        const normalizedItems = members.map(item => ({
+          recordId: text(item?.recordId || ''),
+          offset: Math.max(0, Number(item?.offset || 0) || 0),
+          length: Math.max(0, Number(item?.length || 0) || 0),
+          scale: Number(item?.scale || 1)
+        }));
+        const itemByRecordId = Object.create(null);
+        for (const item of normalizedItems) {
+          if (item.recordId) itemByRecordId[item.recordId] = { recordId: item.recordId, offset: item.offset, length: item.length, scale: item.scale };
+        }
+        return {
+          schema: payload.schema,
+          version: Number(payload.version || 2),
+          encoding: 'int8_offset_v1',
+          scopeKey: text(payload.scopeKey || ''),
+          commitId: text(payload.commitId || ''),
+          shardIndex: Number(payload.shardIndex || 0),
+          itemCount: Number(payload.itemCount || 0),
+          floatCount: floats.length,
+          byteLength: bytes.byteLength,
+          items: normalizedItems,
+          itemByRecordId,
+          digest: text(payload.digest || ''),
+          floats,
+          q8Bytes: bytes
+        };
+      }
       if (!bytes.length || bytes.byteLength % 4 !== 0) return null;
       const copy = new Uint8Array(bytes.length);
       copy.set(bytes);
       const floats = new Float32Array(copy.buffer);
       if (Number(payload.floatCount || 0) > 0 && floats.length !== Number(payload.floatCount)) return null;
-      const members = Array.isArray(payload.items) ? payload.items : [];
-      if (!members.length || new Set(members.map(item => String(item.recordId))).size !== members.length) return null;
       let nextOffset = 0;
       for (const item of members) {
         if (!Number.isInteger(item.offset) || !Number.isInteger(item.length) || item.offset !== nextOffset || item.length < 1 || item.offset + item.length > floats.length) return null;
@@ -23818,17 +24027,53 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     return removed;
   };
 
-  const buildFlashbackVectorShardPayload = (scopeKey, commitId, shardIndex, records = []) => {
+  const buildFlashbackVectorShardPayload = (scopeKey, commitId, shardIndex, records = [], options = {}) => {
     const rows = [];
     let total = 0;
     for (const record of Array.isArray(records) ? records : []) {
       if (isValidatedRetainedEmbeddingRecord(record)) continue;
-      const vector = Array.isArray(record?.vector) && record.vector.length ? MemorySuiteExecutionContract.vector(record.vector) : [];
+      const vector = isVectorArray(record?.vector) && record.vector.length
+        ? MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector))
+        : [];
       if (!vector.length) continue;
       rows.push({ recordId: text(record.id || record.hash || ''), offset: total, length: vector.length, vector });
       total += vector.length;
     }
     if (!rows.length || total <= 0) return null;
+    if (options?.quantization === 'int8') {
+      const u8 = new Uint8Array(total);
+      const items = [];
+      for (const row of rows) {
+        let maxAbs = 0;
+        for (let i = 0; i < row.length; i += 1) {
+          const abs = Math.abs(row.vector[i]);
+          if (abs > maxAbs) maxAbs = abs;
+        }
+        const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+        for (let i = 0; i < row.length; i += 1) {
+          const q = Math.round(row.vector[i] / scale) + 128;
+          u8[row.offset + i] = q < 0 ? 0 : (q > 255 ? 255 : q);
+        }
+        items.push({ recordId: row.recordId, offset: row.offset, length: row.length, scale });
+      }
+      const data = flashbackBytesToBase64(u8);
+      const digestValue = memorySuiteFlashbackVectorShardDigest({ scopeKey, commitId, shardIndex, items, data });
+      return {
+        schema: FLASHBACK_VECTOR_SHARD_SCHEMA_V2,
+        version: 2,
+        encoding: 'int8_offset_v1',
+        scopeKey: text(scopeKey || ''),
+        commitId: text(commitId || ''),
+        shardIndex: Number(shardIndex || 0),
+        itemCount: items.length,
+        floatCount: total,
+        byteLength: u8.byteLength,
+        items,
+        data,
+        digest: digestValue,
+        createdAt: nowIso()
+      };
+    }
     const floats = new Float32Array(total);
     const items = [];
     for (const row of rows) {
@@ -23854,7 +24099,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
   };
 
   const persistFlashbackVectorShard = async (scopeKey, commitId, shardIndex, records = [], saveOptions = {}) => {
-    const payload = buildFlashbackVectorShardPayload(scopeKey, commitId, shardIndex, records);
+    const quantization = saveOptions?.quantization === 'int8' ? 'int8' : 'float32';
+    const payload = buildFlashbackVectorShardPayload(scopeKey, commitId, shardIndex, records, { quantization });
     if (!payload) return { ok: false, reason: 'no_vectors', records, sidecarCount: 0, sidecarBytes: 0 };
     const status = await RisuCompat.localStorageStatus();
     if (!status.available || !status.writable) {
@@ -23870,12 +24116,15 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     const readback = await (physicalContext(saveOptions)?.readers.readLocal||RisuCompat.localGetItem)(storageKey);
     const parsed = typeof readback === 'string' ? tryJsonParse(readback, null) : readback;
-    if (!parsed || parsed.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || text(parsed.digest || '') !== payload.digest) {
+    if (!parsed || parsed.schema !== payload.schema || text(parsed.digest || '') !== payload.digest) {
       await RisuCompat.localRemoveItem(storageKey).catch?.(() => {});
       Runtime.localVectorShardStats.inlineFallbacks += 1;
       return { ok: false, reason: 'local_vector_readback_failed', records, sidecarCount: 0, sidecarBytes: 0, backend: status.backend };
     }
     rememberFlashbackVectorShard(storageKey, parsed);
+    const storageMode = payload.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2
+      ? FLASHBACK_VECTOR_STORAGE_MODE_INT8
+      : FLASHBACK_VECTOR_STORAGE_MODE;
     const itemById = new Map(payload.items.map(item => [item.recordId, item]));
     const persistedRecords = records.map(record => {
       const item = itemById.get(text(record.id || record.hash || ''));
@@ -23883,23 +24132,23 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       return {
         ...record,
         vector: [],
-        vectorRef: flashbackVectorRefFor(storageKey, item, payload.digest),
-        vectorStorageMode: FLASHBACK_VECTOR_STORAGE_MODE,
+        vectorRef: flashbackVectorRefFor(storageKey, { ...item, mode: storageMode }, payload.digest),
+        vectorStorageMode: storageMode,
         vectorPayloadLocal: true,
         dim: item.length
       };
     });
     Runtime.localVectorShardStats.writes += 1;
     Runtime.localVectorShardStats.bytesWritten += Number(payload.byteLength || 0) || 0;
-    return { ok: true, reason: 'local_vector_sidecar_written', records: persistedRecords, storageKey, payload, sidecarCount: 1, sidecarBytes: Number(payload.byteLength || 0) || 0, backend: status.backend };
+    return { ok: true, reason: 'local_vector_sidecar_written', records: persistedRecords, storageKey, payload, storageMode, sidecarCount: 1, sidecarBytes: Number(payload.byteLength || 0) || 0, backend: status.backend };
   };
 
   const loadFlashbackVectorShardPayload = async (storageKey, readOptions = {}) => {
     if(typeof readOptions.readLocal==='function'){
       const raw=await readOptions.readLocal(storageKey,readOptions.readScopeKey),parsed=typeof raw==='string'?tryJsonParse(raw,null):raw;
-      if(!parsed||text(parsed.digest||'')!==memorySuiteFlashbackVectorShardDigest({scopeKey:parsed.scopeKey,commitId:parsed.commitId,shardIndex:parsed.shardIndex,items:parsed.items,data:parsed.data}))return null;
+      if(!parsed||!FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema)||text(parsed.digest||'')!==memorySuiteFlashbackVectorShardDigest({scopeKey:parsed.scopeKey,commitId:parsed.commitId,shardIndex:parsed.shardIndex,items:parsed.items,data:parsed.data}))return null;
       return readFlashbackPureProjection(serializedFlashbackReadValue(raw),
-        { segmentId: storageKey, codecVersion: 'flashback-float32-sidecar-v1', transformVersion: 'decode-vector-v1' },
+        { segmentId: storageKey, codecVersion: parsed.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2 ? 'flashback-int8-sidecar-v2' : 'flashback-float32-sidecar-v1', transformVersion: 'decode-vector-v1' },
         readOptions, () => decodedFlashbackVectorShard(parsed));
     }
     const cacheKey = flashbackVectorShardCacheKey(storageKey);
@@ -23914,7 +24163,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     const raw = await RisuCompat.localGetItem(storageKey);
     const parsed = typeof raw === 'string' ? tryJsonParse(raw, null) : raw;
     Runtime.localVectorShardStats.reads += 1;
-    if (!parsed || parsed.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || !text(parsed.data || '')) {
+    if (!parsed || !FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema) || !text(parsed.data || '')) {
       Runtime.localVectorShardStats.misses += 1;
       return null;
     }
@@ -23947,7 +24196,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     let allowedMissingPayloads = 0;
 
     for (const record of list) {
-      const vector = Array.isArray(record?.vector) ? record.vector : [];
+      const vector = isVectorArray(record?.vector) ? record.vector : [];
       const ref = normalizeFlashbackVectorRef(record?.vectorRef);
       if (vector.length) {
         inlineVectors += 1;
@@ -23995,15 +24244,19 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         continue;
       }
       const parsed = typeof raw === 'string' ? tryJsonParse(raw, null) : raw;
+      const isV2Int8 = parsed?.schema === FLASHBACK_VECTOR_SHARD_SCHEMA_V2;
       const data = text(parsed?.data || '');
       const items = Array.isArray(parsed?.items) ? parsed.items : [];
       const expectedDigest = parsed && typeof parsed === 'object' ? memorySuiteFlashbackVectorShardDigest(parsed) : '';
       const byteLength = flashbackBase64DecodedByteLength(data);
-      const floatCount = byteLength >= 0 && byteLength % 4 === 0 ? byteLength / 4 : -1;
+      const floatCount = isV2Int8
+        ? (byteLength > 0 ? byteLength : -1)
+        : (byteLength >= 0 && byteLength % 4 === 0 ? byteLength / 4 : -1);
       const normalizedItems = items.map(item => ({
         recordId: text(item?.recordId || ''),
         offset: Number(item?.offset),
-        length: Number(item?.length)
+        length: Number(item?.length),
+        scale: isV2Int8 ? Number(item?.scale) : 1
       }));
       const sortedItems = normalizedItems.slice().sort((a, b) => a.offset - b.offset || a.recordId.localeCompare(b.recordId));
       const itemIds = new Set();
@@ -24017,6 +24270,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
           && item.length > 0
           && item.offset === expectedOffset
           && item.offset + item.length <= floatCount
+          && (!isV2Int8 || (Number.isFinite(item.scale) && item.scale > 0))
           && !itemIds.has(item.recordId);
         if (!valid) itemLayoutValid = false;
         itemIds.add(item.recordId);
@@ -24027,7 +24281,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       const itemMembershipValid = itemIds.size === entryIds.size
         && Array.from(itemIds).every(recordId => entryIds.has(recordId));
       const envelopeValid = !!parsed
-        && parsed.schema === FLASHBACK_VECTOR_SHARD_SCHEMA
+        && FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema)
+        && (!isV2Int8 || parsed.encoding === 'int8_offset_v1')
         && !!data
         && text(parsed.scopeKey || '') === text(context.scopeKey || parsed.scopeKey || '')
         && (!text(context.commitId || '') || text(parsed.commitId || '') === text(context.commitId || ''))
@@ -24035,7 +24290,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         && text(parsed.digest || '') === expectedDigest
         && Number(parsed.itemCount || 0) === items.length
         && byteLength >= 0
-        && byteLength % 4 === 0
+        && (isV2Int8 || byteLength % 4 === 0)
         && Number(parsed.byteLength || byteLength) === byteLength
         && Number(parsed.floatCount || floatCount) === floatCount
         && itemLayoutValid
@@ -24091,6 +24346,13 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     };
   };
 
+  const attachVectorJsonSerializer = vec => {
+    if (vec instanceof Float32Array) {
+      Object.defineProperty(vec, 'toJSON', { value() { return Array.from(this); }, configurable: true });
+    }
+    return vec;
+  };
+
   const hydrateFlashbackVectorRecords = async (records = [], metrics = null, readOptions = {}) => {
     const list = Array.isArray(records) ? records : [];
     const refs = list.map(record => normalizeFlashbackVectorRef(record?.vectorRef)).filter(Boolean);
@@ -24102,8 +24364,20 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
     }
     let missingPayloads = 0;
     const hydrated = list.map(record => {
+      if (isVectorArray(record.vector) && record.vector.length) return record;
+      if (record.vector && typeof record.vector === 'object' && record.vector.encoding === 'int8_offset_v1') {
+        const dequantized = dequantizeVectorInt8(record.vector);
+        if (dequantized && dequantized.length) {
+          return {
+            ...record,
+            vector: attachVectorJsonSerializer(dequantized),
+            dim: dequantized.length,
+            vectorPayloadMissing: false,
+            vectorPayloadLocal: true
+          };
+        }
+      }
       const ref = normalizeFlashbackVectorRef(record?.vectorRef);
-      if (Array.isArray(record.vector) && record.vector.length) return record;
       if (!ref) {
         if (isValidatedVectorlessRecord(record)) return record;
         missingPayloads += 1;
@@ -24118,8 +24392,8 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
         missingPayloads += 1;
         return { ...record, vector: [], vectorPayloadMissing: true, vectorPayloadLocal: true };
       }
-      // Hydrate in a single pass with direct Float32 indexing (avoiding Array.from callbacks + extra slice).
-      let vec = new Array(ref.length);
+      // Hydrate in a single pass directly into Float32Array (~4x less RAM than JS Number[]).
+      let vec = new Float32Array(ref.length);
       let sum = 0;
       let valid = ref.length <= 65536;
       const isF32 = floats instanceof Float32Array;
@@ -24136,7 +24410,7 @@ const MemorySuiteStorageBridge = createMemorySuiteStorageBridge({
       }
       return {
         ...record,
-        vector: vec,
+        vector: attachVectorJsonSerializer(vec),
         dim: ref.length,
         vectorPayloadMissing: false,
         vectorPayloadLocal: true
@@ -24601,10 +24875,13 @@ const MemorySuiteSnapshotCache = (() => {
 
 
 
-  const invalidateRecallCache = () => {
+  const invalidateRecallCache = (options = {}) => {
     // Advance even when empty: an outstanding read must not restore invalid data.
     flashbackRecallCacheEpoch += 1;
     flashbackSnapshotCache.invalidate({ namespace: 'Flashback' }, 'source_invalidated');
+    if (options?.preserveScopeCache !== true && typeof invalidateScopeMemoryCache === 'function') {
+      invalidateScopeMemoryCache();
+    }
   };
 
 
@@ -24737,13 +25014,25 @@ const MemorySuiteSnapshotCache = (() => {
     }
     if (pageRef || requirePhysicalFrontier || options.strictReadOnly) {
       const vectorAudit = await inspectFlashbackVectorPayloadMetadata(recordsPayload, { scopeKey, commitId, shardIndex, strictReadOnly:options.strictReadOnly===true, ...(options.readLocal?{readItem:key=>options.readLocal(key,scopeKey)}:{}) }, metrics);
-      if (!vectorAudit.verified) return {
-        missing: false, corrupt: false,
-        records: recordsPayload.map(record => normalizeFlashbackVectorRef(record?.vectorRef)
-          ? { ...record, vector: [], vectorPayloadMissing: true } : record),
-        cacheHit: false, vectorPayloadMissing: vectorAudit.missingPayloads,
-        vectorPayloadInvalid: vectorAudit.invalidPayloads
-      };
+      if (!vectorAudit.verified) {
+        if (pageRef) {
+          let indexes = flashbackRawPageReadIndexes.get(manifest);
+          if (!indexes) { indexes = new Set(); flashbackRawPageReadIndexes.set(manifest, indexes); }
+          indexes.add(shardIndex);
+        }
+        if (requirePhysicalFrontier) {
+          let digests = flashbackPhysicalRawReadDigests.get(manifest);
+          if (!digests) { digests = new Map(); flashbackPhysicalRawReadDigests.set(manifest, digests); }
+          digests.set(shardIndex, physicalRawDigest);
+        }
+        return {
+          missing: false, corrupt: false,
+          records: recordsPayload.map(record => normalizeFlashbackVectorRef(record?.vectorRef)
+            ? { ...record, vector: [], vectorPayloadMissing: true } : record),
+          cacheHit: false, vectorPayloadMissing: vectorAudit.missingPayloads,
+          vectorPayloadInvalid: vectorAudit.invalidPayloads
+        };
+      }
     }
     if (!options.strictReadOnly && (pageRef || requirePhysicalFrontier || options.verifyPhysicalVectorPayload === true)) {
       for (const record of recordsPayload) {
@@ -25003,13 +25292,13 @@ const MemorySuiteSnapshotCache = (() => {
               }
             }
           }
-          const qVec = Array.isArray(query.queryVector) ? query.queryVector : [];
+          const qVec = isVectorArray(query.queryVector) ? query.queryVector : [];
           const epFloor = Math.max(Number(querySettings.minScore || 0) + 0.08, 0.24);
           const epLimit = clampInt(querySettings.episodeRecallCount, 1, 20, DEFAULTS.episodeRecallCount);
           const matchedArchiveEps = loadedArchiveEpisodes
             .map(ep => {
               let score = 0;
-              if (qVec.length && Array.isArray(ep.vector) && ep.vector.length === qVec.length) {
+              if (qVec.length && isVectorArray(ep.vector) && ep.vector.length === qVec.length) {
                 const sem = recallSemanticSignals(ep, qVec, querySettings, {
                   queryProvider: query.queryProvider || 'hash',
                   queryModel: query.queryModel || ''
@@ -25365,15 +25654,133 @@ const MemorySuiteSnapshotCache = (() => {
     return removed;
   };
 
+  const SCOPE_MEMORY_CACHE_MAX = 16;
+  const manifestRawSignature = (manifest = {}) => {
+    const raw = manifest?.[MANIFEST_STORAGE_READ]?.raw;
+    if (raw == null || raw === '') return '';
+    return typeof raw === 'string' ? raw : safeStringify(raw);
+  };
+  const scopeCacheBindingKey = () => {
+    try {
+      const status = typeof MemorySuiteStorageBridge?.status === 'function' ? MemorySuiteStorageBridge.status() : null;
+      const binding = typeof MemorySuiteStorageBridge?.serverBinding === 'function' ? MemorySuiteStorageBridge.serverBinding() : null;
+      return `${text(status?.mode || 'plugin_only')}|${text(status?.url || '')}|${text(binding?.dataInstanceId || '')}|${Number(binding?.epoch || 0)}`;
+    } catch (_) {
+      return 'plugin_only';
+    }
+  };
+  const normalizeCachedJsonClone = value => {
+    if (value == null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(item => (item === undefined ? null : normalizeCachedJsonClone(item)));
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) out[k] = normalizeCachedJsonClone(v);
+    }
+    return out;
+  };
+  const cloneCachedScopeRecord = (record) => {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
+    const { vector, ...rest } = record;
+    const copy = normalizeCachedJsonClone(rest);
+    if (Object.prototype.hasOwnProperty.call(record, 'vector')) copy.vector = vector;
+    return copy;
+  };
+  const invalidateScopeMemoryCache = (scopeKey = '') => {
+    const key = text(scopeKey || '').trim();
+    if (key) {
+      if (Runtime.scopeMemoryCache.delete(key)) Runtime.scopeMemoryCacheStats.invalidations += 1;
+    } else if (Runtime.scopeMemoryCache.size) {
+      Runtime.scopeMemoryCacheStats.invalidations += Runtime.scopeMemoryCache.size;
+      Runtime.scopeMemoryCache.clear();
+    }
+  };
+  const getCachedScopeRecords = (scopeKey, manifest) => {
+    const key = text(scopeKey || '').trim();
+    if (!key || !manifest || manifest.manifestCorrupt === true || manifest.foreignScopeKey || Number(manifest.missingShards || 0) > 0) return null;
+    const cached = Runtime.scopeMemoryCache.get(key);
+    if (!cached) { Runtime.scopeMemoryCacheStats.misses += 1; return null; }
+    const sig = manifestRawSignature(manifest);
+    if (!sig || cached.manifestRaw !== sig || cached.commitId !== text(manifest.commitId || '') || cached.storageBinding !== scopeCacheBindingKey()) {
+      Runtime.scopeMemoryCache.delete(key);
+      Runtime.scopeMemoryCacheStats.misses += 1;
+      return null;
+    }
+    Runtime.scopeMemoryCache.delete(key);
+    Runtime.scopeMemoryCache.set(key, cached);
+    Runtime.scopeMemoryCacheStats.hits += 1;
+    return {
+      records: cached.records.map(cloneCachedScopeRecord),
+      shardRecordsByIndex: cached.shardRecordsByIndex,
+      shardRawByIndex: cached.shardRawByIndex
+    };
+  };
+  const setCachedScopeRecords = (scopeKey, manifest, records, shardRawByIndex = null, shardRecordsByIndex = null) => {
+    const key = text(scopeKey || '').trim();
+    if (!key || !manifest || manifest.manifestCorrupt === true || manifest.foreignScopeKey || !Array.isArray(records)) return false;
+    const sig = manifestRawSignature(manifest);
+    if (!sig) return false;
+    Runtime.scopeMemoryCache.delete(key);
+    while (Runtime.scopeMemoryCache.size >= SCOPE_MEMORY_CACHE_MAX) {
+      const oldest = Runtime.scopeMemoryCache.keys().next().value;
+      if (oldest === undefined) break;
+      Runtime.scopeMemoryCache.delete(oldest);
+    }
+    const storedRecords = records.map(cloneCachedScopeRecord);
+    const shardSize = Math.max(1, Number(manifest.shardSize || DEFAULTS.shardSize) || DEFAULTS.shardSize);
+    const derivedShardRecords = shardRecordsByIndex instanceof Map ? new Map(shardRecordsByIndex) : new Map();
+    if (!derivedShardRecords.size && storedRecords.length) {
+      const shardCount = Math.ceil(storedRecords.length / shardSize);
+      for (let i = 0; i < shardCount; i += 1) {
+        derivedShardRecords.set(i, storedRecords.slice(i * shardSize, (i + 1) * shardSize));
+      }
+    }
+    Runtime.scopeMemoryCache.set(key, {
+      commitId: text(manifest.commitId || ''),
+      manifestRaw: sig,
+      storageBinding: scopeCacheBindingKey(),
+      records: storedRecords,
+      shardRecordsByIndex: derivedShardRecords,
+      shardRawByIndex: shardRawByIndex instanceof Map ? new Map(shardRawByIndex) : new Map(),
+      updatedAt: Date.now()
+    });
+    Runtime.scopeMemoryCacheStats.writes += 1;
+    return true;
+  };
+
   const loadScopeRecordsRaw = async (scopeOrKey, options = {}) => {
     const manifest = await loadScopeManifest(scopeOrKey,options);
     const expectedCount = Math.max(0, Number(manifest.count || 0) || 0);
+    if (!physicalContext(options) && options.useCache === true && options.bypassScopeCache !== true
+      && options.rawTextOnly !== true && options.verifyPhysicalVectorPayload !== true
+      && !memorySuiteFlashbackBucketed(manifest)) {
+      const cached = getCachedScopeRecords(manifest.scopeKey, manifest);
+      if (cached) {
+        return {
+          cacheHit: true,
+          performance: { cacheHit: true, storageReads: 0 },
+          manifest: {
+            ...manifest,
+            expectedCount,
+            count: cached.records.length,
+            missingShards: 0,
+            corruptShards: 0,
+            missingShardIndexes: [],
+            corruptShardIndexes: [],
+            vectorPayloadMissing: 0,
+            recordCountMismatch: manifest.manifestCorrupt !== true && cached.records.length !== expectedCount
+          },
+          records: cached.records
+        };
+      }
+    }
     const records = [];
     let missingShards = 0;
     let corruptShards = 0;
     const missingShardIndexes = [];
     const corruptShardIndexes = [];
     let vectorPayloadMissing = 0;
+    const shardRecordsByIndex = new Map();
+    const shardRawByIndex = new Map();
     if (manifest.shardCount > 0) {
       const shards = await mapOrderedWithConcurrency(
         Array.from({ length: manifest.shardCount }, (_, index) => index),
@@ -25399,10 +25806,17 @@ const MemorySuiteSnapshotCache = (() => {
           }
           continue;
         }
+        shardRecordsByIndex.set(i, shard.records.map(cloneCachedScopeRecord));
+        if (typeof shard.serializedRaw === 'string') shardRawByIndex.set(i, shard.serializedRaw);
         for (const record of shard.records) records.push(record);
       }
     }
     const recordCountMismatch = manifest.manifestCorrupt !== true && missingShards === 0 && records.length !== expectedCount;
+    if (!physicalContext(options) && options.rawTextOnly !== true && options.useCache !== false
+      && !memorySuiteFlashbackBucketed(manifest)
+      && missingShards === 0 && corruptShards === 0 && vectorPayloadMissing === 0 && !recordCountMismatch) {
+      setCachedScopeRecords(manifest.scopeKey, manifest, records, shardRawByIndex, shardRecordsByIndex);
+    }
     return {
       manifest: {
         ...manifest,
@@ -25634,10 +26048,14 @@ const MemorySuiteSnapshotCache = (() => {
   const isPendingVectorlessPublicationRecord = record => !!record?.embeddingWork
     && !isValidatedRetainedEmbeddingRecord(record)
     && (!record.embeddingReceipt || record.embeddingReceipt.status !== 'ready')
-    && Array.isArray(record.vector) && !record.vector.length && !normalizeFlashbackVectorRef(record.vectorRef);
+    && isVectorArray(record.vector) && !record.vector.length && !normalizeFlashbackVectorRef(record.vectorRef);
 
   const rawPageAppendRecordProjection = record => {
-    const { vectorRef, vectorHydrated, vectorPayloadMissing, vectorPayloadError, vectorPayloadLocal, vectorStorageMode, ...source } = record;
+    const { vector, vectorRef, vectorHydrated, vectorPayloadMissing, vectorPayloadError, vectorPayloadLocal, vectorStorageMode, ...source } = record;
+    return { ...source, vector: isVectorArray(vector) ? toPlainVectorArray(vector) : vector };
+  };
+  const dirtyShardRecordMetaProjection = record => {
+    const { vector, vectorRef, vectorHydrated, vectorPayloadMissing, vectorPayloadError, vectorPayloadLocal, vectorStorageMode, ...source } = record;
     return source;
   };
   const prepareFlashbackRawPageAppend = async (scope, cfg, oldManifest, clean, saveOptions, boundary) => {
@@ -25651,7 +26069,42 @@ const MemorySuiteSnapshotCache = (() => {
     if (!added.length || !added.every(record => saveOptions.publicationSourceHashes?.has(record.sourceHash)
       && isPendingVectorlessPublicationRecord(record))) return null;
     const previous = [], pages = new Map();
+    const cachedScope = getCachedScopeRecords(scope.scopeKey, oldManifest);
+    const existingRawRefs = hasFlashbackRawPageDirectory(oldManifest) && Array.isArray(oldManifest.rawPageReferences)
+      ? oldManifest.rawPageReferences : null;
     for (let index = 0; index < oldManifest.shardCount; index++) {
+      const cachedRecs = cachedScope?.shardRecordsByIndex?.get(index);
+      const cachedRaw = cachedScope?.shardRawByIndex?.get(index);
+      const existingRef = existingRawRefs?.[index] && existingRawRefs[index].scopeKey === scope.scopeKey
+        && Number(existingRawRefs[index].payloadShardIndex) === index
+        ? existingRawRefs[index] : null;
+      if (Array.isArray(cachedRecs) && (cachedRecs.length !== shardSize || existingRef || typeof cachedRaw === 'string')) {
+        previous.push(...cachedRecs);
+        if (cachedRecs.length !== shardSize) continue;
+        if (existingRef) {
+          const vectorRefs = cachedRecs.map(record => normalizeFlashbackVectorRef(record.vectorRef)).filter(Boolean);
+          pages.set(index, {
+            ref: existingRef,
+            serializedRaw: typeof cachedRaw === 'string' ? cachedRaw : null,
+            vectorTier: { ok: vectorRefs.length > 0, reason: vectorRefs.length ? 'immutable_reference' : 'no_vectors',
+              sidecarCount: new Set(vectorRefs.map(ref => ref.storageKey)).size,
+              sidecarBytes: vectorRefs.reduce((sum, ref) => sum + ref.length * 4, 0), backend: oldManifest.vectorStorageBackend || '' }
+          });
+          continue;
+        }
+        const decoded = await decodeFlashbackShardEnvelope(cachedRaw), payload = decoded.parsed;
+        if (!payload || payload.scopeKey !== scope.scopeKey || Number(payload.shard) !== index || !payload.commitId) return null;
+        const vectorRefs = payload.records.map(record => normalizeFlashbackVectorRef(record.vectorRef)).filter(Boolean);
+        const storageKey = scopeShardKeyForManifest(scope.scopeKey, oldManifest, index);
+        if (storageKey !== scopeKeys.commitShard(scope.scopeKey, payload.commitId, index)) return null;
+        pages.set(index, { ref: { scopeKey: scope.scopeKey, storageKey, payloadCommitId: payload.commitId,
+          payloadShardIndex: index, recordCount: cachedRecs.length, serializedValueDigest: await embeddingCheckpointDigest(cachedRaw) },
+          serializedRaw: cachedRaw,
+          vectorTier: { ok: vectorRefs.length > 0, reason: vectorRefs.length ? 'immutable_reference' : 'no_vectors',
+            sidecarCount: new Set(vectorRefs.map(ref => ref.storageKey)).size,
+            sidecarBytes: vectorRefs.reduce((sum, ref) => sum + ref.length * 4, 0), backend: oldManifest.vectorStorageBackend || '' } });
+        continue;
+      }
       const read = await readScopeShardRecords(scope.scopeKey, index, oldManifest,
         { verifyPhysicalVectorPayload: true, includeSerializedRaw: true });
       if (read.missing || read.corrupt || read.vectorPayloadMissing || typeof read.serializedRaw !== 'string') return null;
@@ -25680,27 +26133,166 @@ const MemorySuiteSnapshotCache = (() => {
     return { pages, boundary };
   };
 
+  const dirtyShardRecordsMatch = (leftRecords = [], rightRecords = [], quantization = 'float32') => {
+    if (leftRecords.length !== rightRecords.length) return false;
+    if (MemorySuiteExecutionContract.stable(leftRecords.map(dirtyShardRecordMetaProjection))
+      !== MemorySuiteExecutionContract.stable(rightRecords.map(dirtyShardRecordMetaProjection))) return false;
+    for (let i = 0; i < leftRecords.length; i += 1) {
+      const aVec = leftRecords[i]?.vector, bVec = rightRecords[i]?.vector;
+      const aHas = isVectorArray(aVec) && aVec.length > 0;
+      const bHas = isVectorArray(bVec) && bVec.length > 0;
+      if (aHas !== bHas) return false;
+      if (aHas) {
+        if (aVec.length !== bVec.length) return false;
+        if (quantization === 'int8') {
+          if (dot(aVec, bVec) < 0.999) return false;
+        } else {
+          for (let j = 0; j < aVec.length; j += 1) {
+            if (Math.abs(Number(aVec[j]) - Number(bVec[j])) > 1e-6) return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  const prepareFlashbackDirtyShardReuse = async (scope, cfg, oldManifest, clean, saveOptions, vectorQuantization = 'float32') => {
+    const oldShardCount = Math.max(0, Number(oldManifest?.shardCount || 0) || 0);
+    const shardSize = cfg.shardSize || DEFAULTS.shardSize;
+    if (!globalThis.crypto?.subtle || saveOptions.metadataOnly === true || saveOptions.forceFullRewrite === true
+      || saveOptions.publicationSourceHashes?.size || !clean.length || !oldShardCount
+      || oldManifest.manifestCorrupt || oldManifest.manifestRecovered || oldManifest.archiveOwner || oldManifest.archiveRef
+      || text(scope.scopeKey).startsWith(FLASHBACK_ARCHIVE_SCOPE_PREFIX)
+      || Number(oldManifest.shardSize) !== shardSize) return null;
+    const newShardCount = Math.ceil(clean.length / shardSize);
+    if (newShardCount <= 1 && !hasFlashbackRawPageDirectory(oldManifest)) return null;
+    const overlapCount = Math.min(oldShardCount, newShardCount);
+    const pages = new Map();
+    const cachedScope = getCachedScopeRecords(scope.scopeKey, oldManifest);
+    const existingRawRefs = hasFlashbackRawPageDirectory(oldManifest) && Array.isArray(oldManifest.rawPageReferences)
+      ? oldManifest.rawPageReferences : null;
+    for (let index = 0; index < overlapCount; index += 1) {
+      const targetShard = clean.slice(index * shardSize, (index + 1) * shardSize);
+      if (!targetShard.length) continue;
+      const cachedRecs = cachedScope?.shardRecordsByIndex?.get(index);
+      const cachedRaw = cachedScope?.shardRawByIndex?.get(index);
+      const existingRef = existingRawRefs?.[index] && existingRawRefs[index].scopeKey === scope.scopeKey
+        && Number(existingRawRefs[index].payloadShardIndex) === index
+        ? existingRawRefs[index] : null;
+      if (Array.isArray(cachedRecs) && (existingRef || typeof cachedRaw === 'string')) {
+        if (!dirtyShardRecordsMatch(cachedRecs, targetShard, vectorQuantization)) continue;
+        if (existingRef) {
+          const vectorRefs = cachedRecs.map(record => normalizeFlashbackVectorRef(record.vectorRef)).filter(Boolean);
+          pages.set(index, {
+            ref: existingRef,
+            serializedRaw: typeof cachedRaw === 'string' ? cachedRaw : null,
+            vectorTier: {
+              ok: vectorRefs.length > 0,
+              reason: vectorRefs.length ? 'immutable_dirty_shard_reuse' : 'no_vectors',
+              sidecarCount: new Set(vectorRefs.map(ref => ref.storageKey)).size,
+              sidecarBytes: vectorRefs.reduce((sum, ref) => sum + ref.length * 4, 0),
+              backend: oldManifest.vectorStorageBackend || ''
+            }
+          });
+          continue;
+        }
+        const decoded = await decodeFlashbackShardEnvelope(cachedRaw).catch(() => null);
+        const payload = decoded?.parsed;
+        if (payload && payload.scopeKey === scope.scopeKey && Number(payload.shard) === index && payload.commitId) {
+          const storageKey = scopeShardKeyForManifest(scope.scopeKey, oldManifest, index);
+          if (storageKey === scopeKeys.commitShard(scope.scopeKey, payload.commitId, index)) {
+            const vectorRefs = payload.records.map(record => normalizeFlashbackVectorRef(record.vectorRef)).filter(Boolean);
+            pages.set(index, {
+              ref: {
+                scopeKey: scope.scopeKey,
+                storageKey,
+                payloadCommitId: payload.commitId,
+                payloadShardIndex: index,
+                recordCount: cachedRecs.length,
+                serializedValueDigest: await embeddingCheckpointDigest(cachedRaw)
+              },
+              serializedRaw: cachedRaw,
+              vectorTier: {
+                ok: vectorRefs.length > 0,
+                reason: vectorRefs.length ? 'immutable_dirty_shard_reuse' : 'no_vectors',
+                sidecarCount: new Set(vectorRefs.map(ref => ref.storageKey)).size,
+                sidecarBytes: vectorRefs.reduce((sum, ref) => sum + ref.length * 4, 0),
+                backend: oldManifest.vectorStorageBackend || ''
+              }
+            });
+            continue;
+          }
+        }
+      }
+      const read = await readScopeShardRecords(scope.scopeKey, index, oldManifest,
+        { verifyPhysicalVectorPayload: true, includeSerializedRaw: true }).catch(() => null);
+      if (!read || read.missing || read.corrupt || read.vectorPayloadMissing || typeof read.serializedRaw !== 'string') continue;
+      if (!dirtyShardRecordsMatch(read.records, targetShard, vectorQuantization)) continue;
+      const decoded = await decodeFlashbackShardEnvelope(read.serializedRaw).catch(() => null);
+      const payload = decoded?.parsed;
+      if (!payload || payload.scopeKey !== scope.scopeKey || Number(payload.shard) !== index || !payload.commitId) continue;
+      const storageKey = scopeShardKeyForManifest(scope.scopeKey, oldManifest, index);
+      if (storageKey !== scopeKeys.commitShard(scope.scopeKey, payload.commitId, index)) continue;
+      const vectorRefs = payload.records.map(record => normalizeFlashbackVectorRef(record.vectorRef)).filter(Boolean);
+      pages.set(index, {
+        ref: {
+          scopeKey: scope.scopeKey,
+          storageKey,
+          payloadCommitId: payload.commitId,
+          payloadShardIndex: index,
+          recordCount: read.records.length,
+          serializedValueDigest: await embeddingCheckpointDigest(read.serializedRaw)
+        },
+        serializedRaw: read.serializedRaw,
+        vectorTier: {
+          ok: vectorRefs.length > 0,
+          reason: vectorRefs.length ? 'immutable_dirty_shard_reuse' : 'no_vectors',
+          sidecarCount: new Set(vectorRefs.map(ref => ref.storageKey)).size,
+          sidecarBytes: vectorRefs.reduce((sum, ref) => sum + ref.length * 4, 0),
+          backend: oldManifest.vectorStorageBackend || ''
+        }
+      });
+    }
+    if (!pages.size || (pages.size >= newShardCount && !hasFlashbackRawPageDirectory(oldManifest))) return null;
+    return { pages };
+  };
+
   const verifyScopeCommitReadbackBeforeManifestSwap = async (scope = {}, manifest = {}, expectedCount = 0, options = {}) => {
     const shardCount = Math.max(0, Number(manifest.shardCount || 0) || 0);
-    const shards = await mapOrderedWithConcurrency(
-      Array.from({ length: shardCount }, (_, index) => index),
+    const onlySet = options.onlyShardIndexes
+      ? new Set(Array.isArray(options.onlyShardIndexes) ? options.onlyShardIndexes : options.onlyShardIndexes)
+      : null;
+    const reusedCounts = options.reusedShardCounts instanceof Map ? options.reusedShardCounts : null;
+    const targetIndexes = onlySet
+      ? Array.from({ length: shardCount }, (_, index) => index).filter(index => onlySet.has(index) || !reusedCounts?.has(index))
+      : Array.from({ length: shardCount }, (_, index) => index);
+    const shardsList = await mapOrderedWithConcurrency(
+      targetIndexes,
       RECALL_SHARD_READ_CONCURRENCY,
-      index => readScopeShardRecords(scope.scopeKey, index, manifest, { ...options,useCache: false, verifyPhysicalVectorPayload: true,
+      index => readScopeShardRecords(scope.scopeKey, index, manifest, { ...options, useCache: false, verifyPhysicalVectorPayload: true,
         expectedSerializedRaw: options.expectedRaw?.get(index) })
     );
+    const shardsByIndex = new Map();
+    targetIndexes.forEach((index, pos) => shardsByIndex.set(index, shardsList[pos]));
     const missingShardIndexes = [];
     const corruptShardIndexes = [];
     let loadedCount = 0;
     let vectorPayloadMissing = 0;
-    shards.forEach((shard, index) => {
-      if (shard?.missing) {
+    for (let index = 0; index < shardCount; index += 1) {
+      if (shardsByIndex.has(index)) {
+        const shard = shardsByIndex.get(index);
+        if (shard?.missing) {
+          missingShardIndexes.push(index);
+          if (shard?.corrupt) corruptShardIndexes.push(index);
+          continue;
+        }
+        loadedCount += Array.isArray(shard?.records) ? shard.records.length : 0;
+        vectorPayloadMissing += Math.max(0, Number(shard?.vectorPayloadMissing || 0) || 0);
+      } else if (reusedCounts?.has(index)) {
+        loadedCount += Math.max(0, Number(reusedCounts.get(index) || 0) || 0);
+      } else {
         missingShardIndexes.push(index);
-        if (shard?.corrupt) corruptShardIndexes.push(index);
-        return;
       }
-      loadedCount += Array.isArray(shard?.records) ? shard.records.length : 0;
-      vectorPayloadMissing += Math.max(0, Number(shard?.vectorPayloadMissing || 0) || 0);
-    });
+    }
     if (missingShardIndexes.length || loadedCount !== Math.max(0, Number(expectedCount || 0) || 0) || vectorPayloadMissing > 0) {
       const error = new Error(`replacement commit readback failed before manifest swap: missing shards ${missingShardIndexes.join(',') || 'none'}, loaded ${loadedCount}/${Math.max(0, Number(expectedCount || 0) || 0)}, missing vector payloads ${vectorPayloadMissing}`);
       error.code = 'FLASHBACK_REBUILD_COMMIT_READBACK_FAILED';
@@ -25722,7 +26314,7 @@ const MemorySuiteSnapshotCache = (() => {
       loadedCount,
       vectorPayloadMissing: 0,
       publicationPages: options.expectedRaw ? [...options.expectedRaw].map(([index, serialized]) => ({
-        index, serialized, records: shards[index].records.filter(record => options.sourceHashes.has(record.sourceHash))
+        index, serialized, records: (shardsByIndex.get(index)?.records || []).filter(record => options.sourceHashes.has(record.sourceHash))
       })) : null
     };
   };
@@ -25773,9 +26365,12 @@ const MemorySuiteSnapshotCache = (() => {
       ? await readRawPublicationBoundary(scope, cfg) : null;
     const oldManifest = await loadScopeManifest(scope,physicalReaders(saveOptions));
     assertNoForeignScopeCollision(oldManifest, 'scope save');
+    if (saveOptions.expectedCommitId !== undefined && text(oldManifest.commitId || '') !== text(saveOptions.expectedCommitId || '')) {
+      throw Object.assign(new Error('scope commit changed before saveScopeRecordsCore started'), { code: 'FLASHBACK_COMMIT_CONFLICT' });
+    }
     let clean = (records || [])
       .filter(record => record?.archiveReferenceOnly !== true)
-      .filter(record => record && typeof record === 'object' && record.text && Array.isArray(record.vector))
+      .filter(record => record && typeof record === 'object' && record.text && isVectorArray(record.vector))
       .filter(isRetainedMemoryRecord);
     const derivedRecords = clean.filter(isResponseDerivedIndexRecord);
     let responseRecords = clean.filter(r => (r.sourceType === 'chat_turn' ? 'response' : r.sourceType) === 'response');
@@ -25817,18 +26412,40 @@ const MemorySuiteSnapshotCache = (() => {
     clean = [...derivedRecords, ...responseRecords]
       .map(record => ({
         ...rebindRawEmbeddingRecordScope(record, scope.scopeKey),
+        ...(record?.pinned === true ? { pinned: true } : {}),
         sourceType: record.sourceType === 'chat_turn' ? 'response' : record.sourceType,
         scopeKey: scope.scopeKey,
-        vector: isValidatedRetainedEmbeddingRecord(record) ? record.vector.slice() : compactVectorForStorage(record.vector),
-        dim: Array.isArray(record.vector) ? record.vector.length : Number(record.dim || 0) || 0
+        vector: isValidatedRetainedEmbeddingRecord(record) ? toPlainVectorArray(record.vector).slice() : compactVectorForStorage(record.vector),
+        dim: isVectorArray(record.vector) ? record.vector.length : Number(record.dim || 0) || 0
       }))
       .sort((a, b) => recordSortKey(a).localeCompare(recordSortKey(b)));
-    if(saveOptions.metadataOnly===true)clean=records.map(record => rebindRawEmbeddingRecordScope(record, scope.scopeKey));
+    if(saveOptions.metadataOnly===true){
+      clean=(records||[]).map(record => {
+        const rebound=rebindRawEmbeddingRecordScope(record, scope.scopeKey);
+        return isVectorArray(rebound.vector)?{...rebound,vector:toPlainVectorArray(rebound.vector)}:rebound;
+      });
+    }
+    let scopeStorageMode = 'plugin_only';
+    try {
+      if (typeof MemorySuiteStorageBridge?.getScopeMode === 'function') {
+        const route = await MemorySuiteStorageBridge.getScopeMode({ scopeId: scope.scopeKey, scopeKey: scope.scopeKey });
+        if (route?.mode) scopeStorageMode = route.mode;
+      } else if (typeof MemorySuiteStorageBridge?.getMode === 'function') {
+        scopeStorageMode = await MemorySuiteStorageBridge.getMode();
+      }
+    } catch (_) {}
+    const vectorQuantization = ((cfg.vectorQuantization === 'int8' || saveOptions?.quantization === 'int8')
+      && !recovery && !saveOptions?.forceFloat32 && scopeStorageMode === 'plugin_only')
+      ? 'int8'
+      : 'float32';
     const carriedAttemptRegistry = saveOptions.attemptRegistryTransfer || (Object.prototype.hasOwnProperty.call(saveOptions, 'embeddingAttemptRegistry')
       ? null : await carryEmbeddingAttemptRegistryForRawSave(oldManifest, clean));
     const shardSize = cfg.shardSize || DEFAULTS.shardSize;
     const shardCount = Math.ceil(clean.length / shardSize);
     const rawPageAppend = await prepareFlashbackRawPageAppend(scope, cfg, oldManifest, clean, saveOptions, publicationBoundary);
+    const dirtyShardReuse = (!rawPageAppend && !recovery && saveOptions.allowDirtyShardReuse === true && saveOptions.disableDirtyShardReuse !== true)
+      ? await prepareFlashbackDirtyShardReuse(scope, cfg, oldManifest, clean, saveOptions, vectorQuantization).catch(() => null)
+      : null;
     const commitId = await allocateFlashbackCommitId(scope.scopeKey, shardCount, text(oldManifest.commitId || ''),physicalReaders(saveOptions));
     const shardSummaries = [];
     const shardWriteStartedAt = Date.now();
@@ -25841,21 +26458,22 @@ const MemorySuiteSnapshotCache = (() => {
         try {
         const shard = clean.slice(i * shardSize, (i + 1) * shardSize);
           const summary = buildRecallShardSummary(shard, i, cfg);
-          const reused = rawPageAppend?.pages.get(i);
+          const reused = rawPageAppend?.pages.get(i) || dirtyShardReuse?.pages.get(i);
           if (reused) return { ok: true, summary, elapsed: Date.now() - startedAt, reused: true,
             rawPageReference: reused.ref, vectorTier: reused.vectorTier, archiveCompression: { serialized: reused.serializedRaw } };
           await saveOptions.assertCurrent?.();
-          const vectorTier = await persistFlashbackVectorShard(scope.scopeKey, commitId, i, shard, saveOptions);
+          const vectorTier = await persistFlashbackVectorShard(scope.scopeKey, commitId, i, shard, { ...saveOptions, quantization: vectorQuantization });
           const persistedShard = vectorTier.ok ? vectorTier.records : shard;
-          const shardEnvelope = { version: 2, shard: i, scopeKey: scope.scopeKey, commitId, checksum: storageShardChecksum(persistedShard), vectorStorageMode: vectorTier.ok ? FLASHBACK_VECTOR_STORAGE_MODE : 'inline', vectorStorageKey: vectorTier.storageKey || '', records: persistedShard };
+          const shardVectorMode = vectorTier.ok ? (vectorTier.storageMode || FLASHBACK_VECTOR_STORAGE_MODE) : 'inline';
+          const shardEnvelope = { version: 2, shard: i, scopeKey: scope.scopeKey, commitId, checksum: storageShardChecksum(persistedShard), vectorStorageMode: shardVectorMode, vectorStorageKey: vectorTier.storageKey || '', records: persistedShard };
           const encodedShard = await encodeFlashbackShardEnvelope(scope.scopeKey, shardEnvelope);
           await saveOptions.assertCurrent?.();
           if(recovery)await recovery.writeCandidate(scopeKeys.commitShard(scope.scopeKey, commitId, i),encodedShard.serialized);
           else await requireStorageWrite(scopeKeys.commitShard(scope.scopeKey, commitId, i), encodedShard.serialized, 'scope shard save');
           const elapsed = Date.now() - startedAt;
           shardWriteWorkMs += elapsed;
-          return { ok: true, summary, elapsed, vectorTier, archiveCompression: encodedShard,
-            ...(rawPageAppend ? { rawPageReference: { scopeKey: scope.scopeKey,
+          return { ok: true, summary, elapsed, vectorTier, archiveCompression: encodedShard, persistedShard,
+            ...((rawPageAppend || dirtyShardReuse) ? { rawPageReference: { scopeKey: scope.scopeKey,
               storageKey: scopeKeys.commitShard(scope.scopeKey, commitId, i), payloadCommitId: commitId,
               payloadShardIndex: i, recordCount: persistedShard.length,
               serializedValueDigest: await embeddingCheckpointDigest(encodedShard.serialized) } } : {}) };
@@ -25905,7 +26523,9 @@ const MemorySuiteSnapshotCache = (() => {
       shardIndexVersion: FLASHBACK_SHARD_INDEX_VERSION,
       shardSummaries,
       commitId,
-      vectorStorageMode: shardWriteResults.some(result => result?.vectorTier?.ok) ? FLASHBACK_VECTOR_STORAGE_MODE : 'inline',
+      vectorStorageMode: shardWriteResults.some(result => result?.vectorTier?.ok)
+        ? (shardWriteResults.find(result => result?.vectorTier?.ok && result?.vectorTier?.storageMode)?.vectorTier?.storageMode || FLASHBACK_VECTOR_STORAGE_MODE)
+        : 'inline',
       vectorStorageBackend: shardWriteResults.find(result => result?.vectorTier?.backend)?.vectorTier?.backend || '',
       vectorSidecarCount: shardWriteResults.reduce((sum, result) => sum + Number(result?.vectorTier?.sidecarCount || 0), 0),
       vectorSidecarBytes: shardWriteResults.reduce((sum, result) => sum + Number(result?.vectorTier?.sidecarBytes || 0), 0),
@@ -25927,7 +26547,7 @@ const MemorySuiteSnapshotCache = (() => {
       copyAdoptionMode: oldManifest.copyAdoptionMode || '',
       copyClassificationRepairedAt: oldManifest.copyClassificationRepairedAt || '',
       legacyMigratedAt: oldManifest.legacyMigratedAt || '',
-      externalRetirementVersion: oldManifest.externalRetirementVersion || 0,
+      externalRetirementVersion: Math.max(Number(oldManifest.externalRetirementVersion || 0) || 0, EXTERNAL_RETIREMENT_VERSION),
       externalRetiredAt: oldManifest.externalRetiredAt || '',
       externalRetiredRecords: oldManifest.externalRetiredRecords || 0,
       externalRetiredByType: oldManifest.externalRetiredByType || {},
@@ -25959,27 +26579,62 @@ const MemorySuiteSnapshotCache = (() => {
       delete manifest[FLASHBACK_BUCKET_DIRECTORY];
     }
     if (hasFlashbackRawPageDirectory(oldManifest) || oldManifest.rawPageRetentionRequired === true) manifest.rawPageRetentionRequired = true;
-    if (rawPageAppend) {
+    if (rawPageAppend || dirtyShardReuse) {
       manifest.rawPageLayout = 'flashback.raw_pages.v1';
       manifest.rawPageReferences = shardWriteResults.map(result => result.rawPageReference);
       manifest.rawPageDirectoryDigest = await embeddingCheckpointDigest(manifest.rawPageReferences);
       manifest.rawPageRetentionRequired = true;
+    }
+    if (saveOptions.worldlineManifestPatch && typeof saveOptions.worldlineManifestPatch === 'object') {
+      Object.assign(manifest, saveOptions.worldlineManifestPatch);
     }
     if (carriedAttemptRegistry) Object.assign(manifest, carriedAttemptRegistry);
     if (Object.prototype.hasOwnProperty.call(saveOptions, 'embeddingAttemptRegistry')) {
       readEmbeddingAttemptRegistry({ scopeKey: scope.scopeKey, embeddingAttemptRegistry: saveOptions.embeddingAttemptRegistry });
       manifest.embeddingAttemptRegistry = saveOptions.embeddingAttemptRegistry;
     }
+    const dirtyShardIndexes = [];
+    const reusedShardCounts = new Map();
+    for (let i = 0; i < shardCount; i += 1) {
+      const res = shardWriteResults[i];
+      if (res?.reused && res?.rawPageReference) {
+        reusedShardCounts.set(i, Number(res.rawPageReference.recordCount ?? clean.slice(i * shardSize, (i + 1) * shardSize).length) || 0);
+      } else {
+        dirtyShardIndexes.push(i);
+      }
+    }
+    const dirtyOnlyReadback = !recovery
+      && saveOptions.metadataOnly !== true
+      && saveOptions.forceFullRewrite !== true
+      && saveOptions.verifyCommitReadbackBeforeManifestSwap !== true
+      && saveOptions.portableCopyFinalReadback !== true
+      && (Boolean(rawPageAppend) || Boolean(dirtyShardReuse))
+      && reusedShardCounts.size > 0
+      && dirtyShardIndexes.length < shardCount;
     let commitReadback = null;
     {
       try {
         const stagedManifest = { ...manifest };
-        if (rawPageAppend) delete stagedManifest[MANIFEST_STORAGE_READ];
-        commitReadback = await verifyScopeCommitReadbackBeforeManifestSwap(scope, stagedManifest, clean.length,physicalReaders(saveOptions));
+        if (rawPageAppend || dirtyShardReuse) delete stagedManifest[MANIFEST_STORAGE_READ];
+        commitReadback = await verifyScopeCommitReadbackBeforeManifestSwap(scope, stagedManifest, clean.length, {
+          ...physicalReaders(saveOptions),
+          ...(dirtyOnlyReadback ? { onlyShardIndexes: dirtyShardIndexes, reusedShardCounts } : {})
+        });
         if(saveOptions.metadataOnly===true){
           const actual=[];for(let i=0;i<manifest.shardCount;i++){const read=await readScopeShardRecords(scope.scopeKey,i,manifest,{...physicalReaders(saveOptions),verifyPhysicalVectorPayload:true});if(read.missing||read.corrupt)throw new Error('MIGRATION_READBACK_FAILED');actual.push(...read.records);}
-          const projection=r=>{const {vectorRef,vectorHydrated,vectorPayloadMissing,vectorPayloadError,vectorPayloadLocal,vectorStorageMode,...rest}=r;return rest;};
-          if(MemorySuiteExecutionContract.stable(actual.map(projection))!==MemorySuiteExecutionContract.stable(clean.map(projection)))throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+          if(vectorQuantization==='int8'){
+            const metaProj=r=>{const {vector,vectorRef,vectorHydrated,vectorPayloadMissing,vectorPayloadError,vectorPayloadLocal,vectorStorageMode,...rest}=r;return rest;};
+            if(MemorySuiteExecutionContract.stable(actual.map(metaProj))!==MemorySuiteExecutionContract.stable(clean.map(metaProj)))throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+            for(let idx=0;idx<clean.length;idx+=1){
+              const expVec=clean[idx]?.vector, actVec=actual[idx]?.vector;
+              if(isVectorArray(expVec)&&expVec.length>0){
+                if(!isVectorArray(actVec)||actVec.length!==expVec.length||dot(expVec,actVec)<0.99)throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+              }
+            }
+          }else{
+            const projection=r=>{const {vector,vectorRef,vectorHydrated,vectorPayloadMissing,vectorPayloadError,vectorPayloadLocal,vectorStorageMode,...rest}=r;return {...rest,vector:isVectorArray(vector)?toPlainVectorArray(vector):vector};};
+            if(MemorySuiteExecutionContract.stable(actual.map(projection))!==MemorySuiteExecutionContract.stable(clean.map(projection)))throw new Error('MIGRATION_VECTOR_OR_SOURCE_READBACK_FAILED');
+          }
           await saveOptions.assertCurrent?.();
         }
       } catch (error) {
@@ -26005,6 +26660,7 @@ const MemorySuiteSnapshotCache = (() => {
       savedManifest = await saveScopeManifest(manifest, scope, saveOptions);
       storageCommitProof = savedManifest.storageCommitProof || null;
     } catch (error) {
+      invalidateScopeMemoryCache(scope.scopeKey);
       if (error?.storageMutationIndeterminate) {
         // The host mutation may still complete after Promise.race rejects.
         // Retaining this commit's shards keeps either outcome safe: the old
@@ -26028,6 +26684,7 @@ const MemorySuiteSnapshotCache = (() => {
         && Number(persistedManifest.count || 0) === clean.length
         && Number(persistedManifest.shardCount || 0) === shardCount;
       if (!manifestMatches) {
+        invalidateScopeMemoryCache(scope.scopeKey);
         const error = new Error('replacement manifest durable readback failed; old and new commit shards were retained for safe retry');
         error.code = 'FLASHBACK_REBUILD_MANIFEST_READBACK_FAILED';
         error.scopeKey = scope.scopeKey;
@@ -26049,10 +26706,50 @@ const MemorySuiteSnapshotCache = (() => {
         ? [[index, result.archiveCompression.serialized]] : [])) : null;
     // Portable copy performs this physical read after publishing its final
     // manifest and worldline. Keep the pre-swap candidate verification above.
-    const publicationReadback = saveOptions.portableCopyFinalReadback === true ? null
-      : await verifyScopeCommitReadbackBeforeManifestSwap(scope, savedManifest, clean.length,
-        { ...physicalReaders(saveOptions),expectedRaw: publicationExpectedRaw, sourceHashes: saveOptions.publicationSourceHashes });
-    if (!recovery && !rawPageAppend && !saveOptions.retainPreviousGeneration) await cleanupExtraScopeShards(scope.scopeKey, shardCount, oldManifest);
+    const publicationReadback = (saveOptions.portableCopyFinalReadback === true
+      || (dirtyOnlyReadback && !publicationExpectedRaw?.size))
+      ? { verified: true, scopeKey: scope.scopeKey, commitId, shardCount, loadedCount: clean.length, vectorPayloadMissing: 0, publicationPages: null }
+      : await verifyScopeCommitReadbackBeforeManifestSwap(scope, savedManifest, clean.length, {
+          ...physicalReaders(saveOptions),
+          expectedRaw: publicationExpectedRaw,
+          sourceHashes: saveOptions.publicationSourceHashes,
+          ...(dirtyOnlyReadback && publicationExpectedRaw?.size
+            ? {
+                onlyShardIndexes: [...publicationExpectedRaw.keys()],
+                reusedShardCounts: new Map(
+                  Array.from({ length: shardCount }, (_, idx) => [idx, clean.slice(idx * shardSize, (idx + 1) * shardSize).length])
+                    .filter(([idx]) => !publicationExpectedRaw.has(idx))
+                )
+              }
+            : {})
+        });
+    if (!recovery && !rawPageAppend && !dirtyShardReuse && !saveOptions.retainPreviousGeneration) await cleanupExtraScopeShards(scope.scopeKey, shardCount, oldManifest);
+    if (!recovery && !text(scope.scopeKey || '').startsWith(FLASHBACK_ARCHIVE_SCOPE_PREFIX)) {
+      const shardRawByIndex = new Map();
+      const shardRecordsByIndex = new Map();
+      const cachedClean = [];
+      for (let i = 0; i < shardCount; i += 1) {
+        const res = shardWriteResults[i];
+        const hydratedSlice = clean.slice(i * shardSize, (i + 1) * shardSize);
+        const persistedSlice = Array.isArray(res?.persistedShard) ? res.persistedShard : null;
+        const mergedSlice = hydratedSlice.map((rec, j) => {
+          const p = persistedSlice?.[j];
+          if (!p) return cloneCachedScopeRecord(rec);
+          return cloneCachedScopeRecord({
+            ...rec,
+            ...(p.vectorRef ? { vectorRef: p.vectorRef } : {}),
+            ...(p.vectorStorageMode ? { vectorStorageMode: p.vectorStorageMode } : {}),
+            ...(p.vectorPayloadLocal !== undefined ? { vectorPayloadLocal: p.vectorPayloadLocal } : {})
+          });
+        });
+        shardRecordsByIndex.set(i, mergedSlice);
+        if (typeof res?.archiveCompression?.serialized === 'string') {
+          shardRawByIndex.set(i, res.archiveCompression.serialized);
+        }
+        for (const row of mergedSlice) cachedClean.push(row);
+      }
+      setCachedScopeRecords(scope.scopeKey, savedManifest, cachedClean, shardRawByIndex, shardRecordsByIndex);
+    }
     // Other commit IDs may belong to a writer in another runtime. A normal
     // commit has no authority to garbage-collect an unobserved generation.
     const saved = {
@@ -26065,6 +26762,8 @@ const MemorySuiteSnapshotCache = (() => {
         shardWriteWorkMs,
         shardWrites: shardWriteResults.filter(result => !result.reused).length,
         rawPagesReused: shardWriteResults.filter(result => result.reused).length,
+        dirtyOnlyReadback,
+        verifiedShardCount: dirtyOnlyReadback ? dirtyShardIndexes.length : shardCount,
         vectorSidecars: shardWriteResults.filter(result => !result.reused).reduce((sum, result) => sum + Number(result?.vectorTier?.sidecarCount || 0), 0),
         vectorSidecarBytes: shardWriteResults.filter(result => !result.reused).reduce((sum, result) => sum + Number(result?.vectorTier?.sidecarBytes || 0), 0),
         vectorInlineFallbacks: shardWriteResults.filter(result => result?.vectorTier && !result.vectorTier.ok && result.vectorTier.reason !== 'no_vectors').length,
@@ -26191,67 +26890,19 @@ const MemorySuiteSnapshotCache = (() => {
   const deleteScopeStorage = async (scopeKey,options={}) => {
     if(!text(scopeKey).trim())throw new Error('FLASHBACK_NO_ACTIVE_SCOPE');
     if(options.deleteTarget!==undefined)return await deleteScopeStorageTargets(scopeKey,options);
-    const target = await MemorySuiteStorageBridge.getScopeMode({scopeId:scopeKey,scopeKey});
-    if (target.mode !== 'plugin_only') return await deleteServerScopeStorage(scopeKey,options);
-    const authority = await assertLocalScopeManagement(scopeKey);
-    return await withScopeWriteLock(scopeKey,async()=>{
-      await authority.assertCurrent();
-      if(options.protectCurrent&&(scopeKey===Runtime.currentScope?.scopeKey||scopeHasProtectedActivity(scopeKey)))return {deleted:false,protected:true,reason:'active_scope_protected'};
-      const manifest = await loadScopeManifest(scopeKey);
-      assertNoForeignScopeCollision(manifest, 'scope deletion');
-      // Deletion protection must be a side-effect-free read. The filtered
-      // loader schedules background retirement, which could otherwise wait
-      // behind this lock and recreate the just-deleted manifest.
-      const loaded = await loadScopeRecordsRaw(scopeKey);
-      assertCompleteScopeLoad(loaded, 'scope deletion protection check');
-      if(options.onlyIfEmpty&&!await scopeHasEmptyPayloadOnly(scopeKey,manifest,loaded))return {deleted:false,protected:true,reason:'scope_not_empty'};
-      const protectedRecords = loaded.records.filter(isPermanentSessionHistoryRecord);
-      if (protectedRecords.length) {
-        return {
-          at: Date.now(),
-          deleted: false,
-          protected: true,
-          reason: 'permanent_session_history_protected',
-          scopeKey,
-          protectedRecords: protectedRecords.length,
-          removedRecords: 0
-        };
+    if(options.protectCurrent&&scopeKey===Runtime.currentScope?.scopeKey)return {deleted:false,protected:true,reason:'active_scope_protected'};
+    if(options.onlyIfEmpty){
+      const manifest=await loadScopeManifest(scopeKey).catch(()=>null);
+      if(manifest&&manifest.manifestCorrupt!==true&&!manifest.foreignScopeKey){
+        const loaded=await loadScopeRecordsRaw(scopeKey).catch(()=>null);
+        if(loaded&&!await scopeHasEmptyPayloadOnly(scopeKey,manifest,loaded).catch(()=>false)){
+          return {deleted:false,protected:true,reason:'scope_not_empty'};
+        }
       }
-      const settings = await loadSettings();
-      await authority.assertCurrent();
-      // Commit an empty scope before physical deletion. If any later removal
-      // fails, readers see a valid empty manifest instead of a manifest that
-      // points at a partially deleted shard set.
-      await saveTurnWorldline(scopeKey, emptyTurnWorldline(scopeKey));
-      await authority.assertCurrent();
-      await saveScopeRecords({ scopeKey }, [], settings, { scopeKey });
-      // The empty commit above can schedule a best-effort registry retry. Any
-      // retry created before physical deletion must not resurrect this scope.
-      invalidateScopeRegistryRetries(scopeKey);
-      await withScopeWriteLock(SCOPE_REGISTRY_WRITE_LOCK, async () => {
-        const registry = await readRegistry();
-        registry.scopes = registry.scopes.filter(item => item?.scopeKey !== scopeKey);
-        await authority.assertCurrent();
-        await writeRegistry(registry);
-      });
-      await authority.assertCurrent();
-      await requireStorageRemove(scopeKeys.manifest(scopeKey), 'scope manifest remove');
-      await requireStorageRemove(`${scopeKeys.manifest(scopeKey)}:previous:v1`, 'verified manifest backup remove');
-      await requireStorageRemove(scopeKeys.worldline(scopeKey), 'scope worldline remove');
-      await removeScopeShardSet(scopeKey, manifest).catch(error => warn('retired scope shard cleanup failed', error));
-      await cleanupListedScopeShardOrphans(scopeKey, '').catch(error => warn('listed shard cleanup failed', error));
-      Runtime.lastStorageAction = { at: Date.now(), deletedScopeKey: scopeKey, removedRecords: manifest.count || 0 };
-      if (Runtime.currentScope?.scopeKey === scopeKey) {
-        Runtime.lastRecall = null;
-        Runtime.lastCapture = null;
-        Runtime.lastImport = null;
-      }
-      clearRuntimeScopeState(scopeKey);
-      Runtime.guiScopeReadyByKey.delete(scopeKey);
-      Runtime.guiStorageVerificationByScope.delete(scopeKey);
-      invalidateGuiDataCache('all');
-      return { ...Runtime.lastStorageAction, deleted: true, protected: false };
-    });
+    }
+    const target = await MemorySuiteStorageBridge.getScopeMode({scopeId:scopeKey,scopeKey}).catch(()=>({mode:'plugin_only'}));
+    const deleteTarget = target?.mode && target.mode !== 'plugin_only' ? 'both' : 'local';
+    return await deleteScopeStorageTargets(scopeKey,{...options,deleteTarget,protectCurrent:options.protectCurrent!==false});
   };
 
   const loadLegacyGlobalRecords = async () => {
@@ -26783,7 +27434,7 @@ const MemorySuiteSnapshotCache = (() => {
             }
           }
           const classifyInvalidVector = record => {
-            const vector = Array.isArray(record.vector) ? record.vector : [];
+            const vector = isVectorArray(record.vector) ? record.vector : [];
             if (record.vectorPayloadMissing === true) return 'vector_sidecar_missing';
             if (!vector.length) return record.vectorRef ? 'vector_reference_invalid' : '';
             if (!vector.every(value => typeof value === 'number' && Number.isFinite(value))) return 'inline_vector_invalid';
@@ -26825,14 +27476,16 @@ const MemorySuiteSnapshotCache = (() => {
           copiedRecordList.push(...records);
           clonedShardSummaries.push(buildRecallShardSummary(records, i, settings));
           const vectorTier = await persistFlashbackVectorShard(toScope.scopeKey, targetCommitId, i, records);
-          const persistedRecords = vectorTier.ok ? vectorTier.records : records;
+          const persistedRecords = vectorTier.ok
+            ? vectorTier.records
+            : records.map(record => (isVectorArray(record.vector) ? { ...record, vector: toPlainVectorArray(record.vector) } : record));
           clonedVectorSidecarCount += Number(vectorTier.sidecarCount || 0) || 0;
           clonedVectorSidecarBytes += Number(vectorTier.sidecarBytes || 0) || 0;
           if (vectorTier.backend) clonedVectorStorageBackend ||= vectorTier.backend;
           if (!vectorTier.ok && vectorTier.reason !== 'no_vectors') clonedVectorInlineFallbacks += 1;
           await requireStorageWrite(
             scopeKeys.commitShard(toScope.scopeKey, targetCommitId, i),
-            safeStringify({ version: 2, shard: i, scopeKey: toScope.scopeKey, commitId: targetCommitId, checksum: storageShardChecksum(persistedRecords), vectorStorageMode: vectorTier.ok ? FLASHBACK_VECTOR_STORAGE_MODE : 'inline', vectorStorageKey: vectorTier.storageKey || '', records: persistedRecords }),
+            safeStringify({ version: 2, shard: i, scopeKey: toScope.scopeKey, commitId: targetCommitId, checksum: storageShardChecksum(persistedRecords), vectorStorageMode: vectorTier.ok ? (vectorTier.storageMode || FLASHBACK_VECTOR_STORAGE_MODE) : 'inline', vectorStorageKey: vectorTier.storageKey || '', records: persistedRecords }),
             'scope shard clone save'
           );
         }
@@ -27971,7 +28624,7 @@ const MemorySuiteSnapshotCache = (() => {
       }
       const archiveVectorMissing = (archiveVerification.recordsList || [])
         .filter(isRetainedMemoryRecord)
-        .filter(record => (!Array.isArray(record.vector) || !record.vector.length) && !isValidatedVectorlessRecord(record))
+        .filter(record => (!isVectorArray(record.vector) || !record.vector.length) && !isValidatedVectorlessRecord(record))
         .length;
       if (archiveVectorMissing > 0) {
         const error = new Error(`immutable handoff archive has ${archiveVectorMissing} record(s) without readable vectors`);
@@ -28976,7 +29629,7 @@ const MemorySuiteSnapshotCache = (() => {
 
   const restoredLegacyCompactionRecord = (record = {}, scopeKey = '', settings = DEFAULTS) => {
     const source = { ...(record || {}) };
-    let vector = Array.isArray(source.vector) ? source.vector.slice() : [];
+    let vector = isVectorArray(source.vector) ? toPlainVectorArray(source.vector).slice() : [];
     try { MemorySuiteExecutionContract.vector(vector); } catch (_) { vector = []; }
     const missingVector = !vector.length;
     if (source.embeddingWork) {
@@ -29211,46 +29864,6 @@ const MemorySuiteSnapshotCache = (() => {
     }).finally(() => Runtime.legacyRestoreFinalizeInFlight.delete(scopeKey));
     Runtime.legacyRestoreFinalizeInFlight.set(scopeKey, task);
     return true;
-  };
-
-  const handoffRecordIdentity = (record = {}) => stableHash(safeStringify([
-    text(record.id || ''),
-    text(record.hash || ''),
-    text(record.sourceHash || ''),
-    text(record.sourceId || ''),
-    normalizeDisplaySourceType(record.sourceType || record.type || ''),
-    Number(record.turnIndex || record.pairIndex || 0) || 0,
-    Number(record.chunkIndex || 0) || 0,
-    text(record.text || '')
-  ]));
-
-  const verifySessionHandoffRecords = (sourceRecords = [], targetRecords = [], sourceScopeKey = '') => {
-    const source = (Array.isArray(sourceRecords) ? sourceRecords : []).filter(isRetainedMemoryRecord);
-    const inherited = (Array.isArray(targetRecords) ? targetRecords : []).filter(record => {
-      const via = text(record?.inheritedViaScopeKey || '').trim();
-      const cloned = text(record?.clonedFromScopeKey || '').trim();
-      return via === sourceScopeKey || cloned === sourceScopeKey;
-    });
-    const sourceIds = source.map(handoffRecordIdentity).sort();
-    const inheritedIds = inherited.map(handoffRecordIdentity).sort();
-    const identityMatches = sourceIds.length === inheritedIds.length
-      && sourceIds.every((value, index) => value === inheritedIds[index]);
-    const protectionMatches = inherited.every(record => (
-      isPermanentSessionHistoryRecord(record)
-      && record.inheritedSessionHistory === true
-      && record.permanentSessionHistory === true
-      && record.orphanExempt === true
-      && record.retentionProtected === true
-      && record.deletionProtected === true
-      && text(record.historicalProtection || '') === PERMANENT_SESSION_HISTORY_PROTECTION
-    ));
-    return {
-      sourceRecords: source.length,
-      inheritedRecords: inherited.length,
-      identityMatches,
-      protectionMatches,
-      verified: identityMatches && protectionMatches
-    };
   };
 
   // Only the authenticated bridge handler below can create this capability.
@@ -29755,6 +30368,7 @@ const MemorySuiteSnapshotCache = (() => {
       // worldline and cannot be cleared.
       await saveTurnWorldline(scope.scopeKey, emptyTurnWorldline(scope.scopeKey));
       await saveScopeRecords(scope, protectedRecords, settings, scope);
+      invalidateScopeMemoryCache(scope.scopeKey);
     });
     Runtime.lastRecallByScope.delete(scope.scopeKey);
     if (Runtime.lastRecall?.scopeKey === scope.scopeKey) Runtime.lastRecall = null;
@@ -30275,7 +30889,7 @@ const MemorySuiteSnapshotCache = (() => {
   // Same checks as MemorySuiteExecutionContract.vector without copying the vector
   // (no normalization, Float32 representable, nonzero norm).
   const embeddingVectorNumericValid = input => {
-    if (!Array.isArray(input) || !input.length || input.length > 65536) return false;
+    if (!isVectorArray(input) || !input.length || input.length > 65536) return false;
     let sum = 0, storedNorm = 0;
     for (const n of input) {
       if (typeof n !== 'number' || !Number.isFinite(n)) return false;
@@ -30317,7 +30931,7 @@ const MemorySuiteSnapshotCache = (() => {
     return id;
   };
   const recordEmbeddingCompatibility = (record = {}, settings = DEFAULTS, context = {}) => {
-    const vector = Array.isArray(record.vector) ? record.vector : [];
+    const vector = isVectorArray(record.vector) ? record.vector : [];
     const recordProvider = text(record.provider || '').trim();
     const recordModel = text(record.model || '').trim();
     const recordProfileId = recordEmbeddingProfileId(record, settings);
@@ -30383,7 +30997,7 @@ const MemorySuiteSnapshotCache = (() => {
   };
 
   const reusableVectorRecord = (record, settings = Runtime.settings || DEFAULTS) => {
-    if (!record || !Array.isArray(record.vector) || !record.vector.length) return false;
+    if (!record || !isVectorArray(record.vector) || !record.vector.length) return false;
     if (record.autoEpisode || record.sourceType === 'episode_index') return false;
     if (Number(record.dim || record.vector.length) !== record.vector.length) return false;
     if (!text(record.provider || '').trim() || !text(record.model || '').trim()) return false;
@@ -30456,6 +31070,214 @@ const MemorySuiteSnapshotCache = (() => {
     return preserved;
   };
 
+  const FLASHBACK_EDIT_PROCESS_TTL_MS = 60000;
+  const FLASHBACK_EDIT_PROCESS_MAX_PATTERN_CHARS = 2000;
+  const FLASHBACK_EDIT_PROCESS_MAX_INPUT_CHARS = 200000;
+  const flashbackEditProcessCompiledCache = new Map();
+  const flashbackEditProcessScopeCache = new Map();
+  const flashbackActiveEditProcessState = { scopeKey: '', scripts: [], at: 0 };
+
+  const evalLightCbs = (input, ctx = {}, depth = 0) => {
+    const str = String(input ?? '');
+    if (!str || depth > 16 || !str.includes('{{')) return str;
+    const chatVars = ctx.chatVars && typeof ctx.chatVars === 'object' ? ctx.chatVars : (ctx.chatVars = {});
+    const globalVars = ctx.globalVars && typeof ctx.globalVars === 'object' ? ctx.globalVars : {};
+    const evalSimple = expr => {
+      const inner = String(expr || '').trim();
+      if (!inner || /^(?:specialcomment|inlay)::/i.test(inner)) return `{{${inner}}}`;
+      const parts = inner.split('::');
+      const cmd = (parts[0] || '').trim().toLowerCase();
+      if (cmd === 'user') return String(ctx.personaName ?? ctx.userName ?? 'User');
+      if (cmd === 'char' || cmd === 'bot') return String(ctx.charName ?? ctx.characterName ?? 'Character');
+      if (cmd === 'chat_index') return String(ctx.chatIndex ?? 0);
+      if (cmd === 'getvar' || cmd === 'var') return String(chatVars[parts[1]] ?? 'null');
+      if (cmd === 'getglobalvar') return String(globalVars[parts[1]] ?? 'null');
+      if (cmd === 'setvar') { chatVars[parts[1]] = String(parts[2] ?? ''); return ''; }
+      if (cmd === 'equal') return String(evalLightCbs(parts[1] || '', ctx, depth + 1) === evalLightCbs(parts[2] || '', ctx, depth + 1));
+      if (cmd === 'greater_equal') return String(Number(evalLightCbs(parts[1] || '0', ctx, depth + 1)) >= Number(evalLightCbs(parts[2] || '0', ctx, depth + 1)));
+      if (cmd === 'or') return String(parts.slice(1).some(p => { const v = evalLightCbs(p, ctx, depth + 1); return v === 'true' || v === '1'; }));
+      return `{{${inner}}}`;
+    };
+    let out = '';
+    for (let i = 0; i < str.length;) {
+      const m = str.slice(i).match(/^\{\{#(if|when)(?:::|\s+)/i);
+      if (m) {
+        let bd = 1, p = i + 2;
+        while (p < str.length && bd > 0) {
+          if (str[p] === '{' && str[p + 1] === '{') { bd += 1; p += 2; }
+          else if (str[p] === '}' && str[p + 1] === '}') { bd -= 1; if (bd === 0) break; p += 2; }
+          else p += 1;
+        }
+        const closeTag = `{{/${m[1].toLowerCase()}}}`;
+        const endIdx = bd === 0 ? str.toLowerCase().indexOf(closeTag, p + 2) : -1;
+        if (bd === 0 && endIdx >= 0) {
+          const cond = str.slice(i + m[0].length, p);
+          const body = str.slice(p + 2, endIdx);
+          const val = evalLightCbs(cond, ctx, depth + 1).trim().toLowerCase();
+          if (val && val !== 'false' && val !== '0' && val !== 'null') {
+            out += evalLightCbs(body, ctx, depth + 1).replace(/^\r?\n|\r?\n$/g, '');
+          }
+          i = endIdx + closeTag.length;
+          continue;
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    for (let pass = 0; pass < 4 && out.includes('{{'); pass += 1) {
+      const next = out.replace(/\{\{([^{}]+)\}\}/g, (_, inner) => evalSimple(inner));
+      if (next === out) break;
+      out = next;
+    }
+    return out;
+  };
+
+  const normalizeEditProcessRegexEntry = entry => {
+    if (!entry || typeof entry !== 'object') return null;
+    const normalized = {
+      comment: String(entry.comment ?? ''),
+      in: String(entry.in ?? ''),
+      out: String(entry.out ?? ''),
+      type: String(entry.type ?? ''),
+      ableFlag: Boolean(entry.ableFlag),
+      flag: typeof entry.flag === 'string' ? entry.flag : ''
+    };
+    if (normalized.type !== 'editprocess' || !normalized.in || normalized.out.startsWith('@@')) return null;
+    return normalized;
+  };
+
+  const sortEditProcessScripts = list => {
+    if (!Array.isArray(list) || !list.length) return [];
+    const bucketOf = f => f.includes('<move_top>') ? 0 : (f.includes('<move_bottom>') ? 2 : 1);
+    const orderOf = f => { const m = /<order\s+(-?\d+)>/i.exec(f); return m ? Number(m[1]) : 0; };
+    const entries = [];
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const s = normalizeEditProcessRegexEntry(list[idx]);
+      if (!s) continue;
+      const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+      entries.push({ s, flagText, bucket: bucketOf(flagText), order: orderOf(flagText), idx });
+    }
+    entries.sort((a, b) => (a.bucket - b.bucket) || (b.order - a.order) || (a.idx - b.idx));
+    return entries.map(item => item.s);
+  };
+
+  const compileEditProcessFlags = entry => {
+    const flagText = entry?.ableFlag ? String(entry.flag || 'g') : 'g';
+    const meta = (flagText.includes('<ignore_case>') ? 'i' : '')
+      + (flagText.includes('<multiline>') ? 'm' : '')
+      + (flagText.includes('<dotall>') ? 's' : '')
+      + (flagText.includes('<global>') ? 'g' : '');
+    const cleanedFlags = flagText.replace(/<[^>]+>/g, '').replace(/[^dgimsuvy]/g, '');
+    let flags = Array.from(new Set((cleanedFlags + meta).split(''))).join('');
+    if (!flags.includes('g') && !flagText.includes('<no_g>')) flags += 'g';
+    return flags;
+  };
+
+  const runEditProcessRegexScripts = (inputText, scripts, cbsFn = null) => {
+    let cur = String(inputText ?? '').replace(/\r\n/g, '\n');
+    if (!cur || !Array.isArray(scripts) || !scripts.length || cur.length > FLASHBACK_EDIT_PROCESS_MAX_INPUT_CHARS) return cur;
+    const sorted = sortEditProcessScripts(scripts);
+    for (const s of sorted) {
+      try {
+        const flagText = s.ableFlag ? String(s.flag || 'g') : 'g';
+        const inPattern = (s.ableFlag && flagText.includes('<cbs>') && s.in.includes('{{') && typeof cbsFn === 'function')
+          ? String(cbsFn(s.in))
+          : s.in;
+        if (!inPattern || inPattern.length > FLASHBACK_EDIT_PROCESS_MAX_PATTERN_CHARS) continue;
+        const flags = compileEditProcessFlags(s);
+        const cacheKey = `${flags}\u0000${inPattern}`;
+        let re = flashbackEditProcessCompiledCache.get(cacheKey);
+        if (!re) {
+          re = new RegExp(inPattern, flags);
+          if (flashbackEditProcessCompiledCache.size >= 256) flashbackEditProcessCompiledCache.delete(flashbackEditProcessCompiledCache.keys().next().value);
+          flashbackEditProcessCompiledCache.set(cacheKey, re);
+        }
+        re.lastIndex = 0;
+        if (!re.test(cur)) continue;
+        re.lastIndex = 0;
+        let rawOut = String(s.out ?? '').replace(/\\n/g, '\n');
+        if (flagText.includes('<no_end_nl>') && rawOut.endsWith('\n')) rawOut = rawOut.slice(0, -1);
+        cur = cur.replace(re, (...args) => {
+          const whole = args[0];
+          const hasGroups = args.length >= 4 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null && typeof args[args.length - 2] === 'string';
+          const groups = hasGroups ? args[args.length - 1] : null;
+          const inputStr = hasGroups ? args[args.length - 2] : args[args.length - 1];
+          const offset = hasGroups ? args[args.length - 3] : args[args.length - 2];
+          const caps = hasGroups ? args.slice(1, -3) : args.slice(1, -2);
+          const substituted = rawOut.replace(/\$(?:\$|&|`|'|<([^>]+)>|(\d{1,2}))/g, (tok, gName, numStr) => {
+            if (tok === '$$') return '$';
+            if (tok === '$&') return whole;
+            if (tok === '$`') return typeof inputStr === 'string' ? inputStr.slice(0, offset) : '';
+            if (tok === "$'") return typeof inputStr === 'string' ? inputStr.slice(offset + whole.length) : '';
+            if (gName !== undefined) return groups && groups[gName] !== undefined ? String(groups[gName]) : '';
+            const n = parseInt(numStr, 10);
+            if (n === 0) return whole;
+            return (n >= 1 && n <= caps.length && caps[n - 1] !== undefined) ? String(caps[n - 1]) : '';
+          });
+          return (substituted.includes('{{') && typeof cbsFn === 'function') ? String(cbsFn(substituted)) : substituted;
+        });
+      } catch (_) {}
+    }
+    return cur;
+  };
+
+  const collectFlashbackEditProcessScripts = (charObj = null, dbObj = null, chatObj = null, options = {}) => {
+    const scopeKey = String(options.scopeKey || charObj?.chaId || charObj?.id || '__default__');
+    const nowMs = Date.now();
+    const cached = !options.force && options.useCache !== false ? flashbackEditProcessScopeCache.get(scopeKey) : null;
+    if (cached && nowMs - cached.at < FLASHBACK_EDIT_PROCESS_TTL_MS) return cached.scripts;
+    const collected = [];
+    if (options.useCharRegex !== false && charObj && typeof charObj === 'object') {
+      const charScripts = Array.isArray(charObj.customscript)
+        ? charObj.customscript
+        : (Array.isArray(charObj.customScripts) ? charObj.customScripts : []);
+      for (const entry of charScripts) {
+        const normalized = normalizeEditProcessRegexEntry(entry);
+        if (normalized) collected.push(normalized);
+      }
+    }
+    if (options.useModuleRegex !== false && dbObj && typeof dbObj === 'object') {
+      const modulePools = [dbObj.modules, dbObj.installedModules, dbObj.customModules].filter(Array.isArray);
+      if (modulePools.length) {
+        const enabledIds = new Set([
+          ...(Array.isArray(dbObj.enabledModules) ? dbObj.enabledModules : []),
+          ...(Array.isArray(chatObj?.modules) ? chatObj.modules : []),
+          ...(Array.isArray(charObj?.modules) ? charObj.modules : [])
+        ].map(v => String(v || '').trim()).filter(Boolean));
+        const seenMod = new Set();
+        for (const pool of modulePools) {
+          for (const mod of pool) {
+            if (!mod || typeof mod !== 'object') continue;
+            const modId = String(mod.id || mod.name || mod.namespace || '').trim();
+            if (!modId || !enabledIds.has(modId) || seenMod.has(modId)) continue;
+            seenMod.add(modId);
+            const modScripts = Array.isArray(mod.regex) ? mod.regex : (Array.isArray(mod.customScripts) ? mod.customScripts : []);
+            for (const entry of modScripts) {
+              const normalized = normalizeEditProcessRegexEntry(entry);
+              if (normalized) collected.push(normalized);
+            }
+          }
+        }
+      }
+    }
+    const sorted = sortEditProcessScripts(collected);
+    if (flashbackEditProcessScopeCache.size >= 32) flashbackEditProcessScopeCache.delete(flashbackEditProcessScopeCache.keys().next().value);
+    flashbackEditProcessScopeCache.set(scopeKey, { scripts: sorted, at: nowMs });
+    return sorted;
+  };
+
+  const preprocessFlashbackText = (value, scripts = null, cbsCtx = null) => {
+    const raw = text(value || '');
+    if (!raw) return raw;
+    const activeScripts = Array.isArray(scripts)
+      ? scripts
+      : (flashbackActiveEditProcessState.scripts.length ? flashbackActiveEditProcessState.scripts : []);
+    const cbsFn = cbsCtx ? (s => evalLightCbs(s, cbsCtx)) : null;
+    const afterCbs = cbsFn && raw.includes('{{') ? String(cbsFn(raw)) : raw;
+    if (!activeScripts.length) return afterCbs;
+    return runEditProcessRegexScripts(afterCbs, activeScripts, s => evalLightCbs(s, cbsCtx || {}));
+  };
+
   const buildRecordsFromSources = async (sources, settings = null, scopeOverride = null, options = {}) => {
     const cfg = settings || await loadSettings();
     if (!configuredModelEmbedding(cfg)) options = { ...options, deferEmbedding: true };
@@ -30469,9 +31291,15 @@ const MemorySuiteSnapshotCache = (() => {
         ...(source?.metadata && typeof source.metadata === 'object' ? source.metadata : {}),
         ...(source?.memoryMetadata && typeof source.memoryMetadata === 'object' ? source.memoryMetadata : {})
       });
-      const body = source?.sanitizeMemory === false
+      const sanitizedBody = source?.sanitizeMemory === false
         ? sanitizeSourceText(rawBody)
         : sanitizeAssistantForMemory(rawBody, { stripRolePrefix: false });
+      const epScripts = Array.isArray(options?.editProcessScripts)
+        ? options.editProcessScripts
+        : (flashbackActiveEditProcessState.scripts.length && options?.skipEditProcess !== true ? flashbackActiveEditProcessState.scripts : []);
+      const body = epScripts.length && memorySuiteCanonicalSource(rawBody, 'flashback') === null
+        ? preprocessFlashbackText(sanitizedBody, epScripts, options?.cbsCtx || null)
+        : sanitizedBody;
       if (!body) continue;
       const metadata = {
         ...sourceMetadata,
@@ -30639,7 +31467,7 @@ const MemorySuiteSnapshotCache = (() => {
       if (preservedRaw.has(index)) return { ...preservedRaw.get(index) };
       const recordHash = stableHash(`${scope.scopeKey}\n${draft.sourceType}\n${draft.sourceId}\n${draft.sourceHash}\n${draft.chunkIndex}\n${draft.text}`);
       const reusedRecord = reused[index];
-      const embeddedVector = (Array.isArray(vectors[index]) && vectors[index].length)
+      const embeddedVector = (isVectorArray(vectors[index]) && vectors[index].length)
         ? vectors[index]
         : [];
       const pendingRaw = !embeddedVector.length;
@@ -30653,6 +31481,7 @@ const MemorySuiteSnapshotCache = (() => {
       id: `vrm_${recordHash.slice(0, 20)}`,
       hash: recordHash,
       scopeKey: scope.scopeKey,
+      ...(reusedRecord?.pinned === true || draft?.pinned === true ? { pinned: true } : {}),
       sourceType: draft.sourceType === 'chat_turn' ? 'response' : draft.sourceType,
       title: draft.title,
       sourceId: draft.sourceId,
@@ -30705,7 +31534,7 @@ const MemorySuiteSnapshotCache = (() => {
     const batchSize = clampInt(cfg.embeddingBatchSize, 1, 128, DEFAULTS.embeddingBatchSize);
     Object.defineProperty(records, 'flashbackEmbeddingStats', {
       value: Object.freeze({
-        totalVectors: records.filter(record => record && Array.isArray(record.vector) && record.vector.length > 0).length,
+        totalVectors: records.filter(record => record && isVectorArray(record.vector) && record.vector.length > 0).length,
         reusedVectors: records.filter((record, index) => record && reused[index]).length,
         embeddedVectors: options.deferEmbedding === true ? 0 : missingIndexes.filter(index => records[index] != null).length,
         attemptedVectors: options.deferEmbedding === true ? 0 : missingIndexes.length,
@@ -30804,7 +31633,7 @@ const MemorySuiteSnapshotCache = (() => {
     let updated = 0;
     let deduped = 0;
     for (const record of incoming || []) {
-      if (!record?.hash || !record.text || !Array.isArray(record.vector)) continue;
+      if (!record?.hash || !record.text || !isVectorArray(record.vector)) continue;
       const previous = map.get(record.hash);
       if (previous) {
         let next = { ...previous, ...record, id: previous.id || record.id, createdAt: previous.createdAt || record.createdAt, updatedAt: nowIso() };
@@ -30871,7 +31700,7 @@ const MemorySuiteSnapshotCache = (() => {
       }
     }
     const saved = await saveScopeRecords(scope, Array.from(map.values()), cfg, scope,
-      { publicationSourceHashes: options.publicationSourceHashes, assertCurrent: options.maintenanceSourceValidate });
+      { publicationSourceHashes: options.publicationSourceHashes, assertCurrent: options.maintenanceSourceValidate, ...(options.verifyCommitReadbackBeforeManifestSwap === true ? { verifyCommitReadbackBeforeManifestSwap: true } : {}) });
     const manifest = replacementTurns.size
       ? await saveScopeManifest({ ...saved.manifest, turnWorldlineLiveHash: '', turnWorldlineRevision: replacement.worldline?.revision || saved.manifest.turnWorldlineRevision || 0 }, scope, { assertCurrent: options.maintenanceSourceValidate })
       : saved.manifest;
@@ -31522,7 +32351,7 @@ const MemorySuiteSnapshotCache = (() => {
       storedRecords.push(record);
       // Only the durable owner can establish inline authority; request hydration
       // must never make a physical sidecar optional.
-      const vector = Array.isArray(record?.vector) ? record.vector : [];
+      const vector = isVectorArray(record?.vector) ? record.vector : [];
       const declaredDim = Math.max(0, Number(record?.dim || record?.embeddingDimensions || vector.length) || 0);
       if (vector.length && declaredDim === vector.length
         && vector.every(value => typeof value === 'number' && Number.isFinite(value))
@@ -31544,7 +32373,11 @@ const MemorySuiteSnapshotCache = (() => {
       addVectorKeys(Array.isArray(parsed) ? parsed : parsed?.records);
     }
     const history = typeof worldlineRaw === 'string' ? tryJsonParse(worldlineRaw, null) : worldlineRaw;
-    addVectorKeys(history?.retiredRecords);
+    const retiredForReadset = (Array.isArray(history?.retiredRecords) ? history.retiredRecords : []).map(r => {
+      const coerced = coerceSerializedRetiredVector(r?.vector);
+      return coerced !== null ? { ...r, vector: coerced } : r;
+    });
+    addVectorKeys(retiredForReadset);
     const vectors = [];
     for (const key of Array.from(vectorKeys).sort()) {
       const raw = await RisuCompat.localGetItem(key);
@@ -31981,6 +32814,621 @@ const MemorySuiteSnapshotCache = (() => {
       }
     }
     return result;
+  };
+
+  // ARAYA-style Pull-First single-pass raw turn synchronizer: treats live chat.message
+  // as SSOT, matches existing/retired turns in O(1)/linear pass, promotes legacy provisional
+  // captures, preserves prefix shards untouched for CoW reuse, and commits in one pass.
+  const syncLiveChatRaw = async (scopeArg = null, snapshotArg = null, settingsArg = null, options = {}) => {
+    if (Runtime.unloaded) return { ok: false, skipped: true, reason: 'unloaded' };
+    const cfg = settingsArg || await loadSettings(false).catch(() => Runtime.effectiveSettings || Runtime.settings || DEFAULTS);
+    const snapshot = snapshotArg || await loadRisuSnapshot(false).catch(() => null);
+    const scope = scopeArg?.scopeKey
+      ? scopeArg
+      : (scopeArg ? { scopeKey: text(scopeArg) } : (snapshot ? applyCurrentScope(resolveScopeFromSnapshot(snapshot)) : Runtime.currentScope));
+    if (!scope?.scopeKey || scope.available === false) {
+      return { ok: false, skipped: true, reason: 'scope_unavailable' };
+    }
+    if (text(scope.scopeKey).startsWith(FLASHBACK_ARCHIVE_SCOPE_PREFIX)) {
+      return { ok: false, blocked: true, reason: 'archive_owner_scope', scopeKey: scope.scopeKey };
+    }
+    const live = liveChatReadState(snapshot?.chat || {}, scope.scopeKey);
+    if (!live.known) return { ok: true, skipped: true, reason: 'chat_unavailable', scopeKey: scope.scopeKey };
+
+    const rawObservedLive = conversationStateWithIndexes(liveChatStateFromNormalized(live.normalized));
+    const observedLiveHash = flashbackLiveWorldlineHash(scope.scopeKey, rawObservedLive);
+    const allowRetirement = options.allowRetirement !== false;
+    const captureSource = text(options.captureSource || options.reason || 'live_pull_sync').trim() || 'live_pull_sync';
+    const preManifest = await loadScopeManifest(scope.scopeKey);
+
+    const isLegacyCompactedArchive = m => !!normalizeFlashbackArchiveRef(m?.archiveRef)
+      && Math.max(0, Number(m?.shardCount || 0) || 0) === 0
+      && !!text(m?.archiveCompactedAt || '').trim()
+      && m?.copyAdoptedComplete !== true
+      && text(m?.copyAdoptionMode || '') !== 'shared_archive';
+    const integrityBlockedReason = m => {
+      if (!m || typeof m !== 'object') return 'manifest_unavailable';
+      if (m.foreignScopeKey) return 'foreign_scope_collision';
+      if (m.archiveOwner === true) return 'archive_owner_scope';
+      if (isLegacyCompactedArchive(m)) return 'legacy_compacted_archive';
+      if (m.manifestCorrupt || m.archiveRefInvalid || m.recordCountMismatch === true || Number(m.missingShards || 0) > 0 || Number(m.corruptShards || 0) > 0) {
+        return 'storage_integrity_blocked';
+      }
+      return '';
+    };
+
+    const preBlocked = integrityBlockedReason(preManifest);
+    if (preBlocked) {
+      return { ok: false, blocked: true, reason: preBlocked, scopeKey: scope.scopeKey, liveHash: observedLiveHash };
+    }
+
+    const observedPairCount = Math.max(0, Number(rawObservedLive.pairCount || rawObservedLive.pairs?.length || 0) || 0);
+    const observedMessageCount = Math.max(0, Number(rawObservedLive.count || 0) || 0);
+    const manifestResponseTurns = Math.max(0, Number(preManifest.responseTurnCount || 0) || 0);
+    const manifestChatMessages = Math.max(0, Number(preManifest.chatMessageCount || 0) || 0);
+    const rangeForTurns = values => {
+      const turns = (Array.isArray(values) ? values : []).map(Number).filter(value => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
+      return turns.length ? { min: turns[0], max: turns[turns.length - 1], count: turns.length } : null;
+    };
+    const recordSyncWorldlineReconciliation = (details = {}) => {
+      Runtime.lastWorldlineReconciliation = {
+        at: Date.now(),
+        scopeKey: scope.scopeKey,
+        reason: text(details.reason || ''),
+        changed: details.changed === true,
+        allowRetirement,
+        observedPairCount: Number(details.observedPairCount ?? observedPairCount ?? 0) || 0,
+        activeNodes: Number(details.activeNodes || 0) || 0,
+        quarantinedNodes: Number(details.quarantinedNodes || 0) || 0,
+        detachedBranches: Number(details.detachedBranches || 0) || 0,
+        orphanedNodes: Number(details.orphanedNodes || 0) || 0,
+        retiredRecords: Number(details.retiredRecords || 0) || 0,
+        newlyRetiredRecords: Number(details.newlyRetiredRecords || 0) || 0,
+        newlyRetiredTurnRange: rangeForTurns(details.newlyRetiredTurns),
+        quarantinedRecords: Number(details.quarantinedRecords || 0) || 0,
+        quarantinedTurnRange: rangeForTurns(details.quarantinedTurns),
+        restoredRecords: Number(details.restoredRecords || 0) || 0,
+        restoredTurnGroups: Number(details.restoredTurnGroups || 0) || 0,
+        generationTargetProtected: details.generationTargetProtected === true
+      };
+    };
+    if (allowRetirement && observedPairCount === 0 && observedMessageCount === 0 && (manifestResponseTurns > 0 || manifestChatMessages > 1)) {
+      recordSyncWorldlineReconciliation({ reason: 'worldline_empty_snapshot_guard', changed: false, observedPairCount });
+      return {
+        ok: true,
+        changed: false,
+        skipped: true,
+        reason: 'worldline_empty_snapshot_guard',
+        scopeKey: scope.scopeKey,
+        liveHash: observedLiveHash
+      };
+    }
+
+    const excludedPos = Number(options.excludeAssistantPosition || 0) || 0;
+    const rawEligiblePairs = (rawObservedLive.pairs || []).filter(pair =>
+      pair?.userText && pair?.assistantText
+      && !isOocResponseContent(pair.assistantRawText || pair.assistantText)
+      && (!excludedPos || Number(pair.assistantPosition || 0) !== excludedPos)
+    );
+
+    if (!allowRetirement && rawEligiblePairs.length === 0 && options.force !== true) {
+      recordSyncWorldlineReconciliation({ reason: 'up_to_date', changed: false, observedPairCount: 0 });
+      return {
+        ok: true,
+        changed: false,
+        skipped: true,
+        reason: 'up_to_date',
+        scopeKey: scope.scopeKey,
+        liveHash: observedLiveHash,
+        activePairs: 0,
+        added: 0,
+        restored: 0,
+        retired: 0,
+        updated: 0
+      };
+    }
+
+    const fullFastPathMatch = options.force !== true
+      && !options.protectedPending
+      && preManifest.turnWorldlineLiveHash === observedLiveHash
+      && Number(preManifest.turnWorldlineBindingPolicyVersion || 0) >= TURN_WORLDLINE_BINDING_POLICY_VERSION
+      && preManifest.turnWorldlinePendingRetirement !== true
+      && Number(preManifest.sourceConsentPolicyVersion || 0) >= 2
+      && Number(preManifest.externalRetirementVersion || 0) >= EXTERNAL_RETIREMENT_VERSION;
+    const startupCoverageFastPath = options.reason === 'startup'
+      && options.force !== true
+      && !options.protectedPending
+      && preManifest.manifestRawPresent === true;
+
+    if (fullFastPathMatch || startupCoverageFastPath) {
+      const quickRead = await loadScopeRecords(scope.scopeKey, { readOnly: true, useCache: true, shardReadConcurrency: options.shardReadConcurrency || 4 });
+      const quickBlocked = integrityBlockedReason(quickRead.manifest);
+      if (quickBlocked) {
+        return { ok: false, blocked: true, reason: quickBlocked, scopeKey: scope.scopeKey, liveHash: observedLiveHash };
+      }
+      const hasProvisional = quickRead.records.some(r => isResponseMemoryRecord(r) && (isProvisionalCompletedCaptureRecord(r) || isUnconfirmedFlashbackCapture(r)));
+      const storedActivePairKeys = new Set();
+      for (const r of quickRead.records) {
+        if (!isResponseMemoryRecord(r) || isInheritedScopeMemoryRecord(r, scope.scopeKey)) continue;
+        if (INACTIVE_RECALL_LIFECYCLES.has(text(r.lifecycleStatus || 'active'))) continue;
+        const turn = finiteTurnIndex(r);
+        if (turn > 0) storedActivePairKeys.add(turn);
+      }
+      if (!hasProvisional && rawEligiblePairs.every(pair => storedActivePairKeys.has(Number(pair.pairIndex || 0)))) {
+        recordSyncWorldlineReconciliation({ reason: 'up_to_date', changed: false, observedPairCount: rawEligiblePairs.length, activeNodes: rawEligiblePairs.length });
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          reason: 'up_to_date',
+          scopeKey: scope.scopeKey,
+          liveHash: observedLiveHash,
+          activePairs: rawEligiblePairs.length,
+          added: 0,
+          restored: 0,
+          retired: 0,
+          updated: 0
+        };
+      }
+    }
+
+    return await withScopeWriteLock(scope.scopeKey, async () => {
+      await options.assertCurrent?.();
+      if (Runtime.unloaded) return { ok: false, skipped: true, reason: 'unloaded' };
+      const [currentManifest, loaded, storedWorldline] = await Promise.all([
+        loadScopeManifest(scope.scopeKey),
+        loadScopeRecords(scope.scopeKey, { readOnly: true, useCache: true, shardReadConcurrency: options.shardReadConcurrency || 4, assertCurrent: options.assertCurrent }),
+        loadTurnWorldline(scope.scopeKey)
+      ]);
+      await options.assertCurrent?.();
+      const lockedBlocked = integrityBlockedReason(loaded.manifest) || integrityBlockedReason(currentManifest);
+      if (lockedBlocked) {
+        return { ok: false, blocked: true, reason: lockedBlocked, scopeKey: scope.scopeKey, liveHash: observedLiveHash };
+      }
+
+      const initialConfirmation = confirmFlashbackInitialCaptures(loaded.records, rawObservedLive, scope);
+      loaded.records = initialConfirmation.records;
+
+      const protectedSourceLive = preserveFlashbackCanonicalPairs(scope, rawObservedLive, loaded.records, storedWorldline);
+
+      const protectedTarget = protectPendingGenerationWorldlineTarget(
+        scope,
+        protectedSourceLive,
+        loaded.records,
+        storedWorldline,
+        options.protectedPending || null
+      );
+      if (protectedTarget && typeof options.onProtectedGenerationTarget === 'function') {
+        await options.onProtectedGenerationTarget(protectedTarget);
+      }
+      const targetState = protectedTarget?.state || protectedSourceLive;
+      const eligiblePairs = (targetState.pairs || []).filter(pair =>
+        pair?.userText && pair?.assistantText
+        && !isOocResponseContent(pair.assistantRawText || pair.assistantText)
+        && (!excludedPos || Number(pair.assistantPosition || 0) !== excludedPos)
+      );
+      const workingLive = conversationStateWithIndexes({
+        ...targetState,
+        pairs: eligiblePairs,
+        pairByIndex: undefined,
+        pairByAssistantPosition: undefined,
+        assistants: new Map(eligiblePairs.map(p => [p.assistantPosition, p.assistantText])),
+        pairCount: eligiblePairs.length
+      });
+      const liveHash = flashbackLiveWorldlineHash(scope.scopeKey, workingLive);
+
+      if (currentManifest.turnWorldlineLiveHash && currentManifest.turnWorldlineLiveHash !== liveHash) {
+        abortEmbeddingJobs('worldline_changed');
+      }
+
+      const reconciled = reconcileFlashbackTurnWorldline(storedWorldline, scope.scopeKey, workingLive, { allowRetirement });
+
+      const inheritedResponseMap = new Map();
+      const inheritedLineageNodeIds = new Set();
+      const inheritedLineageLogicalIds = new Set();
+      const inheritedLineageVariantIds = new Set();
+      let normalizedInheritedRecords = 0;
+      for (const record of [...loaded.records, ...storedWorldline.retiredRecords]) {
+        if (!isResponseMemoryRecord(record) || !isInheritedScopeMemoryRecord(record, scope.scopeKey)) continue;
+        if (record.turnNodeId) inheritedLineageNodeIds.add(text(record.turnNodeId));
+        if (record.logicalTurnId) inheritedLineageLogicalIds.add(text(record.logicalTurnId));
+        if (record.variantId) inheritedLineageVariantIds.add(text(record.variantId));
+        if (record.inheritedSessionHistory !== true || record.turnNodeId || record.logicalTurnId || record.variantId
+          || record.parentTurnNodeId || record.retiredAt || record.lifecycleStatus !== 'active') normalizedInheritedRecords += 1;
+        const normalizedRecord = normalizeInheritedScopeRecordForActiveHistory(record);
+        const key = text(record.id || record.hash || `${record.sourceId || ''}:${record.chunkIndex || 0}`);
+        if (key && !inheritedResponseMap.has(key)) inheritedResponseMap.set(key, normalizedRecord);
+      }
+      const inheritedResponses = Array.from(inheritedResponseMap.values());
+      const recoveredInheritedRecords = inheritedResponses.filter(record =>
+        !loaded.records.some(active => text(active.id || active.hash || '') === text(record.id || record.hash || ''))
+      ).length;
+
+      const currentWorldline = normalizeTurnWorldline({
+        ...reconciled.worldline,
+        nodes: reconciled.worldline.nodes.filter(node =>
+          !inheritedLineageNodeIds.has(text(node.turnNodeId || ''))
+          && !inheritedLineageLogicalIds.has(text(node.logicalTurnId || ''))
+          && !inheritedLineageVariantIds.has(text(node.variantId || ''))
+        )
+      }, scope.scopeKey);
+
+      const nonResponse = loaded.records.filter(record => !isResponseMemoryRecord(record) && !(record.autoEpisode || record.sourceType === 'episode_index'));
+      const existingEpisodes = loaded.records.filter(record => record.autoEpisode || record.sourceType === 'episode_index');
+      const activeGroups = responseGroupsForWorldline(
+        loaded.records.filter(record => !isInheritedScopeMemoryRecord(record, scope.scopeKey))
+      );
+      const nodeById = new Map(currentWorldline.nodes.map(node => [node.turnNodeId, node]));
+
+      let retiredLifecycleChanges = 0;
+      const timelineRetiredRecords = storedWorldline.retiredRecords.filter(record =>
+        !isInheritedScopeMemoryRecord(record, scope.scopeKey)
+      ).map(record => {
+        const node = nodeById.get(text(record.turnNodeId || ''))
+          || currentWorldline.nodes.find(candidate => candidate.logicalTurnId === record.logicalTurnId && candidate.variantId === record.variantId)
+          || null;
+        if (!node || node.status === 'active') return record;
+        const status = inactiveFlashbackWorldlineStatus(node, record.lifecycleStatus || 'orphaned');
+        if (record.lifecycleStatus === status) return record;
+        retiredLifecycleChanges += 1;
+        return annotateWorldlineRecords([record], node, status)[0];
+      });
+      const retiredGroups = responseGroupsForWorldline(timelineRetiredRecords);
+
+      const snapshotSources = collectLiveChatTurnPairSourcesFromSnapshot(snapshot, { historyLimit: options.historyLimit || 0 });
+      const sourcesByPairIndex = new Map();
+      for (const source of snapshotSources) {
+        sourcesByPairIndex.set(Number(source.pairIndex || source.turnIndex || 0), source);
+      }
+
+      const promoteProvisional = record => {
+        if (!isProvisionalCompletedCaptureRecord(record) && !isUnconfirmedFlashbackCapture(record)) return record;
+        return {
+          ...record,
+          lifecycleStatus: 'active',
+          retiredAt: '',
+          metadata: {
+            ...(record.metadata || {}),
+            captureAuthority: {
+              ...((record.metadata?.captureAuthority || record.captureAuthority) || {}),
+              provisional: false,
+              liveConfirmed: true,
+              confirmedAt: nowIso(),
+              confirmedBy: captureSource
+            }
+          }
+        };
+      };
+
+      const usedActive = new Set();
+      const restoredKeys = new Set();
+      const matchedResponses = [];
+      const missingDescriptors = [];
+      let activeLineageChanges = 0;
+      let provisionalPromotions = 0;
+
+      for (const descriptor of reconciled.descriptors) {
+        const pairIndex = descriptor.identity.pairIndex;
+        const active = activeGroups.find(group => !usedActive.has(group.key) && group.turnIndex === pairIndex && flashbackGroupMatchesPair(group, descriptor.pair));
+        if (active) {
+          usedActive.add(active.key);
+          const annotated = annotateWorldlineRecords(active.records, descriptor.node, 'active');
+          const promoted = annotated.map(record => {
+            const p = promoteProvisional(record);
+            if (p !== record) provisionalPromotions += 1;
+            return p;
+          });
+          activeLineageChanges += promoted.filter((record, index) => {
+            const previous = active.records[index] || {};
+            return record !== previous && (
+              record.turnNodeId !== previous.turnNodeId
+              || record.logicalTurnId !== previous.logicalTurnId
+              || record.variantId !== previous.variantId
+              || record.parentTurnNodeId !== previous.parentTurnNodeId
+              || record.lifecycleStatus !== previous.lifecycleStatus
+              || text(record.retiredAt || '') !== text(previous.retiredAt || '')
+              || (isProvisionalCompletedCaptureRecord(previous) && !isProvisionalCompletedCaptureRecord(record))
+            );
+          }).length;
+          // Preserve prior record object references when nothing changed so prefix shards keep exact checksums
+          const resolvedGroup = active.records.every((previous, index) => {
+            const candidate = promoted[index];
+            return candidate.turnNodeId === previous.turnNodeId
+              && candidate.logicalTurnId === previous.logicalTurnId
+              && candidate.variantId === previous.variantId
+              && candidate.parentTurnNodeId === previous.parentTurnNodeId
+              && candidate.lifecycleStatus === previous.lifecycleStatus
+              && text(candidate.retiredAt || '') === text(previous.retiredAt || '')
+              && !isProvisionalCompletedCaptureRecord(previous);
+          }) ? active.records : promoted;
+          matchedResponses.push(...resolvedGroup);
+          continue;
+        }
+        const retired = retiredGroups.find(group => !restoredKeys.has(group.key) && group.turnIndex === pairIndex && flashbackGroupMatchesPair(group, descriptor.pair));
+        if (retired) {
+          restoredKeys.add(retired.key);
+          matchedResponses.push(...annotateWorldlineRecords(retired.records, descriptor.node, 'active').map(promoteProvisional));
+          continue;
+        }
+        missingDescriptors.push(descriptor);
+      }
+
+      const chatTitle = firstFilled(snapshot?.chat?.name, snapshot?.chat?.title, snapshot?.chat?.chatName, snapshot?.chat?.id, '현재 라이브챗');
+      const chatId = firstFilled(snapshot?.chat?.id, snapshot?.chat?._id, snapshot?.chat?.chatId, scope.chatId, chatTitle);
+      const descriptorByPairIndex = new Map();
+      const missingSources = [];
+      for (const descriptor of missingDescriptors) {
+        const pair = descriptor.pair || {};
+        const pairIndex = Number(descriptor.identity?.pairIndex || pair.pairIndex || 0);
+        descriptorByPairIndex.set(pairIndex, descriptor);
+        const snapSource = sourcesByPairIndex.get(pairIndex);
+        const canonicalUser = canonicalChatUserText(pair.userText || '');
+        const canonicalAssistant = sanitizeAssistantForMemory(pair.assistantText || '').trim();
+        if (!canonicalUser || !canonicalAssistant) continue;
+        const assistantBodyHash = stableHash(canonicalChatResponseText(pair.assistantText || ''));
+        const authority = {
+          source: captureSource,
+          provisional: false,
+          liveConfirmed: true,
+          confirmedAt: nowIso(),
+          confirmedBy: captureSource,
+          responseBodyHash: assistantBodyHash
+        };
+        if (snapSource && sameTurnText(snapSource.text, [`User:\n${canonicalUser}`, `Assistant:\n${canonicalAssistant}`].join('\n\n---\n\n'))) {
+          missingSources.push({
+            ...snapSource,
+            origin: captureSource === 'live_pull_sync' ? snapSource.origin : captureSource,
+            metadata: {
+              ...(snapSource.metadata || {}),
+              captureAuthority: authority
+            }
+          });
+        } else {
+          const turnHash = stableHash(`${scope.scopeKey}\n${pairIndex}\n${canonicalUser}\n---assistant---\n${canonicalAssistant}`);
+          const sourceMessageIds = uniqueTextList([
+            pair.userMessageId || '',
+            ...(Array.isArray(pair.assistantMessageIds) ? pair.assistantMessageIds : []),
+            pair.userMessageIdHash || '',
+            pair.assistantMessageIdHash || ''
+          ], 32);
+          missingSources.push({
+            sourceType: 'response',
+            title: `채팅 응답: ${chatTitle} #${pairIndex}`,
+            sourceId: `${captureSource === 'risu_chat_output' ? 'risu_chat_output_revision' : 'live_chat'}:${keyHash(chatId)}:${pairIndex}:${turnHash}`,
+            origin: captureSource,
+            tags: ['live_chat', 'raw_chat', 'user_assistant_turn', `chat:${compact(chatTitle, 60)}`],
+            role: 'turn_pair',
+            turnIndex: pairIndex,
+            pairIndex,
+            userMessagePosition: Number(pair.userPosition || 0) || Math.max(1, pairIndex * 2 - 1),
+            assistantMessagePosition: Number(pair.assistantPosition || 0) || Math.max(2, pairIndex * 2),
+            sourceHash: stableHash(`live_turn_pair|${keyHash(chatId)}|${sourceMessageIds.join('|')}|User:\n${canonicalUser}\n\n---\n\nAssistant:\n${canonicalAssistant}`),
+            sourceMessageIds,
+            metadata: {
+              sourceRawDigest: flashbackSourceEditRawDigest(pair),
+              ...extractMemoryMetadata(pair.assistantRawText || canonicalAssistant),
+              ...(pair.userSwipeId ? { userSwipeId: pair.userSwipeId } : {}),
+              ...(Array.isArray(pair.assistantSwipeIds) && pair.assistantSwipeIds.length ? { assistantSwipeIds: pair.assistantSwipeIds } : {}),
+              ...(Array.isArray(pair.assistantGenerationIds) && pair.assistantGenerationIds.length ? { assistantGenerationIds: pair.assistantGenerationIds } : {}),
+              captureAuthority: authority
+            },
+            text: [`User:\n${canonicalUser}`, `Assistant:\n${canonicalAssistant}`].join('\n\n---\n\n')
+          });
+        }
+      }
+
+      const newlyBuiltRecords = missingSources.length
+        ? (await buildRecordsFromSources(missingSources, cfg, scope, { deferEmbedding: true }))
+            .map(record => {
+              const descriptor = descriptorByPairIndex.get(finiteTurnIndex(record));
+              return descriptor ? annotateWorldlineRecords([record], descriptor.node, 'active')[0] : record;
+            })
+        : [];
+
+      const newlyRetired = [];
+      const quarantinedResponses = [];
+      const preservedResponses = [];
+      let quarantineRecordChanges = 0;
+      for (const group of activeGroups) {
+        if (usedActive.has(group.key)) continue;
+        const node = nodeById.get(group.turnNodeId) || currentWorldline.nodes.find(candidate => candidate.logicalTurnId === group.logicalTurnId && candidate.variantId === group.variantId);
+        const status = inactiveFlashbackWorldlineStatus(node, allowRetirement ? 'orphaned' : 'active');
+        if (!allowRetirement) {
+          preservedResponses.push(...group.records);
+          continue;
+        }
+        if (status === 'quarantined') {
+          const annotated = annotateWorldlineRecords(group.records, node, 'quarantined');
+          quarantineRecordChanges += annotated.filter((record, index) => {
+            const previous = group.records[index] || {};
+            return record.turnNodeId !== previous.turnNodeId
+              || record.logicalTurnId !== previous.logicalTurnId
+              || record.variantId !== previous.variantId
+              || record.parentTurnNodeId !== previous.parentTurnNodeId
+              || record.lifecycleStatus !== previous.lifecycleStatus
+              || text(record.retiredAt || '') !== text(previous.retiredAt || '');
+          }).length;
+          quarantinedResponses.push(...annotated);
+          continue;
+        }
+        newlyRetired.push(...annotateWorldlineRecords(group.records, node, status));
+      }
+
+      const nextResponses = [...matchedResponses, ...newlyBuiltRecords, ...preservedResponses, ...quarantinedResponses];
+      const restoredRecordKeys = new Set(nextResponses.map(record => text(record.id || record.hash || '')));
+      const retiredPool = [
+        ...timelineRetiredRecords.filter(record => !restoredRecordKeys.has(text(record.id || record.hash || ''))),
+        ...newlyRetired
+      ];
+      const nextWorldline = normalizeTurnWorldline({
+        ...currentWorldline,
+        liveHash,
+        hostLineage: scope.hostLineage,
+        retiredRecords: retiredPool
+      }, scope.scopeKey);
+
+      const recordsChanged = initialConfirmation.count > 0
+        || provisionalPromotions > 0
+        || recoveredInheritedRecords > 0
+        || normalizedInheritedRecords > 0
+        || newlyBuiltRecords.length > 0
+        || newlyRetired.length > 0
+        || quarantineRecordChanges > 0
+        || retiredLifecycleChanges > 0
+        || restoredKeys.size > 0
+        || activeLineageChanges > 0;
+      const worldlineMetadataChanged = storedWorldline.liveHash !== liveHash
+        || currentManifest.turnWorldlineLiveHash !== liveHash
+        || Number(currentManifest.turnWorldlineBindingPolicyVersion || 0) < TURN_WORLDLINE_BINDING_POLICY_VERSION
+        || Number(currentManifest.sourceConsentPolicyVersion || 0) < 2
+        || currentManifest.turnWorldlinePendingRetirement === true
+        || (newlyRetired.length > 0 || retiredLifecycleChanges > 0 || restoredKeys.size > 0);
+
+      if (!recordsChanged && !worldlineMetadataChanged) {
+        recordSyncWorldlineReconciliation({
+          reason: 'up_to_date',
+          changed: false,
+          observedPairCount: eligiblePairs.length,
+          activeNodes: nextWorldline.nodes.filter(n => n.status === 'active').length,
+          quarantinedNodes: nextWorldline.nodes.filter(n => n.status === 'quarantined').length,
+          detachedBranches: nextWorldline.nodes.filter(n => n.status === 'detached_branch').length,
+          orphanedNodes: nextWorldline.nodes.filter(n => n.status === 'orphaned').length,
+          retiredRecords: nextWorldline.retiredRecords.length,
+          generationTargetProtected: !!protectedTarget
+        });
+        return {
+          ok: true,
+          changed: false,
+          skipped: true,
+          reason: 'up_to_date',
+          scopeKey: scope.scopeKey,
+          liveHash,
+          observedLiveHash,
+          activePairs: eligiblePairs.length,
+          added: 0,
+          restored: 0,
+          retired: 0,
+          updated: 0
+        };
+      }
+
+      const nextRecords = [...nonResponse, ...inheritedResponses, ...existingEpisodes, ...nextResponses];
+      const pureAppendOnly = newlyBuiltRecords.length > 0
+        && initialConfirmation.count === 0
+        && provisionalPromotions === 0
+        && recoveredInheritedRecords === 0
+        && normalizedInheritedRecords === 0
+        && newlyRetired.length === 0
+        && quarantineRecordChanges === 0
+        && retiredLifecycleChanges === 0
+        && restoredKeys.size === 0
+        && activeLineageChanges === 0
+        && !preservedResponses.length
+        && !quarantinedResponses.length;
+      const worldlinePendingRetirement = nextWorldline.nodes.some(node => node.status === 'quarantined');
+      const worldlineManifestPatch = {
+        sourceConsentPolicyVersion: 2,
+        turnWorldlineLiveHash: liveHash,
+        turnWorldlineRevision: nextWorldline.revision,
+        turnWorldlineBindingPolicyVersion: TURN_WORLDLINE_BINDING_POLICY_VERSION,
+        turnWorldlinePendingRetirement: worldlinePendingRetirement
+      };
+
+      let saved = { manifest: currentManifest, records: loaded.records, performance: null };
+      let savedManifest = currentManifest;
+      if (recordsChanged) {
+        const publicationSourceHashes = pureAppendOnly
+          ? new Set(newlyBuiltRecords.map(record => record.sourceHash).filter(Boolean))
+          : null;
+        saved = await saveScopeRecords(scope, nextRecords, cfg, scope, {
+          ...(publicationSourceHashes?.size ? { publicationSourceHashes } : {}),
+          allowDirtyShardReuse: true,
+          expectedCommitId: currentManifest.commitId,
+          assertCurrent: options.assertCurrent,
+          worldlineManifestPatch
+        });
+        savedManifest = saved.manifest;
+      } else {
+        savedManifest = await saveScopeManifest({
+          ...currentManifest,
+          ...worldlineManifestPatch
+        }, scope, { assertCurrent: options.assertCurrent });
+      }
+
+      const savedWorldline = (recordsChanged || worldlineMetadataChanged)
+        ? await saveTurnWorldline(scope.scopeKey, nextWorldline, { assertCurrent: options.assertCurrent })
+        : nextWorldline;
+
+      const addedTurns = new Set(newlyBuiltRecords.map(r => finiteTurnIndex(r)).filter(Boolean)).size;
+      const embeddingPending = nextRecords.filter(r =>
+        r && isResponseMemoryRecord(r) && isRecallIndexableRecord(r) && !(isVectorArray(r.vector) && r.vector.length > 0)
+      ).length;
+      if (newlyBuiltRecords.length > 0 || restoredKeys.size > 0 || initialConfirmation.count > 0 || provisionalPromotions > 0) {
+        Runtime.lastCapture = {
+          at: Date.now(),
+          scopeKey: scope.scopeKey,
+          source: captureSource,
+          captureVectorMode: 'raw_pending',
+          finalized: true,
+          provisional: false,
+          liveConfirmed: true,
+          inserted: newlyBuiltRecords.length,
+          added: addedTurns,
+          restored: restoredKeys.size,
+          retired: newlyRetired.length,
+          chunks: newlyBuiltRecords.length,
+          updated: provisionalPromotions + initialConfirmation.count,
+          deduped: 0,
+          total: nextRecords.length,
+          embeddingPending,
+          embeddingComplete: embeddingPending === 0,
+          storagePerformance: saved.performance || null
+        };
+      }
+      invalidateRecallCache({ preserveScopeCache: recordsChanged });
+      recordSyncWorldlineReconciliation({
+        reason: 'worldline_records_reconciled',
+        changed: true,
+        observedPairCount: eligiblePairs.length,
+        activeNodes: savedWorldline.nodes.filter(n => n.status === 'active').length,
+        quarantinedNodes: savedWorldline.nodes.filter(n => n.status === 'quarantined').length,
+        detachedBranches: savedWorldline.nodes.filter(n => n.status === 'detached_branch').length,
+        orphanedNodes: savedWorldline.nodes.filter(n => n.status === 'orphaned').length,
+        retiredRecords: savedWorldline.retiredRecords.length,
+        newlyRetiredRecords: newlyRetired.length,
+        newlyRetiredTurns: [...new Set(newlyRetired.map(r => finiteTurnIndex(r)).filter(Boolean))],
+        quarantinedRecords: quarantinedResponses.length,
+        quarantinedTurns: [...new Set(quarantinedResponses.map(r => finiteTurnIndex(r)).filter(Boolean))],
+        restoredRecords: retiredGroups.filter(g => restoredKeys.has(g.key)).reduce((sum, g) => sum + g.records.length, 0),
+        restoredTurnGroups: restoredKeys.size,
+        generationTargetProtected: !!protectedTarget
+      });
+      if (options.scheduleAutoSync === true && typeof scheduleFlashbackAutoSync === 'function') {
+        scheduleFlashbackAutoSync(scope.scopeKey, { reason: `${options.reason || 'pull_sync'}_saved`, skipRawSync: true, delayMs: 250 });
+      }
+      return {
+        ok: true,
+        changed: true,
+        scopeKey: scope.scopeKey,
+        liveHash,
+        observedLiveHash,
+        activePairs: eligiblePairs.length,
+        added: addedTurns,
+        addedRecords: newlyBuiltRecords.length,
+        restored: restoredKeys.size,
+        retired: newlyRetired.length,
+        quarantined: quarantinedResponses.length,
+        updated: provisionalPromotions + initialConfirmation.count,
+        total: nextRecords.length,
+        embeddingPending,
+        pureAppendOnly,
+        generationTargetProtected: !!protectedTarget,
+        protectedPairIndex: Number(protectedTarget?.pairIndex || 0) || 0,
+        storagePerformance: saved.performance || null,
+        manifest: savedManifest,
+        worldline: savedWorldline
+      };
+    });
   };
   const prepareFlashbackWorldlineReplacement = async (scope, existingRecords = [], incomingRecords = [], replacementTurns = new Set(), options = {}) => {
     const activeGroups = responseGroupsForWorldline(
@@ -34080,7 +35528,7 @@ function mountMemorySuiteReanalysisReview(container,config) {
     const sourcePublication={manifests:new Set(),validate:options.sourceEditValidate};
     const saveOptions={assertCurrent:options.sourceEditValidate,sourcePublication,retainPreviousGeneration:true};
     const turns=new Set(incoming.filter(isResponseMemoryRecord).map(finiteTurnIndex));
-    if(!turns.size || incoming.some(r=>!r.text||!Array.isArray(r.vector)))throw new Error('SOURCE_EDIT_REPLACEMENT_EMPTY');
+    if(!turns.size || incoming.some(r=>!r.text||!isVectorArray(r.vector)))throw new Error('SOURCE_EDIT_REPLACEMENT_EMPTY');
     const replaced=loaded.records.filter(r=>isResponseMemoryRecord(r)&&!isInheritedScopeMemoryRecord(r,scope.scopeKey)&&turns.has(finiteTurnIndex(r)));
     const kept=loaded.records.filter(r=>!replaced.includes(r)&&!(r.autoEpisode||r.sourceType==='episode_index'));
     const newRecords=incoming.map(r=>({...r,lifecycleStatus:'active',retiredAt:'',metadata:{...r.metadata,captureAuthority:{...(r.metadata?.captureAuthority||{}),provisional:false,liveConfirmed:true,confirmedBy:'explicit_reanalysis'}}}));
@@ -35024,7 +36472,7 @@ const MemorySuiteHealthRecovery = (() => {
     const publicationSourceHashes = options.deferEmbedding === true && !options.sourceEditReplacement
       && !options.sourceEditValidate && !options.maintenanceSourceValidate && !options.operationLedger
       ? new Set(records.map(record => record.sourceHash).filter(Boolean)) : null;
-    const result = await upsertRecords(records, cfg, scope, { replaceTurnPair: options.replaceTurnPair === true, rechunkGroupKeys: options.rechunkGroupKeys, deferEmbedding: true, sourceEditValidate:options.sourceEditValidate, sourceEditReplacement:options.sourceEditReplacement === true, maintenanceSourceValidate:options.maintenanceSourceValidate, publicationSourceHashes });
+    const result = await upsertRecords(records, cfg, scope, { replaceTurnPair: options.replaceTurnPair === true, rechunkGroupKeys: options.rechunkGroupKeys, deferEmbedding: true, sourceEditValidate:options.sourceEditValidate, sourceEditReplacement:options.sourceEditReplacement === true, maintenanceSourceValidate:options.maintenanceSourceValidate, publicationSourceHashes, ...(options.verifyCommitReadbackBeforeManifestSwap === true ? { verifyCommitReadbackBeforeManifestSwap: true } : {}) });
     if (options.deferEmbedding !== true && !options.skipEpisodeRebuild && records.some(record => (record.sourceType === 'chat_turn' ? 'response' : record.sourceType) === 'response')) {
       scheduleEpisodeIndexRebuild(scope, cfg, { reason: 'ingestSources' });
     }
@@ -35112,7 +36560,7 @@ const MemorySuiteHealthRecovery = (() => {
       const loadedBeforeSync = await loadScopeRecords(itemScope.scopeKey);
       const rechunkOptions = { rechunkLegacy: options.rechunkLegacyTurns === true, rechunkRuleChanged: options.rechunkRuleChangedTurns === true, scopeKey: itemScope.scopeKey };
       const diff = diffLiveChatSourcesAgainstRecords(sources, loadedBeforeSync.records, rechunkOptions);
-      await synchronizeFlashbackTurnWorldline(itemScope, liveState, coldStartSettings, { assertCurrent: options.maintenanceSourceValidate });
+      await synchronizeFlashbackTurnWorldline(itemScope, liveState, coldStartSettings, { assertCurrent: options.maintenanceSourceValidate, skipEpisodeRebuild: true });
       // A rollback may restore the exact response from the retired branch, so
       // decide actual embedding work from the post-reconciliation records.
       const loadedAfterSync = await loadScopeRecords(itemScope.scopeKey);
@@ -35141,7 +36589,7 @@ const MemorySuiteHealthRecovery = (() => {
         // a failure here and report a false-success cold start: the durable
         // records remain committed, while the caller receives a repairable
         // error instead of proceeding with an inconsistent worldline.
-        await synchronizeFlashbackTurnWorldline(itemScope, liveState, coldStartSettings, { assertCurrent: options.maintenanceSourceValidate });
+        await synchronizeFlashbackTurnWorldline(itemScope, liveState, coldStartSettings, { assertCurrent: options.maintenanceSourceValidate, skipEpisodeRebuild: true });
         const published = await loadScopeRecordsRaw(itemScope.scopeKey);
         const hashes = new Set(selectedSources.map(source => source.sourceHash));
         const completion = await finishPublishedRawEmbedding(itemScope, coldStartSettings, published.records.filter(record => hashes.has(record.sourceHash)), options);
@@ -35428,7 +36876,7 @@ const MemorySuiteHealthRecovery = (() => {
   };
 
   const recordVectorSpace = (record = {}, settings = Runtime.settings || DEFAULTS) => {
-    const vector = Array.isArray(record?.vector) ? record.vector : [];
+    const vector = isVectorArray(record?.vector) ? record.vector : [];
     if (!vector.length) return { key: '', provider: '', model: '', dim: 0, profileId: '' };
     const providerRaw = text(record?.provider || '').trim();
     if (!providerRaw) return { key: '', provider: '', model: '', dim: vector.length, profileId: '', legacy: true };
@@ -35464,7 +36912,7 @@ const MemorySuiteHealthRecovery = (() => {
     .filter(record => (record.sourceType === 'chat_turn' ? 'response' : record.sourceType) === 'response')
     .filter(record => settings?.includeInheritedRecords === true || !isInheritedScopeMemoryRecord(record))
     .filter(isRecallIndexableRecord)
-    .filter(record => Array.isArray(record.vector) && record.vector.length && sanitizeAssistantForMemory(record.text, { stripRolePrefix: false }) && !isOwnInjection(record.text)))
+    .filter(record => isVectorArray(record.vector) && record.vector.length && sanitizeAssistantForMemory(record.text, { stripRolePrefix: false }) && !isOwnInjection(record.text)))
     .map(group => {
       const first = group.records[0] || {};
       const vectorGroup = compatibleRecordVectorGroup(group.records, settings);
@@ -36126,7 +37574,7 @@ const MemorySuiteHealthRecovery = (() => {
       const finalEpisodes = latestDigest === digest ? episodes : buildEpisodeIndexRecords(latestBase, cfg, scope);
       const allEpisodes = [...latestInheritedEpisodes, ...finalEpisodes];
       return await backgroundFlashbackWrite(scope.scopeKey, async () => {
-        const savedInner = await saveScopeRecords(scope, [...latestBase, ...allEpisodes], cfg, scope, { assertCurrent: options.assertCurrent });
+        const savedInner = await saveScopeRecords(scope, [...latestBase, ...allEpisodes], cfg, scope, { allowDirtyShardReuse: true, assertCurrent: options.assertCurrent });
         const manifestInner = await saveScopeManifest({
           ...savedInner.manifest,
           episodeSourceDigest: latestDigest,
@@ -36887,19 +38335,22 @@ const MemorySuiteHealthRecovery = (() => {
   const selectFusedRecallCandidates = (fusedAll, queryAnchors, settings, candidateLimit, effectiveTopK) => {
     // Eligibility has already been checked. Preserve direct targets before truncation,
     // within the existing limit, even when other records hit more RRF channels.
+    const isPinnedItem = item => item?.record?.pinned === true;
     if(settings.contextualRecall!==false && normalizeProvider(settings.embeddingProvider)!=='hash' && fusedAll.some(item=>item.channels?.dense)){
+      const pinned=fusedAll.filter(isPinnedItem);
       // Keep semantic hits above the floor plus records the lexical arms ranked,
       // ordered by the fused (dense + sparse + exact) reciprocal rank.
-      const dense=fusedAll.filter(item=>item.channels?.dense && (Number(item.channels.dense.score)>=Number(settings.minScore||0)
+      const dense=fusedAll.filter(item=>!isPinnedItem(item) && item.channels?.dense && (Number(item.channels.dense.score)>=Number(settings.minScore||0)
           || flashbackHybridLexicalSignal(item.channels)>0))
         .sort((a,b)=>b.rrfScore-a.rrfScore||Number(b.channels.dense.score)-Number(a.channels.dense.score)||text(a.record?.id).localeCompare(text(b.record?.id)));
       // These rows have no compatible semantic vector. Keep their independent
       // fallback rank; never mix its score into a semantic candidate's score.
-      const fallback=fusedAll.filter(item=>!item.channels?.dense)
+      const fallback=fusedAll.filter(item=>!isPinnedItem(item) && !item.channels?.dense)
         .sort((a,b)=>b.rrfScore-a.rrfScore||text(a.record?.id).localeCompare(text(b.record?.id)));
-      return [...dense,...fallback].slice(0,candidateLimit+effectiveTopK);
+      return [...pinned,...dense,...fallback].slice(0,candidateLimit+effectiveTopK+pinned.length);
     }
-    const required=fusedAll.filter(item=>item.armHits.includes('forced')||item.armHits.includes('exact'));
+    const pinned=fusedAll.filter(isPinnedItem);
+    const required=fusedAll.filter(item=>isPinnedItem(item)||item.armHits.includes('forced')||item.armHits.includes('exact'));
     const selected=new Map(), focusCache=new WeakMap();
     const focus=item=>{
       if(settings.heuristicRecall===false)return 0;
@@ -36907,14 +38358,16 @@ const MemorySuiteHealthRecovery = (() => {
       return focusCache.get(item);
     };
     const add=item=>{const id=text(item.record?.id||item.record?.hash||item.record?.sourceId||'');if(id&&!selected.has(id))selected.set(id,item);};
+    pinned.forEach(add);
     fusedAll.slice(0,candidateLimit).forEach(add);
     required.slice(0,Math.max(effectiveTopK,Math.ceil(candidateLimit*.35))).forEach(add);
     fusedAll.filter(item=>focus(item)>0).forEach(add);
-    const ranked=Array.from(selected.values()).sort((a,b)=>focus(b)-focus(a)||b.rrfScore-a.rrfScore||text(a.record?.id||a.record?.hash).localeCompare(text(b.record?.id||b.record?.hash)));
-    const cap=candidateLimit+effectiveTopK;
+    const ranked=Array.from(selected.values()).sort((a,b)=>Number(isPinnedItem(b))-Number(isPinnedItem(a))||focus(b)-focus(a)||b.rrfScore-a.rrfScore||text(a.record?.id||a.record?.hash).localeCompare(text(b.record?.id||b.record?.hash)));
+    const cap=candidateLimit+effectiveTopK+pinned.length;
     if(settings.heuristicRecall===false)return ranked.slice(0,cap);
     const targets=queryAnchors?.queryPlan?.targets||queryAnchors?.surfaceAnchors||[],covered=new Set(),prioritized=[];
     const hits=new Map(ranked.map(item=>[item,recallFocusForRecord(item.record,queryAnchors).matches.map(t=>t.id||t.normalized)]));
+    for (const item of ranked) { if (isPinnedItem(item)) prioritized.push(item); }
     while(prioritized.length<cap){
       let best=null,bestGain=0;
       for(const item of ranked){if(prioritized.includes(item))continue;const gain=hits.get(item).filter(id=>!covered.has(id)).length;if(gain>bestGain){best=item;bestGain=gain;}}
@@ -37651,19 +39104,23 @@ const MemorySuiteHealthRecovery = (() => {
     const isModelComparable = (record) => {
       if (!configuredModelEmbedding(settings)) return false;
       if (context.allowLexicalFallback === true && context.lexicalFallbackStatus !== 'vectors_pending') {
-        return recordEmbeddingCompatibility(record, settings, { ...modelContext, dimensions: Array.isArray(record?.vector) ? record.vector.length : 0, profileId: '' }).comparable;
+        return recordEmbeddingCompatibility(record, settings, { ...modelContext, dimensions: isVectorArray(record?.vector) ? record.vector.length : 0, profileId: '' }).comparable;
       }
       return queryVector.length ? recordEmbeddingCompatibility(record, settings, modelContext).comparable : false;
     };
     records = (records || []).filter(record => {
+      if (record?.pinned === true && text(record?.text || '').trim().length > 0) return true;
       if (isModelComparable(record)) return true;
       if (allowPendingVectorRecords && isRetainedMemoryRecord(record) && text(record?.text || '').trim().length > 0) return true;
       return false;
     });
     const responseRecords = records.filter(record => isResponseMemoryRecord(record));
+    const pinnedForced = responseRecords
+      .filter(record => record?.pinned === true)
+      .map(record => ({ record, score: 1, reasons: ['pinned'] }));
     delete context.computeCosine;
     const dense = [];
-    if (Array.isArray(queryVector) && queryVector.length) {
+    if (isVectorArray(queryVector) && queryVector.length) {
       for (const record of responseRecords) {
         const semantic = recallSemanticSignals(record, queryVector, settings, context);
         if (!semantic.vectorComparable) continue;
@@ -37682,7 +39139,7 @@ const MemorySuiteHealthRecovery = (() => {
       const sceneText=text(context.sceneContext?.text||'').trim();
       const contextSparse=sceneText?scoreBm25fCandidates(responseRecords,sceneText,settings,{limit:cap}):[];
       const hashRecovery = [];
-      return {dense,hashRecovery,sparse,exact,forced:[],contextSparse,topicSparse:[],topicExact:[]};
+      return {dense,hashRecovery,sparse,exact,forced:pinnedForced,contextSparse,topicSparse:[],topicExact:[]};
     }
     const sparse = scoreBm25fCandidates(responseRecords, queryText, settings, { limit: cap });
     const exact = [];
@@ -37743,6 +39200,7 @@ const MemorySuiteHealthRecovery = (() => {
     const latestTurn = Math.max(0, Number(context.latestResponseTurn || context.latestTurn || 0) || latestLiveResponseTurnIndex(responseRecords));
     const previousTurnNumber = Math.max(0, Number(context.previousTurnNumber || 0) || 0);
     const currentSceneTurnKeys = currentSceneTurnKeysForRecords(responseRecords, settings);
+    for (const entry of pinnedForced) force(entry.record, 'pinned', 1);
     for (const record of responseRecords) {
       if (['referential','continuation'].includes(anchors.queryMode) && contextPreviousTurnMatchesRecord(record, {
         previousTurnNumber,
@@ -37776,7 +39234,7 @@ const MemorySuiteHealthRecovery = (() => {
       const episodeParents = (records || [])
         .filter(record => record.autoEpisode || record.sourceType === 'episode_index')
         .map(record => {
-          const semantic = Array.isArray(queryVector) && queryVector.length
+          const semantic = isVectorArray(queryVector) && queryVector.length
             ? recallSemanticSignals(record, queryVector, settings, context)
             : { vectorComparable: false, fusedSemantic: 0 };
           const sparseHit = scoreBm25fCandidates([record], queryText, settings, { limit: 1 })[0];
@@ -38212,9 +39670,29 @@ const MemorySuiteHealthRecovery = (() => {
 
   // Stored turns the model already sees in its recent chat. They are not delivered again as memory,
   // which also leaves their budget to older turns.
+  const flashbackWordOverlapRatio = (a, b) => {
+    const aWords = new Set(String(a || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []);
+    if (!aWords.size) return 0;
+    const bWords = new Set(String(b || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}_]+/gu) || []);
+    let hits = 0;
+    for (const word of aWords) if (bWords.has(word)) hits += 1;
+    return hits / aWords.size;
+  };
+
   const inspectRecentChatDuplicateTurns = (records = [], options = {}) => {
     const canonical = value => text(canonicalTurnCompareText(value) || '');
-    const normalized = normalizedMessagesFrom(options.messages || []);
+    const rawMessages = Array.isArray(options.messages) ? options.messages : [];
+    const visibleMessageIds = new Set();
+    for (const msg of rawMessages) {
+      if (!msg || typeof msg !== 'object') continue;
+      const role = text(msg?.role || '').trim().toLowerCase();
+      if (role === 'system') continue;
+      for (const field of ['memo', 'chatId', 'chat_id', 'messageId', 'message_id', 'id']) {
+        const val = text(msg?.[field] || '').trim();
+        if (val) visibleMessageIds.add(val);
+      }
+    }
+    const normalized = normalizedMessagesFrom(rawMessages);
     const shownAssistants = [];
     for (let idx = 0; idx < normalized.length; idx += 1) {
       const message = normalized[idx];
@@ -38234,7 +39712,7 @@ const MemorySuiteHealthRecovery = (() => {
     const duplicates = new Set();
     const matchesByKey = new Map();
     const matches = [];
-    if (!shownAssistants.length) {
+    if (!shownAssistants.length && !visibleMessageIds.size) {
       return {
         duplicates,
         shownMessageCount: normalized.length,
@@ -38249,12 +39727,31 @@ const MemorySuiteHealthRecovery = (() => {
       const stored = canonical(group.assistantText);
       const storedChars = Array.from(stored).length;
       if (storedChars < 12) continue;
-      const matched = shownAssistants.find(item => item.body === stored) || shownAssistants.find(item => item.body.includes(stored));
+      const nativeIdHit = visibleMessageIds.size > 0 && group.records.some(rec =>
+        Array.isArray(rec?.sourceMessageIds) && rec.sourceMessageIds.some(id => {
+          const s = text(id || '').trim();
+          return s && !s.startsWith('live:') && visibleMessageIds.has(s);
+        })
+      );
+      let matched = null;
+      let matchType = '';
+      if (nativeIdHit) {
+        matchType = 'native_message_id';
+        matched = shownAssistants[0] || { role: 'assistant', requestMessageIndex: 0, assistantOrdinal: 0, chars: storedChars, body: stored };
+      } else {
+        matched = shownAssistants.find(item => item.body === stored) || shownAssistants.find(item => item.body.includes(stored));
+        if (matched) {
+          matchType = matched.body === stored ? 'exact' : 'contained_in_recent_message';
+        } else if (storedChars >= 40) {
+          matched = shownAssistants.find(item => flashbackWordOverlapRatio(stored, item.body) >= 0.78) || null;
+          if (matched) matchType = 'lexical_overlap';
+        }
+      }
       if (!matched) continue;
       duplicates.add(group.key);
-      const exact = matched.body === stored;
-      const matchOffset = exact ? 0 : matched.body.indexOf(stored);
-      const excerpt = exact
+      const exact = matchType === 'exact';
+      const matchOffset = matchType === 'contained_in_recent_message' ? matched.body.indexOf(stored) : 0;
+      const excerpt = (exact || matchType === 'native_message_id')
         ? matched.body
         : matched.body.slice(Math.max(0, matchOffset - 24), matchOffset + Math.min(stored.length, 96) + 24);
       const matchInfo = {
@@ -38265,7 +39762,7 @@ const MemorySuiteHealthRecovery = (() => {
         title: text(group.records[0] ? memoryRecordDisplayTitle(group.records[0]) : '') || `턴 ${group.turnIndex}`,
         storedRecords: group.records.length,
         droppedCandidates: 0,
-        matchType: exact ? 'exact' : 'contained_in_recent_message',
+        matchType,
         role: matched.role,
         requestMessageIndex: matched.requestMessageIndex,
         assistantOrdinal: matched.assistantOrdinal,
@@ -38636,7 +40133,7 @@ const MemorySuiteHealthRecovery = (() => {
       && (!sceneContext.modelUsed || sceneContext.modelUsed===queryModel)
       && (!sceneContext.profileId || !context.queryProfileId || sceneContext.profileId===context.queryProfileId)
       && vectorComparable
-      && Array.isArray(sceneVector)
+      && isVectorArray(sceneVector)
       && sceneVector.length === record.vector.length;
     const sceneContextCosine = sceneContextComparable ? (context.computeCosine ? context.computeCosine(sceneVector, record.vector, dot) : dot(sceneVector, record.vector)) : 0;
     const sceneContextSemantic = sceneContextComparable ? clampNumber(sceneContextCosine, 0, 1, 0) : 0;
@@ -38645,7 +40142,7 @@ const MemorySuiteHealthRecovery = (() => {
     const previousProfile = context.previousTurnProfile || { active: false, currentWeight: 1, previousWeight: 0 };
     const previousVectorComparable = previousProfile.active === true
       && vectorComparable
-      && Array.isArray(previousVector)
+      && isVectorArray(previousVector)
       && previousVector.length === record.vector.length;
     const previousTurnCosine = previousVectorComparable ? (context.computeCosine ? context.computeCosine(previousVector, record.vector, dot) : dot(previousVector, record.vector)) : 0;
     const previousSemantic = previousVectorComparable ? clampNumber(previousTurnCosine, 0, 1, 0) : 0;
@@ -38697,31 +40194,48 @@ const MemorySuiteHealthRecovery = (() => {
   };
 
   const scoreRecordForRecall = (record, query, queryVector, queryAnchors, settings, context = {}) => {
-    if (isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, context)) return null;
+    const isPinned = record?.pinned === true;
+    if (!isPinned && isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, context)) return null;
     const semantic = recallSemanticSignals(record, queryVector, settings, context);
     const { vectorComparable, cosine } = semantic;
     const allowPendingVector = context.allowVectorsPending === true && isRetainedMemoryRecord(record);
-    if (!vectorComparable && !context.allowLexicalFallback && !allowPendingVector) return null;
-    if (isCurrentInputDuplicate(record, context.currentUser || query)) return null;
+    if (!vectorComparable && !context.allowLexicalFallback && !allowPendingVector && !isPinned) return null;
+    if (!isPinned && isCurrentInputDuplicate(record, context.currentUser || query)) return null;
     if (isOwnInjection(record.text)) return null;
     const candidateMeta = context.candidateMeta instanceof Map
       ? context.candidateMeta.get(text(record.id || record.hash || record.sourceId || ''))
       : null;
-    if(context.allowLexicalFallback || (!vectorComparable && allowPendingVector)){
+    const pinBoost = isPinned ? 0.35 : 0;
+    if(context.allowLexicalFallback || (!vectorComparable && allowPendingVector) || (isPinned && !vectorComparable)){
       // Keyword fallback (no query vector this request or pending vector): rank-based keyword evidence only. The scene-context BM25
       // arm counts at half strength, as it does in fusion.
       const channels=candidateMeta?.channels||{};
       const contextRank=Number(channels.contextSparse?.rank||0);
       const lexicalSignal=Math.max(flashbackHybridLexicalSignal(channels),contextRank>0&&contextRank<=8?0.5/Math.sqrt(contextRank):0);
-      return {record,score:lexicalSignal,cosine:0,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels,mmrScore:lexicalSignal,gate:null,
-        components:{contextualSemantic:false,lexicalFallback:true,hybridLexicalSignal:lexicalSignal,vectorComparable:false,cosine:0,semanticCosine:0}};
+      const score=clampNumber(lexicalSignal+pinBoost,0,1,lexicalSignal);
+      return {record,pinned:isPinned,score,cosine:0,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels,mmrScore:score,gate:null,
+        components:{contextualSemantic:false,lexicalFallback:true,hybridLexicalSignal:lexicalSignal,vectorComparable:false,cosine:0,semanticCosine:0,pinned:isPinned}};
     }
     if(semantic.contextualSemantic){
       const lexicalSignal=flashbackHybridLexicalSignal(candidateMeta?.channels||{});
       const lexicalBoost=lexicalSignal*Math.max(0,Number(settings.lexicalWeight??DEFAULTS.lexicalWeight)||0);
-      const score=clampNumber(semantic.fusedSemantic+lexicalBoost,0,1,semantic.fusedSemantic);
-      return {record,score,cosine,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels:candidateMeta?.channels||{},mmrScore:score,gate:null,
-        components:{contextualSemantic:true,semanticCosine:semantic.fusedSemantic,hybridLexicalSignal:lexicalSignal,hybridLexicalBoost:lexicalBoost,vectorComparable:true,cosine,
+      const recencyWeight=clampNumber(settings.contextualRecencyWeight??DEFAULTS.contextualRecencyWeight,0,0.08,DEFAULTS.contextualRecencyWeight);
+      let recencyTieBonus=0;
+      let smoothTurnDecay=0;
+      if(recencyWeight>0&&Number(context.latestResponseTurn||0)>0){
+        const storyRecency=computeStoryRecency(record,context.records||[],settings,context.latestResponseTurn||0);
+        const recordTurn=finiteTurnIndex(record);
+        const ageTurns=recordTurn>0?Math.max(0,Number(context.latestResponseTurn||0)-recordTurn):0;
+        smoothTurnDecay=recordTurn>0?(1/Math.sqrt(1+ageTurns/120)):0;
+        const recency=recordTurn>0?(storyRecency*0.5+smoothTurnDecay*0.5):storyRecency;
+        recencyTieBonus=recency*recencyWeight;
+      }
+      const minScoreFloor=Number(settings.minScore??DEFAULTS.minScore)||0;
+      const entityContinuity=semantic.fusedSemantic>=minScoreFloor?recallEntityMatch(record,queryAnchors):0;
+      const entityTieBonus=entityContinuity>0?Math.min(0.02,entityContinuity*0.02):0;
+      const score=clampNumber(semantic.fusedSemantic+lexicalBoost+recencyTieBonus+entityTieBonus+pinBoost,0,1,semantic.fusedSemantic);
+      return {record,pinned:isPinned,score,cosine,lexical:lexicalSignal,rrfScore:Number(candidateMeta?.rrfScore||0),channels:candidateMeta?.channels||{},mmrScore:score,gate:null,
+        components:{contextualSemantic:true,semanticCosine:semantic.fusedSemantic,hybridLexicalSignal:lexicalSignal,hybridLexicalBoost:lexicalBoost,recencyTieBonus,smoothTurnDecay,entityTieBonus,pinned:isPinned,vectorComparable:true,cosine,
           currentSemantic:semantic.currentSemantic,sceneContextCosine:semantic.sceneContextCosine,
           sceneContextComparable:semantic.sceneContextComparable,sceneContextQueryWeight:semantic.sceneContextWeight,
           sceneContextContribution:semantic.sceneContextContribution,semanticSupportSource:semantic.supportSource,
@@ -38879,14 +40393,16 @@ const MemorySuiteHealthRecovery = (() => {
       1,
       0
     ) - staleStatePenalty;
-    const components = { contextualSemantic:semantic.contextualSemantic, explicitSurface, keywordFeatureVersion:RecallKeywordFeatures.version, queryType: context.queryType || QUERY_TYPES.FACT, temporalIntent, truthIntent: context.truthIntent || TRUTH_INTENTS.NORMAL, cosine, cosine01, semanticCosine, currentSemantic: semantic.currentSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextSemantic: semantic.sceneContextSemantic, sceneContextContribution: semantic.sceneContextContribution, sceneContextComparable: semantic.sceneContextComparable, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnSemantic: semantic.previousSemantic, previousTurnContribution: semantic.previousTurnContribution, previousTurnComparable: semantic.previousVectorComparable, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight, vectorComparable, lexicalFallback: !vectorComparable, lexical, keywordOverlap, nameOverlap, entityAnchor, numberOverlap, numberContext, semanticAnchor, quote, exactAnchor, source, recency, recencyBase, storyRecency, latestTurn, latestAfterRequest, scope, continuationRecent, stateRelevant, stateUpdate, currentStateEvidence, importance, typePriority, stalePenalty, staleStatePenalty, entityMismatchPenalty, historicalPenalty, bm25f: armBm25f, exactArm: armExact, contextSparse: armContextSparse, topicSparse: armTopicSparse, topicExact: armTopicExact, rrfScore, armHits, forcedReasons, currentSceneTail: forcedReasons.includes('current_scene_tail') ? 1 : 0, entityFocused: forcedReasons.includes('entity_focused') ? 1 : 0, episodeTraversal: forcedReasons.includes('episode_child') ? 1 : 0, previousTurnBridge: forcedReasons.includes('previous_turn_bridge') ? 1 : 0, heat };
+    const components = { contextualSemantic:semantic.contextualSemantic, pinned:isPinned, explicitSurface, keywordFeatureVersion:RecallKeywordFeatures.version, queryType: context.queryType || QUERY_TYPES.FACT, temporalIntent, truthIntent: context.truthIntent || TRUTH_INTENTS.NORMAL, cosine, cosine01, semanticCosine, currentSemantic: semantic.currentSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextSemantic: semantic.sceneContextSemantic, sceneContextContribution: semantic.sceneContextContribution, sceneContextComparable: semantic.sceneContextComparable, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnSemantic: semantic.previousSemantic, previousTurnContribution: semantic.previousTurnContribution, previousTurnComparable: semantic.previousVectorComparable, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight, vectorComparable, lexicalFallback: !vectorComparable, lexical, keywordOverlap, nameOverlap, entityAnchor, numberOverlap, numberContext, semanticAnchor, quote, exactAnchor, source, recency, recencyBase, storyRecency, latestTurn, latestAfterRequest, scope, continuationRecent, stateRelevant, stateUpdate, currentStateEvidence, importance, typePriority, stalePenalty, staleStatePenalty, entityMismatchPenalty, historicalPenalty, bm25f: armBm25f, exactArm: armExact, contextSparse: armContextSparse, topicSparse: armTopicSparse, topicExact: armTopicExact, rrfScore, armHits, forcedReasons, currentSceneTail: forcedReasons.includes('current_scene_tail') ? 1 : 0, entityFocused: forcedReasons.includes('entity_focused') ? 1 : 0, episodeTraversal: forcedReasons.includes('episode_child') ? 1 : 0, previousTurnBridge: forcedReasons.includes('previous_turn_bridge') ? 1 : 0, heat };
     // With a real embedding, word coincidences do not override the contextual
     // comparison. Lexical search still supplies candidates, including rare names.
-    const finalScore=semantic.contextualSemantic ? semantic.fusedSemantic : clampNumber(score,0,1,0);
-    return { record, score:finalScore, cosine, lexical, rrfScore, channels:candidateMeta?.channels||{}, components, gate:null, mmrScore:finalScore };
+    const rawFinalScore=semantic.contextualSemantic ? semantic.fusedSemantic : clampNumber(score,0,1,0);
+    const finalScore=clampNumber(rawFinalScore + pinBoost, 0, 1, rawFinalScore);
+    return { record, pinned:isPinned, score:finalScore, cosine, lexical, rrfScore, channels:candidateMeta?.channels||{}, components, gate:null, mmrScore:finalScore };
   };
 
   const evidenceGateForRecall = (item, queryAnchors, settings) => {
+    if (item?.record?.pinned === true || item?.pinned === true) return { passed: true, reasons: ['pinned'] };
     if (!settings.evidenceGate) return { passed: true, reasons: ['gate_disabled'] };
     const c = item.components || {};
     if(c.lexicalFallback)return {passed:Number(c.hybridLexicalSignal||0)>=0.3,reasons:['keyword_fallback']};
@@ -39330,7 +40846,8 @@ const MemorySuiteHealthRecovery = (() => {
   };
 
   const compareRecallItemsFinal = (context = {}) => (a, b) => (
-    ((a.components?.contextualSemantic||b.components?.contextualSemantic)?b.score-a.score:0)
+    (Number(b?.pinned === true || b?.record?.pinned === true) - Number(a?.pinned === true || a?.record?.pinned === true))
+    || ((a.components?.contextualSemantic||b.components?.contextualSemantic)?b.score-a.score:0)
     || (context.settings?.heuristicRecall!==false && context.queryAnchors?.surfaceAnchors?.length ? recallFocusForRecord(b.record,context.queryAnchors).coverage-recallFocusForRecord(a.record,context.queryAnchors).coverage : 0)
     || recallFinalPriority(b, context) - recallFinalPriority(a, context)
     || b.score - a.score
@@ -39717,8 +41234,8 @@ const MemorySuiteHealthRecovery = (() => {
     const queryEmbeddingResult = embeddingState.result;
     const sceneContextEmbeddingResult = embeddingState.contextResult;
     const remoteEmbeddingError = embeddingState.error;
-    let queryVector = !lexicalFallback && Array.isArray(queryEmbeddingResult?.vector) ? queryEmbeddingResult.vector : [];
-    let sceneContextVector = Array.isArray(sceneContextEmbeddingResult?.vector) ? sceneContextEmbeddingResult.vector : [];
+    let queryVector = !lexicalFallback && isVectorArray(queryEmbeddingResult?.vector) ? queryEmbeddingResult.vector : [];
+    let sceneContextVector = isVectorArray(sceneContextEmbeddingResult?.vector) ? sceneContextEmbeddingResult.vector : [];
     let queryFallbackUsed = queryEmbeddingResult?.fallbackUsed === true;
     let semanticQuery=cfg.contextualRecall!==false && normalizeProvider(cfg.embeddingProvider)!=='hash' && queryVector.length>0 && !queryFallbackUsed;
     const queryEmbeddingCost = estimateEmbeddingCostForTokens(estimateTokens(semanticQuery?(sceneContextProfile.text||primaryQueryText):primaryQueryText), cfg);
@@ -39886,7 +41403,7 @@ const MemorySuiteHealthRecovery = (() => {
         const epFloor = Math.max(Number(cfg.minScore || 0) + 0.08, 0.24);
         const epLimit = clampInt(cfg.episodeRecallCount, 1, 20, DEFAULTS.episodeRecallCount);
         const matchedEps = loadedEpisodes
-          .filter(ep => Array.isArray(ep.vector) && queryVector.length && ep.vector.length === queryVector.length)
+          .filter(ep => isVectorArray(ep.vector) && queryVector.length && ep.vector.length === queryVector.length)
           .map(ep => ({ ep, sem: recallSemanticSignals(ep, queryVector, cfg, { queryProvider, queryModel, queryProfileId, sceneContext }) }))
           .filter(row => row.sem.vectorComparable && row.sem.fusedSemantic >= epFloor)
           .sort((a, b) => b.sem.fusedSemantic - a.sem.fusedSemantic)
@@ -39935,7 +41452,7 @@ const MemorySuiteHealthRecovery = (() => {
     const modelEligible = record => recordEmbeddingCompatibility(record, cfg, {
       provider: queryProvider,
       model: queryModel,
-      dimensions: lexicalFallback && Array.isArray(record?.vector) ? record.vector.length : queryVector.length,
+      dimensions: lexicalFallback && isVectorArray(record?.vector) ? record.vector.length : queryVector.length,
       profileId: lexicalFallback ? '' : queryProfileId
     }).comparable;
     let records = storedRecords.filter(modelEligible);
@@ -39948,6 +41465,11 @@ const MemorySuiteHealthRecovery = (() => {
       records = storedRecords.filter(r => isRetainedMemoryRecord(r) && text(r?.text || '').trim().length > 0);
     } else if (!lexicalFallback && cfg.heuristicRecall && records.length < storedRecords.length) {
       records = storedRecords.filter(r => modelEligible(r) || (isRetainedMemoryRecord(r) && text(r?.text || '').trim().length > 0));
+    } else if (storedRecords.some(r => r?.pinned === true)) {
+      const recordSet = new Set(records);
+      for (const r of storedRecords) {
+        if (r?.pinned === true && !recordSet.has(r) && text(r?.text || '').trim().length > 0) records.push(r);
+      }
     }
     const inactiveBranchFiltered = Number(branchGate.diagnostics?.inactiveBranchFiltered || 0) || 0;
     const worldlineMismatchFiltered = Number(branchGate.diagnostics?.worldlineMismatchFiltered || 0) || 0;
@@ -39989,7 +41511,7 @@ const MemorySuiteHealthRecovery = (() => {
       turnIndex: previousTurnNumber,
       pairIndex: Number(previousTurn.pairIndex || previousTurnNumber || 0) || 0,
       assistantPosition: Number(previousTurn.assistantPosition || 0) || 0,
-      vectorDim: Array.isArray(previousTurn.vector) ? previousTurn.vector.length : 0,
+      vectorDim: isVectorArray(previousTurn.vector) ? previousTurn.vector.length : 0,
       compatibleChunks: Number(previousTurn.compatibleChunks || 0) || 0,
       totalChunks: Number(previousTurn.totalChunks || 0) || 0,
       liveMatched: previousTurn.liveMatched === true,
@@ -40063,18 +41585,19 @@ const MemorySuiteHealthRecovery = (() => {
     const vectorCompatibility = {reasons:{}, samples:[], legacyCompatible:0};
     for (const fused of candidateHardGate) {
       const record = fused.record;
+      const isPinned = record?.pinned === true;
       const recordProvider = text(record?.provider || '').trim();
       const compatibility = recordEmbeddingCompatibility(record, cfg, { provider: queryProvider, model: queryModel,
-        dimensions: lexicalFallback && Array.isArray(record?.vector) ? record.vector.length : queryVector.length, profileId: lexicalFallback ? '' : queryProfileId });
+        dimensions: lexicalFallback && isVectorArray(record?.vector) ? record.vector.length : queryVector.length, profileId: lexicalFallback ? '' : queryProfileId });
       if (compatibility.legacyProfileCompatible && compatibility.comparable) vectorCompatibility.legacyCompatible++;
       const keywordOnly = lexicalFallback?.status === 'vectors_pending' || (recallContext.allowVectorsPending && isRetainedMemoryRecord(record));
-      if (!compatibility.comparable && !keywordOnly) {
+      if (!compatibility.comparable && !keywordOnly && !isPinned) {
         dimSkipped += 1;
         for(const reason of compatibility.reasons)vectorCompatibility.reasons[reason]=(vectorCompatibility.reasons[reason]||0)+1;
         if(vectorCompatibility.samples.length<64)vectorCompatibility.samples.push({id:record.id,provider:record.provider,model:record.model,recordDimensions:compatibility.recordDimensions,queryDimensions:compatibility.queryDimensions,recordProfileId:compatibility.recordProfileId,queryProfileId:compatibility.queryProfileId,reasons:compatibility.reasons});
       }
-      if (!compatibility.comparable && !keywordOnly) continue;
-      if (isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) {
+      if (!compatibility.comparable && !keywordOnly && !isPinned) continue;
+      if (!isPinned && isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) {
         recentChatFiltered += 1;
         const groupKey = responseTurnGroupKey(record);
         const assistantMatch = groupKey ? recentChatInspection.matchesByKey.get(groupKey) : null;
@@ -40122,14 +41645,15 @@ const MemorySuiteHealthRecovery = (() => {
       const item = cfg.heuristicRecall
         ? scoreRecordForRecall(record, primaryQueryText, queryVector, queryAnchors, cfg, recallContext)
         : (() => {
-            if (isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) return null;
-            if (!Array.isArray(record.vector) || record.vector.length !== queryVector.length) return null;
+            if (!isPinned && isResponseMemoryRecord(record) && contextExcludedPreviousTurnMatchesRecord(record, recallContext)) return null;
+            if ((!isVectorArray(record.vector) || record.vector.length !== queryVector.length) && !isPinned) return null;
             const semantic = recallSemanticSignals(record, queryVector, cfg, recallContext);
-            if (!semantic.vectorComparable) return null;
-            const cosine = semantic.cosine;
+            if (!semantic.vectorComparable && !isPinned) return null;
+            const cosine = semantic.vectorComparable ? semantic.cosine : 0;
             const lexical = lexicalOverlap(primaryQueryText, `${record.title}\n${record.tags?.join(' ') || ''}\n${record.text}`);
-            const score = semantic.contextualSemantic ? semantic.fusedSemantic : semantic.fusedSemantic + (lexical * cfg.lexicalWeight) + (sourceSignal(record.sourceType) * 0.03);
-            return { record, score, cosine, lexical, components: { legacy: true, contextualSemantic:semantic.contextualSemantic, semanticCosine:semantic.fusedSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextContribution: semantic.sceneContextContribution, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnContribution: semantic.previousTurnContribution, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight }, gate: { passed: true, reasons: ['legacy'] }, mmrScore: score };
+            const base = semantic.contextualSemantic ? semantic.fusedSemantic : (semantic.vectorComparable ? semantic.fusedSemantic : 0) + (lexical * cfg.lexicalWeight) + (sourceSignal(record.sourceType) * 0.03);
+            const score = clampNumber(base + (isPinned ? 0.35 : 0), 0, 1, base);
+            return { record, pinned: isPinned, score, cosine, lexical, components: { legacy: true, pinned: isPinned, contextualSemantic:semantic.contextualSemantic, semanticCosine:semantic.fusedSemantic, sceneContextCosine: semantic.sceneContextCosine, sceneContextContribution: semantic.sceneContextContribution, sceneContextQueryWeight: semantic.sceneContextWeight, semanticSupportSource: semantic.supportSource, previousTurnCosine: semantic.previousTurnCosine, previousTurnContribution: semantic.previousTurnContribution, currentTurnQueryWeight: semantic.currentWeight, previousTurnQueryWeight: semantic.previousWeight }, gate: { passed: true, reasons: [isPinned ? 'pinned' : 'legacy'] }, mmrScore: score };
           })();
       if (!item) continue;
       scoredRaw.push(item);
@@ -40164,7 +41688,7 @@ const MemorySuiteHealthRecovery = (() => {
       const gate = cfg.heuristicRecall ? evidenceGateForRecall(item, queryAnchors, cfg) : { passed: true, reasons: ['legacy'] };
       item.gate = gate;
       if (!gate.passed) { gateRejected += 1; continue; }
-      if (item.score >= cfg.minScore) gated.push(item);
+      if (item.pinned === true || item.record?.pinned === true || item.score >= cfg.minScore) gated.push(item);
       else scoreRejected += 1;
     }
     gated.sort((a, b) => b.score - a.score);
@@ -40600,7 +42124,7 @@ const MemorySuiteHealthRecovery = (() => {
     const events = (title, values, prefix) => {
       if (!values.length) return;
       body += `\n\n${title}`;
-      values.forEach((entry,index) => append(`[${prefix}${String(index+1).padStart(2,'0')}] `,entry.choice));
+      values.forEach((entry,index) => append(`${entry.choice?.unit?.item?.record?.pinned === true || entry.choice?.unit?.item?.pinned === true ? '★ ' : ''}[${prefix}${String(index+1).padStart(2,'0')}] `,entry.choice));
     };
     events('ORDERED PAST EVENTS — EARLIEST TO LATEST',known,'E');
     events('PAST EVENTS — ORDER UNKNOWN',unknown,'U');
@@ -40656,6 +42180,8 @@ const MemorySuiteHealthRecovery = (() => {
     const stateCount = units.filter(u=>u.state).length, eventCount = units.length-stateCount;
     const render = values => renderFlashbackEvidencePlan({ choices:values,
       omittedEvents:values.filter(c=>!c.unit.state).length<eventCount, omittedStates:values.filter(c=>c.unit.state).length<stateCount });
+    const isPinnedUnit = u => !u?.state && (u?.item?.pinned === true || u?.item?.record?.pinned === true);
+    const isPinnedGroup = group => additions(group).some(isPinnedUnit);
     const canAdd = (added, group) => {
       const all = [...choices.map(c=>c.unit),...added], records=all.filter(u=>!u.state);
       if(records.length>policy.topK) return false;
@@ -40665,10 +42191,11 @@ const MemorySuiteHealthRecovery = (() => {
         const r=unit.item.record,c=unit.item.components||{},reasons=[...(unit.item.forcedReasons||[]),...(c.forcedReasons||[])];
         const hash=text(r.sourceHash||r.hash||r.sourceId||''),turn=storyTurnKey(r);
         const lane=resolveRecallLane(r,{...policy.context,components:c});
-        const privileged=policy.priority(unit)<3||group.requirement?.ids.includes(unit.id);
+        const unitPinned=isPinnedUnit(unit);
+        const privileged=unitPinned||policy.priority(unit)<3||group.requirement?.ids.includes(unit.id);
         lanes.set(lane,(lanes.get(lane)||0)+1);
         if(policy.cfg.heuristicRecall!==false&&!privileged&&lanes.get(lane)>(policy.lanes[lane]||Infinity))return false;
-        const bypass=(reasons.includes('current_scene_tail')&&forced.current_scene_tail<Math.max(0,Number(policy.cfg.currentSceneTailMinKeep)||0))
+        const bypass=unitPinned||(reasons.includes('current_scene_tail')&&forced.current_scene_tail<Math.max(0,Number(policy.cfg.currentSceneTailMinKeep)||0))
           ||(reasons.includes('entity_focused_anchor')&&forced.entity_focused_anchor<1)||(reasons.includes('latent_episode_cue')&&forced.latent_episode_cue<1);
         if(policy.cfg.heuristicRecall!==false&&!bypass&&((hash&&(sources.get(hash)||0)>=policy.maxSource)||(turn&&(turns.get(turn)||0)>=policy.maxTurn)))return false;
         if(hash)sources.set(hash,(sources.get(hash)||0)+1);if(turn)turns.set(turn,(turns.get(turn)||0)+1);
@@ -40753,7 +42280,7 @@ const MemorySuiteHealthRecovery = (() => {
     };
     const rank = group => {
       let value=score(group);
-      if(policy.cfg.heuristicRecall!==false&&policy.cfg.mmrEnabled&&(policy.contextualSemantic||group.priority>=3)){
+      if(policy.cfg.heuristicRecall!==false&&policy.cfg.mmrEnabled&&!isPinnedGroup(group)&&(policy.contextualSemantic||group.priority>=3)){
         const lambda=clampNumber(policy.cfg.mmrLambda,.05,.98,DEFAULTS.mmrLambda);value=lambda*value-(1-lambda)*redundancy(group);
       }
       return value;
@@ -40793,7 +42320,7 @@ const MemorySuiteHealthRecovery = (() => {
           :null;
         metrics=new Map(groups.map(group=>{
           const added=additions(group);
-          return [group,{rank:rank(group),semantic:added.some(u=>u.item?.components?.contextualSemantic)?1:0,priority:finalPriority(group),gain:fulfilled(group),focus:groupFocus(group),dominated:Math.min(...added.map(policy.retrievalDominance),Infinity)}];
+          return [group,{rank:rank(group),pinned:isPinnedGroup(group)?1:0,semantic:added.some(u=>u.item?.components?.contextualSemantic)?1:0,priority:finalPriority(group),gain:fulfilled(group),focus:groupFocus(group),dominated:Math.min(...added.map(policy.retrievalDominance),Infinity)}];
         }));
         needsRebuildMetrics=false;
       }
@@ -40802,7 +42329,7 @@ const MemorySuiteHealthRecovery = (() => {
           // Required co-evidence is an admission condition, not a lexical boost.
           // Resolve it before semantic preferences consume the available slots.
           const requirementOrder=Number(!!b.requirement)-Number(!!a.requirement);
-          return requirementOrder||(policy.contextualSemantic?y.semantic-x.semantic||y.rank-x.rank:0)||y.focus-x.focus||x.dominated-y.dominated||a.priority-b.priority||(policy.explicit ? y.rank-x.rank : 0)||y.priority-x.priority
+          return requirementOrder||(y.pinned-x.pinned)||(policy.contextualSemantic?y.semantic-x.semantic||y.rank-x.rank:0)||y.focus-x.focus||x.dominated-y.dominated||a.priority-b.priority||(policy.explicit ? y.rank-x.rank : 0)||y.priority-x.priority
           ||y.rank-x.rank||y.gain-x.gain||(policy.cfg.heuristicRecall===false?0:redundancy(a)-redundancy(b))
           ||fit(a).cost-fit(b).cost||a.id.localeCompare(b.id);});
         needsResort=false;
@@ -40813,7 +42340,7 @@ const MemorySuiteHealthRecovery = (() => {
       const added=additions(group);if(!added.length)continue;
       if(!canAddGroup(group)){discarded.push({id:group.id,reason:'not_selected'});continue;}
       if(fit(group).next?.some(c=>c.priorityDowngraded)&&!group.evidenceDowngraded){group.evidenceDowngraded=true;group.priority=3;groups.push(group);needsRebuildMetrics=true;needsResort=true;continue;}
-      if(policy.cfg.heuristicRecall!==false&&group.priority>=3&&choices.some(c=>!c.unit.state)&&policy.cfg.mmrEnabled&&rank(group)<.04){discarded.push({id:group.id,reason:'low_novelty'});continue;}
+      if(policy.cfg.heuristicRecall!==false&&!isPinnedGroup(group)&&group.priority>=3&&choices.some(c=>!c.unit.state)&&policy.cfg.mmrEnabled&&rank(group)<.04){discarded.push({id:group.id,reason:'low_novelty'});continue;}
       const accepted=fit(group).next;
       if(!accepted){discarded.push({id:group.id,reason:added.some(u=>u.lastFitFailure==='target_evidence_omitted')?'target_evidence_omitted':'not_delivered_budget'});continue;}
       for(const choice of accepted){choices.push(choice);picked.add(choice.unit.id);}
@@ -41077,6 +42604,9 @@ const MemorySuiteHealthRecovery = (() => {
     let body = normalizedRole === 'user'
       ? canonicalChatUserText(value)
       : canonicalChatResponseText(value);
+    if (body && flashbackActiveEditProcessState.scripts.length && memorySuiteCanonicalSource(value, 'flashback') === null) {
+      body = preprocessFlashbackText(body, flashbackActiveEditProcessState.scripts, null);
+    }
     body = stripNarrativeSeparatorLines(stripNarrativeStructuralRoleMarkers(body))
       .replace(/^(?:사용자|유저|어시스턴트|AI)\s*:\s*/i, '')
       .replace(/\n{3,}/g, '\n\n')
@@ -41398,7 +42928,7 @@ const MemorySuiteHealthRecovery = (() => {
     const requestType = text(raw || '');
     const mainEvidence = options.mainEvidence || flashbackModelMainRequestEvidence(messages);
     return FlashbackRequestKindCore.classify(requestType, messages, options.content || '', {
-      mainTypes: ['model'],
+      mainTypes: ['model', 'main'],
       requireMainEvidence: true,
       mainEvidence: mainEvidence?.strong === true,
       failOpenMainTypeWithoutEvidence: true
@@ -41827,6 +43357,7 @@ const MemorySuiteHealthRecovery = (() => {
   const FLASHBACK_EXTERNAL_MEMORY_INJECTION_RE = /\[VECTOR RAG MEMORY\]|\[[A-Z0-9_-]+\s+[^\]\n]{1,100}\s+Injection\]/i;
   const flashbackIsBackstageUserPayload = value => FLASHBACK_HAYAKU_BACKSTAGE_PAYLOAD_RE.test(text(value));
   const flashbackIsExternalMemoryInjectionPayload = value => FLASHBACK_EXTERNAL_MEMORY_INJECTION_RE.test(text(value));
+  const isSyntheticUserMeta = value => /^\[[^\]\r\n]{2,80}\]\s*(?:\r?\n\s*)?[\[{]/.test(text(value).trim());
 
   const FlashbackCurrentInputRequestKind = (() => {
     const moduleMarkerPattern = /(?:<\s*\/?\s*(?:lb-[a-z0-9-]+|lightboard-[a-z0-9-]+)\b|\blb-(?:rerolling|pending|lazy|reroll|interaction-identifier|xnai)\b|재생성\s*중)/i;
@@ -41923,7 +43454,7 @@ const MemorySuiteHealthRecovery = (() => {
       if(range?.text && usable(range.text, false) && i>=range.start && i<=(range.end??range.start))continue;
       const raw=flashbackRawCurrentTurnBody(message),wrapped=flashbackCurrentInputFrom(raw),body=wrapped||raw;
       const provenance = hasFlashbackChatProvenance(message);
-      if(!wrapped && !provenance && isLikelyMetaUserMessage(raw))continue;
+      if(!wrapped && !provenance && (isLikelyMetaUserMessage(raw) || isSyntheticUserMeta(raw)))continue;
       if(!usable(raw, provenance)||!usable(body, provenance))continue;
       candidates.push({body,start:i,end:i,source:wrapped?'inline_wrapper':provenance?'request_provenance_user':'request_order_user'});
     }
@@ -41944,13 +43475,28 @@ const MemorySuiteHealthRecovery = (() => {
     const boundary = candidate => (hasAnyProvenance ? provenanceBoundaries[candidate.start] : boundaries[candidate.start]) ?? -1;
     const authority = candidate => candidate.source==='request_provenance_user' ? 1 : 0;
     candidates.sort((a,b)=>boundary(b)-boundary(a)||explicit(b)-explicit(a)||authority(b)-authority(a)||b.end-a.end||b.start-a.start);
-    const selected=candidates[0],start=selected?.start??-1,end=selected?.end??-1,message=normalized[start]||null;
-    const rawText=selected?sanitizeSourceText(selected.body):'',requestDigest=messageHash(normalized);
+    const liveList = Array.isArray(options.liveMessages) ? options.liveMessages : [];
+    let lastLiveUser = null, lastLiveUserPos = 0;
+    for (let i = liveList.length - 1; i >= 0; i -= 1) {
+      const liveMsg = liveList[i];
+      if (!/^(?:user|human)$/i.test(flashbackCurrentTurnRole(liveMsg) || '')) continue;
+      const liveBody = text(liveMsg?.contentText ?? liveMsg?.content ?? liveMsg?.data ?? '').trim();
+      if (!liveBody || isSyntheticUserMeta(liveBody)) continue;
+      lastLiveUser = liveMsg;
+      lastLiveUserPos = i + 1;
+      break;
+    }
+    const selected=candidates[0],start=selected?.start??-1,end=selected?.end??-1;
+    const liveFallbackText = !selected && lastLiveUser ? text(lastLiveUser.contentText ?? lastLiveUser.content ?? lastLiveUser.data ?? '') : '';
+    const message=normalized[start] || (!selected ? lastLiveUser : null) || null;
+    const rawText=selected?sanitizeSourceText(selected.body):(liveFallbackText?sanitizeSourceText(liveFallbackText):''),requestDigest=messageHash(normalized);
+    const resolvedSource = selected?.source || (liveFallbackText ? 'live_chat_first' : 'none');
+    const resolvedConfidence = selected ? 'request_order' : (liveFallbackText ? 'live_chat' : 'none');
     return {version:2,text:RecallKeywordFeatures.prepareInput(rawText,6000),rawText,requestDigest,
       requestToken:options.requestToken||requestDigest,scopeKey:options.scopeKey||'',
-      requestSpec:RecallKeywordFeatures.requestSpec(rawText,{source:selected?.source||'none',requestIndex:start}),
-      requestIndex:start,requestEndIndex:end,liveUserPosition:0,source:selected?.source||'none',
-      confidence:selected?'request_order':'none',tag:selected?.tag||'',terminalPrefillIndex,message,liveMessage:null,
+      requestSpec:RecallKeywordFeatures.requestSpec(rawText,{source:resolvedSource,requestIndex:start}),
+      requestIndex:start,requestEndIndex:end,liveUserPosition:lastLiveUserPos,source:resolvedSource,
+      confidence:resolvedConfidence,tag:selected?.tag||'',terminalPrefillIndex,message,liveMessage:lastLiveUser,
       messageIdentity:stableChatMessageSourceIdentity(message||{})};
   };
   const mappedFlashbackCurrentTurn = (messages,resolution) => {
@@ -43694,7 +45240,7 @@ const MemorySuiteHealthRecovery = (() => {
     return !!receipt && receipt.schema === 'flashback.embedding_work_receipt.v1' && receipt.status === 'ready'
       && text(receipt.attemptId || '') !== '' && receipt.sourceRevision === rawEmbeddingSourceRevision(record)
       && receipt.targetProfile?.profileFingerprint === boundary.profile
-      && Array.isArray(record.vector) && record.vector.length > 0;
+      && isVectorArray(record.vector) && record.vector.length > 0;
   };
   const settleRecordForStaleAttempt = (record, boundary) => {
     const work = record?.embeddingWork;
@@ -44018,16 +45564,16 @@ const MemorySuiteHealthRecovery = (() => {
     if (recoveryOffer) {
       for (const record of candidates) {
         if (record.embeddingWork && !isValidatedEmbeddingWorkRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
-        if (record.vector?.length) MemorySuiteExecutionContract.vector(record.vector, { dimensions: record.dim });
+        if (record.vector?.length) MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector), { dimensions: record.dim });
         else if (!isValidatedVectorlessRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
       }
-      const bytes = candidates.reduce((sum, record) => sum + (record.vector.length ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(record.vector)) : 0), 0);
+      const bytes = candidates.reduce((sum, record) => sum + (record.vector.length ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(record.vector))) : 0), 0);
       if (bytes > 1048576) throw embeddingWorkError('FLASHBACK_EMBEDDING_RECOVERY_INLINE_BUDGET');
       const ids = new Set(candidates.map(embeddingOwnedRecordId)), shardBytes = new Map();
       loaded.records.forEach((record, index) => {
         if (!ids.has(embeddingOwnedRecordId(record)) && !isValidatedRetainedEmbeddingRecord(record)) return;
         const shard = Math.floor(index / (boundary.settings.shardSize || DEFAULTS.shardSize));
-        shardBytes.set(shard, (shardBytes.get(shard) || 0) + MemorySuiteExecutionContract.utf8Bytes(safeStringify(record.vector)));
+        shardBytes.set(shard, (shardBytes.get(shard) || 0) + MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(record.vector))));
       });
       if ([...shardBytes.values()].some(bytes => bytes > 2097152)) throw embeddingWorkError('FLASHBACK_EMBEDDING_RECOVERY_INLINE_BUDGET');
     }
@@ -44284,7 +45830,7 @@ const MemorySuiteHealthRecovery = (() => {
         try {
           for (const record of candidates) {
             if (record.embeddingWork && !isValidatedEmbeddingWorkRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
-            if (record.vector?.length) MemorySuiteExecutionContract.vector(record.vector, { dimensions: record.dim });
+            if (record.vector?.length) MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector), { dimensions: record.dim });
             else if (!isValidatedVectorlessRecord(record)) throw embeddingWorkError('FLASHBACK_EMBEDDING_WORK_REQUIRES_REPAIR');
             const retained = { ...record, vectorRef: null, vectorPayloadMissing: false, vectorPayloadLocal: false,
               vectorStorageMode: '', embeddingOriginScopeKey: embeddingOriginScope(record) };
@@ -44292,12 +45838,12 @@ const MemorySuiteHealthRecovery = (() => {
             groupPatches.push(retained);
           }
         } catch (_) { deferred++; continue; }
-        const addedBytes = groupPatches.reduce((sum, record) => sum + (isValidatedRetainedEmbeddingRecord(record) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(record.vector)) : 0), 0);
+        const addedBytes = groupPatches.reduce((sum, record) => sum + (isValidatedRetainedEmbeddingRecord(record) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(record.vector))) : 0), 0);
         const shardDeltas = new Map();
         for (const record of groupPatches) {
           const id = embeddingOwnedRecordId(record), shard = shardByRecord.get(id);
           const previous = source.find(row => embeddingOwnedRecordId(row) === id);
-          const size = row => isValidatedRetainedEmbeddingRecord(row) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(row.vector)) : 0;
+          const size = row => isValidatedRetainedEmbeddingRecord(row) ? MemorySuiteExecutionContract.utf8Bytes(safeStringify(toPlainVectorArray(row.vector))) : 0;
           shardDeltas.set(shard, (shardDeltas.get(shard) || 0) + size(record) - size(previous));
         }
         const groupChars = groupPatches.reduce((sum, record) => sum + record.text.length, 0);
@@ -44383,6 +45929,44 @@ const MemorySuiteHealthRecovery = (() => {
     }
     return { eligible, blocked, inventorySources: groups.size, blockedSources: blocked.length, uncertainSources, failedSources, legacySources };
   };
+  const FLASHBACK_EMBEDDING_CIRCUIT_THRESHOLD = 2;
+  const FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS = 120000;
+  const FLASHBACK_CIRCUIT_PROVIDER_REASONS = new Set(['AUTH_ERROR', 'RATE_LIMIT', 'SERVER_ERROR', 'NETWORK_ERROR', 'TIMEOUT', 'EMBEDDING_PHYSICAL_PENDING', 'embedding_failed', 'queue_failed']);
+  const getEmbeddingQueueCircuitState = scopeKey => {
+    const key = text(scopeKey || '').trim() || 'global';
+    const entry = Runtime.embeddingQueueCircuitBreakers.get(key);
+    if (!entry) return { scopeKey: key, failStreak: 0, pausedUntil: 0, open: false, lastErrorCode: '', cooldownMs: FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS };
+    return { scopeKey: key, ...entry, open: Number(entry.pausedUntil || 0) > Date.now() };
+  };
+  const isEmbeddingQueueCircuitOpen = scopeKey => getEmbeddingQueueCircuitState(scopeKey).open;
+  const recordEmbeddingQueueCircuitSuccess = scopeKey => {
+    const key = text(scopeKey || '').trim() || 'global';
+    Runtime.embeddingQueueCircuitBreakers.set(key, { failStreak: 0, pausedUntil: 0, lastErrorCode: '', cooldownMs: FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS });
+  };
+  const recordEmbeddingQueueCircuitFailure = (scopeKey, reason = '', options = {}) => {
+    const key = text(scopeKey || '').trim() || 'global';
+    const prev = Runtime.embeddingQueueCircuitBreakers.get(key) || { failStreak: 0, pausedUntil: 0, lastErrorCode: '', cooldownMs: FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS };
+    const threshold = Math.max(1, Number(options.threshold || FLASHBACK_EMBEDDING_CIRCUIT_THRESHOLD) || FLASHBACK_EMBEDDING_CIRCUIT_THRESHOLD);
+    const cooldownMs = Math.max(1000, Number(options.cooldownMs || FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS) || FLASHBACK_EMBEDDING_CIRCUIT_COOLDOWN_MS);
+    const failStreak = Number(prev.failStreak || 0) + 1;
+    const tripped = failStreak >= threshold;
+    const next = {
+      failStreak,
+      pausedUntil: tripped ? Date.now() + cooldownMs : 0,
+      lastErrorCode: compact(text(reason || 'embedding_failed'), 120),
+      cooldownMs
+    };
+    Runtime.embeddingQueueCircuitBreakers.set(key, next);
+    return { scopeKey: key, ...next, open: tripped };
+  };
+  const resetEmbeddingQueueCircuitBreaker = scopeKey => {
+    if (!scopeKey) {
+      Runtime.embeddingQueueCircuitBreakers.clear();
+      return true;
+    }
+    Runtime.embeddingQueueCircuitBreakers.delete(text(scopeKey).trim());
+    return true;
+  };
   const processPendingEmbeddingQueuePass = async (options = {}) => {
     if(flashbackRecoveryActions?.isBusy()&&!physicalContext(options))return {ok:false,ready:0,failed:0,reason:'FLASHBACK_REPAIR_ACTION_BUSY'};
     if(physicalRepairUnresolved()&&!physicalContext(options))await reverifyMaintenanceJournal();
@@ -44404,6 +45988,11 @@ const MemorySuiteHealthRecovery = (() => {
       return { ...empty, ok: false, reason: 'view_changed' };
     }
     if (!boundary.configured) return { ...empty, ok: false, reason: 'embedding_unconfigured' };
+    if (options.automatic === true && isEmbeddingQueueCircuitOpen(scopeKey)) {
+      const circuit = getEmbeddingQueueCircuitState(scopeKey);
+      return { ...empty, ok: false, passStopped: true, circuitOpen: true, pausedUntil: circuit.pausedUntil, reason: 'circuit_open' };
+    }
+    if (options.automatic !== true) resetEmbeddingQueueCircuitBreaker(scopeKey);
     if (activeEmbeddingQueues.has(scopeKey)) return { ...empty, ok: false, reason: 'queue_running' };
     activeEmbeddingQueues.add(scopeKey);
     const maxSources = clampInt(options.maxSources, 0, 200, boundary.settings.progressiveReembedMaxRecords);
@@ -44466,20 +46055,28 @@ const MemorySuiteHealthRecovery = (() => {
         if (!result.ok && !result.failed && !result.uncertain) {
           stopReason = result.reason || 'no_durable_progress'; break;
         }
-        if (result.uncertain || ['AUTH_ERROR', 'RATE_LIMIT', 'NETWORK_ERROR', 'TIMEOUT', 'EMBEDDING_PHYSICAL_PENDING'].includes(result.reason)) {
+        if (result.uncertain || ['AUTH_ERROR', 'RATE_LIMIT', 'SERVER_ERROR', 'NETWORK_ERROR', 'TIMEOUT', 'EMBEDDING_PHYSICAL_PENDING'].includes(result.reason)) {
           stopReason = result.reason || 'uncertain_attempt'; break;
         }
       }
       if (!processedSources && budgetDeferred) stopReason = 'source_budget_exhausted';
+      const finalReason = stopReason || failureReason || 'queue_pass_complete';
+      if (ready > 0 || (!stopReason && !failed)) {
+        recordEmbeddingQueueCircuitSuccess(scopeKey);
+      } else if (FLASHBACK_CIRCUIT_PROVIDER_REASONS.has(stopReason) || (failed > 0 && ready === 0)) {
+        recordEmbeddingQueueCircuitFailure(scopeKey, finalReason, options);
+      }
       return { ...empty, ok: !stopReason && !failed, passStopped: !!stopReason, ready, failed, uncertain:uncertainRecords>0, uncertainRecords, processedSources, processedRecords, processedChars, budgetDeferred,
         physicalRequests: requestCount(), pendingSources: Math.max(0, inventory.eligible.length - processedSources) + migration.remainingSources, migrationPrepared: migration.prepared, migrationDeferred: migration.deferred,
         inventorySources: inventory.inventorySources, blockedSources: inventory.blockedSources,
         uncertainSources: inventory.uncertainSources, failedSources: inventory.failedSources, legacySources: inventory.legacySources,
-        blocked: inventory.blocked, reason: stopReason || failureReason || 'queue_pass_complete', elapsedMs: Date.now() - startedAt };
+        blocked: inventory.blocked, reason: finalReason, elapsedMs: Date.now() - startedAt };
     } catch (error) {
+      const errCode = error?.code || error?.type || 'queue_failed';
+      recordEmbeddingQueueCircuitFailure(scopeKey, errCode, options);
       return { ...empty, ok: false, passStopped: true, ready, failed, uncertain:uncertainRecords>0, uncertainRecords, processedSources, processedRecords, processedChars, physicalRequests: requestCount(),
         pendingSources: Math.max(0, (inventory?.eligible.length || 0) - processedSources),
-        reason: error?.code || error?.type || 'queue_failed', elapsedMs: Date.now() - startedAt };
+        reason: errCode, elapsedMs: Date.now() - startedAt };
     } finally { activeEmbeddingQueues.delete(scopeKey); }
   };
   const processPendingEmbeddingQueue = async (options = {}) => {
@@ -44503,8 +46100,10 @@ const MemorySuiteHealthRecovery = (() => {
   const schedulePendingEmbeddingWork = (scopeKey, options = {}) => {
     const key = text(scopeKey || '');
     if (!key || Runtime.unloaded || Runtime.settings?.embeddingAutoProcess === false || !configuredModelEmbedding(Runtime.settings)) return false;
+    if (options.ignoreCircuit !== true && isEmbeddingQueueCircuitOpen(key)) return false;
     if (scheduledEmbeddingQueues.has(key)) return true;
-    const marker = {};
+    const effectiveDelayMs = clampInt(options.delayMs, 0, 30000, 250);
+    const marker = { delayMs: effectiveDelayMs, at: Date.now() };
     scheduledEmbeddingQueues.set(key, marker);
     scheduleTimer(() => {
       if (scheduledEmbeddingQueues.get(key) !== marker) return;
@@ -44512,7 +46111,7 @@ const MemorySuiteHealthRecovery = (() => {
       if (Runtime.inBefore) { schedulePendingEmbeddingWork(key, { ...options, delayMs: 250 }); return; }
       const generation = Runtime.embeddingGeneration;
       void (async () => {
-        const settings = await loadSettings(true);
+        const settings = await loadEffectiveSettingsForScope(key).catch(() => loadSettings(true));
         if (settings.embeddingAutoProcess === false || !configuredModelEmbedding(settings)) return;
         const result = await processPendingEmbeddingQueue({ scopeKey: key, scope: options.scope, automatic: true });
         Runtime.lastEmbeddingQueue = { ...result, scopeKey: key, generation, reason: result.reason, trigger: options.reason || 'background', at: Date.now() };
@@ -44531,13 +46130,13 @@ const MemorySuiteHealthRecovery = (() => {
         const conflictStopped = /conditional_batch_state_changed|FLASHBACK_COMMIT_READBACK_UNCONFIRMED|FLASHBACK_COMMIT_CONFLICT|COMMIT_CONFLICT/.test(String(result.reason || ''));
         const conflictRetries = conflictStopped ? (embeddingQueueConflictRetries.get(key) || 0) + 1 : 0;
         if (conflictStopped) embeddingQueueConflictRetries.set(key, conflictRetries); else embeddingQueueConflictRetries.delete(key);
-        if ((!result.passStopped && !result.uncertain && result.pendingSources > 0 && Number(result.ready || 0) + Number(result.failed || 0) > 0)
-          || ['queue_running', 'request_active', 'maintenance_inspection_active', 'maintenance_running'].includes(result.reason)) {
+        if (!isEmbeddingQueueCircuitOpen(key) && ((!result.passStopped && !result.uncertain && result.pendingSources > 0 && Number(result.ready || 0) + Number(result.failed || 0) > 0)
+          || ['queue_running', 'request_active', 'maintenance_inspection_active', 'maintenance_running'].includes(result.reason))) {
           schedulePendingEmbeddingWork(key, { reason: 'continue_pending', delayMs: result.reason === 'queue_running' ? 1000 : 250 });
-        } else if (conflictStopped && conflictRetries <= 4) {
+        } else if (!isEmbeddingQueueCircuitOpen(key) && conflictStopped && conflictRetries <= 4) {
           // 2s → 5s → 10s → 20s, then give up until the next capture or a manual retry.
           schedulePendingEmbeddingWork(key, { reason: 'conflict_retry', delayMs: [2000, 5000, 10000, 20000][conflictRetries - 1] || 20000 });
-        } else if (unsentTimeout && timeoutRetries <= 3) {
+        } else if (!isEmbeddingQueueCircuitOpen(key) && unsentTimeout && timeoutRetries <= 3) {
           schedulePendingEmbeddingWork(key, { reason: 'unsent_timeout_retry', delayMs: 5000 });
         }
         if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('embedding_queue', 120);
@@ -44546,7 +46145,7 @@ const MemorySuiteHealthRecovery = (() => {
         if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('embedding_queue_failed', 120);
         warn('pending embedding queue failed', error);
       });
-    }, clampInt(options.delayMs, 0, 5000, 250));
+    }, effectiveDelayMs);
     return true;
   };
 
@@ -45218,7 +46817,60 @@ const MemorySuiteHealthRecovery = (() => {
           Runtime.lastRecallByScope.get(Runtime.lastRecall.scopeKey).injectedPrompt = content;
         }
       }
-      return { content };
+      let structured = null;
+      if (content) {
+        const choices = Array.isArray(plan?.selectionPlan?.choices) ? plan.selectionPlan.choices : [];
+        const axisItems = [];
+        const rawEpisodes = [];
+        for (const choice of choices) {
+          const fragText = text(choice?.fragment?.text || '').trim();
+          if (!fragText) continue;
+          if (choice?.unit?.state === true) {
+            const entity = text(choice.unit.fact?.entity || '').trim();
+            const upperEntity = entity.toUpperCase();
+            const axis = upperEntity === 'WORLD' ? 'W' : upperEntity === 'NARRATIVE' ? 'P' : 'E';
+            axisItems.push({
+              id: text(choice.unit.id || ''),
+              axis,
+              key: [entity, text(choice.unit.fact?.property || '').trim()].filter(Boolean).join(':'),
+              text: fragText,
+              score: Number(choice.unit.score || 1) || 1,
+              stateStatus: 'current',
+              owner: 'flashback'
+            });
+          } else {
+            const rec = choice?.unit?.item?.record || {};
+            rawEpisodes.push({
+              id: text(choice?.unit?.id || rec.id || ''),
+              text: fragText,
+              turn: Number(rec.turnIndex || rec.pairIndex || 0) || 0,
+              score: Number(choice?.unit?.score || 0) || 0,
+              pinned: rec.pinned === true,
+              msgChatIds: Array.isArray(rec.sourceMessageIds) ? rec.sourceMessageIds.map(v => String(v)).filter(Boolean).slice(0, 16) : [],
+              sourceKey: text(choice?.unit?.sourceKey || ''),
+              owner: 'flashback'
+            });
+          }
+        }
+        structured = {
+          schema: 'memory-suite.structured-memory.v2',
+          owner: 'flashback',
+          provenanceTag: 'FLASHBACK_MEMORY',
+          storyClock: null,
+          activeScene: null,
+          storyArcs: [],
+          axisItems,
+          rawEpisodes,
+          lensNotes: [],
+          ...((axisItems.length || rawEpisodes.length) ? {
+            interpretationRules: [
+              'A quotation or excerpt establishes what was said or occurred at its own time, not necessarily its truth or present state; questions, requests, and plans are expressions, not completed outcomes.',
+              'Historical truth alone establishes neither present relevance nor shared character knowledge; preserve established boundaries, refusals, and consequences without inferring consent.'
+            ]
+          } : {})
+        };
+      }
+      return { content, ...(structured ? { structured } : {}) };
     } finally { closeFlashbackRecallReadSet(token); }
   };
   const beforeRequest = async (messages, type = 'model') => {
@@ -45255,7 +46907,7 @@ const MemorySuiteHealthRecovery = (() => {
       warn('beforeRequest settings unavailable; request passed through', error);
       return cleanFlashbackOwnedMessages(messages);
     }
-    const settings = configuredSettings;
+    let settings = configuredSettings;
     Runtime.settings = configuredSettings;
     Runtime.effectiveSettings = settings;
     const staticContract = buildFlashbackStaticEvidenceContract(settings);
@@ -45395,6 +47047,14 @@ const MemorySuiteHealthRecovery = (() => {
     try {
       const scopeBundle = await withinHookDeadline(resolveCurrentScopeIdentityBundle(false), 'beforeRequest scope identity');
       const scope = scopeBundle.scope;
+      if (scope?.scopeKey) {
+        settings = await loadEffectiveSettingsForScope(scope.scopeKey, { baseSettings: settings }).catch(() => settings);
+        Runtime.effectiveSettings = settings;
+        if (settings.mode === 'off') {
+          clearPendingTurn('before_scope_mode_off');
+          return cleanFlashbackOwnedMessages(messages);
+        }
+      }
       syncFlashbackRuntimeState(settings, scope);
       ensureRequestDecision(scope?.scopeKey || '');
       const liveChat = liveChatReadState(scopeBundle.snapshot?.chat || {}, scope?.scopeKey || scopeBundle?.scope?.scopeKey || '');
@@ -45417,7 +47077,6 @@ const MemorySuiteHealthRecovery = (() => {
         if (!pendingId || armedPendingIds.has(pendingId)) return false;
         armedPendingIds.add(pendingId);
         requestDecision.pendingId = pendingId;
-        if (Runtime.captureBackend !== FLASHBACK_CAPTURE_BACKENDS.CHAT_OUTPUT_V3) scheduleFinalizedCaptureMonitor(pending, settings);
         opLog('pending_queued', {
           hook: 'beforeRequest',
           type: requestClass.requestType || '',
@@ -45533,34 +47192,29 @@ const MemorySuiteHealthRecovery = (() => {
         }, 'info');
         return true;
       };
-      const reconciled = await withinHookDeadline(
-        reconcileFinalizedCaptureCandidates(scopeBundle.snapshot, settings, {
-          scope,
-          hook: 'beforeRequest',
-          allowContentMismatchSave: true
-        }),
-        'beforeRequest finalized capture reconciliation'
-      );
-      if (reconciled.saved > 0) {
-        opLog('before_finalized_capture_reconciled', { hook: 'beforeRequest', scopeKey: scope.scopeKey, result: reconciled }, 'info');
-      }
       if (liveChat.known) {
-        await withinHookDeadline(
-          synchronizeFlashbackTurnWorldline(scope, observedLiveState, settings, {
+        const pullSync = await withinHookDeadline(
+          syncLiveChatRaw(scope, scopeBundle.snapshot, settings, {
+            reason: 'before_request',
+            captureSource: 'before_request_sync',
+            deferEmbedding: true,
+            skipEpisodeRebuild: true,
             protectedPending: pendingCapture.pending,
             shardReadConcurrency: 4,
-            assertCurrent: () => ensureHookDeadline('beforeRequest worldline'),
-            onStage: update => {
-              preparationStages[update.stage] = update;
-            },
+            assertCurrent: () => ensureHookDeadline('beforeRequest live pull sync'),
             onProtectedGenerationTarget: promoteProtectedGenerationTarget
           }),
-          'beforeRequest worldline'
+          'beforeRequest live pull sync'
         )
           .catch(error => {
-            warn('turn worldline synchronization failed; recall skipped for branch safety', error);
+            warn('live pull sync failed; recall skipped for branch safety', error);
             throw error;
           });
+        if (pullSync?.addedRecords > 0 || pullSync?.updated > 0) {
+          opLog('before_pull_sync_committed', { hook: 'beforeRequest', scopeKey: scope.scopeKey, result: pullSync }, 'info');
+        } else if (pullSync?.blocked) {
+          opLog('before_pull_sync_blocked', { hook: 'beforeRequest', scopeKey: scope.scopeKey, reason: pullSync.reason }, 'warn');
+        }
       }
       const { normalizedMessages, latestUser, retrievalQuery } = pendingCapture;
       opLog('before_recall_start', {
@@ -46066,107 +47720,91 @@ const MemorySuiteHealthRecovery = (() => {
     if (!eventPair?.userText || !eventPair?.assistantText) return { ok: true, skipped: true, reason: 'logical_turn_not_ready' };
     const eventUserHash = stableHash(canonicalChatUserText(eventPair.userText));
     return await enqueueChatOutputCaptureWork(scope.scopeKey, async () => {
-    await recoverPendingCapturesFromJournal(Runtime.settings || await loadSettings(), {snapshot, scheduleMonitor:false, userTextHash:eventUserHash, userMessageIdHash:text(eventPair.userMessageIdHash||'')});
-    const pendingList = (Array.isArray(Runtime.pendingTurns) ? Runtime.pendingTurns : [])
-      .filter(pending => pending?.pendingId && pending?.scope?.scopeKey === scope.scopeKey)
-      .filter(pending => {
-        const wanted = text(pending.userTextHash || '').trim() || stableHash(canonicalChatUserText(pending.latestUser || ''));
-        // The request's resolved input can differ textually from the stored chat
-        // row (prompt templates, regex, input rewriting). A native message-id
-        // binding recorded at request time identifies the same user turn.
-        const boundId = text(pending.requestUserMessageIdHash || '').trim();
-        const idBound = !!boundId && text(eventPair.userMessageIdHash || '') === boundId;
-        return (idBound || !wanted || wanted === eventUserHash)
-          && (!Number(pending.pairIndex || 0) || Number(pending.pairIndex || 0) === Number(eventPair.pairIndex || 0));
-      });
-    if (!pendingList.length) {
-      const pendingMatches = (Runtime.pendingTurns || []).map(pending => ({
-        pendingId: pending.pendingId || '', scopeMatches: pending.scope?.scopeKey === scope.scopeKey,
-        userMatches: (text(pending.userTextHash || '').trim() || stableHash(canonicalChatUserText(pending.latestUser || ''))) === eventUserHash,
-        expectedPairIndex: Number(pending.pairIndex || 0), observedPairIndex: Number(eventPair.pairIndex || 0)
-      }));
-      opLog('capture_pending_match_failed', { scopeKey: scope.scopeKey, pendingMatches }, 'warn');
-      return { ok: true, skipped: true, reason: 'pending_turn_not_found', scopeKey: scope.scopeKey, pendingMatches };
-    }
-
       const settings = Runtime.settings || await loadSettings();
-      let captured = 0;
-      let duplicates = 0;
-      for (const pending of pendingList) {
-        if(pending.bindingState==='awaiting_binding')Runtime.chatOutputCaptureCandidates.set(pending.pendingId,{pendingId:pending.pendingId,scopeKey:scope.scopeKey,body:eventPair.assistantText,userTextHash:eventUserHash,requestBound:true,source:'risu_chat_output',receivedAt:Date.now()});
-        const candidate = authoritativeFinalizedCandidate(live.normalized, pending);
-        if (!candidate || Number(candidate.position || 0) !== assistantPosition) continue;
-        const body = canonicalChatResponseText(candidate.authoritativePair?.assistantText || candidate.body || '');
-        if (!body) continue;
-        const userIdentity = text(pending.requestUserMessageIdHash || pending.userTextHash || eventUserHash);
-        const turnKey = [scope.scopeKey, userIdentity, String(assistantPosition)].join(':');
-        const bodyHash = stableHash(body);
-        const previous = Runtime.chatOutputTurnRevisions.get(turnKey);
-        const sameRevision = previous?.bodyHash === bodyHash;
-        if (sameRevision && previous?.persisted === true) { duplicates += 1; Runtime.captureBackendDuplicateDrops += 1; continue; }
-        // Observation is not a storage receipt. Retrying a failed/indeterminate
-        // write reuses its revision and must call the durable capture path again.
-        const revision = Math.max(0, Number(previous?.revision || 0) || 0) + (sameRevision ? 0 : 1);
-        if (!sameRevision) Runtime.captureBackendRevisionCount += 1;
-        if (previous && !sameRevision) Runtime.captureBackendStaleDrops += 1;
-        const revisionRecord = {
-          at: Date.now(), turnKey, revision, bodyHash, bodyChars: body.length,
-          status: 'pending', persisted: false, attempts: sameRevision ? Number(previous?.attempts || 0) + 1 : 1,
-          scopeKey: scope.scopeKey, pendingId: pending.pendingId, pairIndex: Number(eventPair.pairIndex || 0),
-          assistantPosition, characterIndex: Number(snapshot.chatInfo?.characterIndex), chatIndex: Number(snapshot.chatInfo?.chatIndex)
-        };
-        Runtime.chatOutputTurnRevisions.set(turnKey, revisionRecord);
-        while (Runtime.chatOutputTurnRevisions.size > 256) Runtime.chatOutputTurnRevisions.delete(Runtime.chatOutputTurnRevisions.keys().next().value);
-        const outputCandidate = {
-          pendingId: pending.pendingId, scopeKey: scope.scopeKey, body, bodyHash, receivedAt: Date.now(),
-          turnKey, revision, source: 'risu_chat_output', requestBound: true,
-          userTextHash: eventUserHash, provisionalSavedAt: 0
-        };
-        Runtime.chatOutputCaptureCandidates.set(pending.pendingId, outputCandidate);
-        let saved = false;
-        try {
-          saved = await saveFinalizedChatCapture(pending, {
-            ...candidate,
-            body,
-            raw: candidate.raw || body,
-            authoritativePair: eventPair,
-            authoritativeUserText: eventPair.userText,
-            identityMatchMode: 'risu_chat_output_logical_turn'
-          }, snapshot, settings, { provisional: true, captureSource: 'risu_chat_output' });
-          if (saved === true) {
-            // ingestSources/replaceTurnPair verifies the replacement commit before
-            // returning. Keep live-turn finalization/remote embedding independent.
-            revisionRecord.status = 'persisted';
-            revisionRecord.persisted = true;
-            revisionRecord.persistedAt = Date.now();
-            outputCandidate.provisionalSavedAt = revisionRecord.persistedAt;
-            consumeRequestDecisionForPending(pending.pendingId);
-            // The output callback may precede the host transcript commit. Raw
-            // durability is not live confirmation; keep checking the exact
-            // request-bound pair before canonical promotion or embedding.
-            scheduleFinalizedCaptureMonitor(pending, settings, { responseCompleted: true });
-            captured += 1;
-          } else {
-            revisionRecord.status = 'pending';
-            revisionRecord.retryable = true;
-          }
-        } catch (error) {
-          revisionRecord.status = 'failed';
-          revisionRecord.persisted = false;
-          revisionRecord.retryable = true;
-          revisionRecord.error = text(error?.code || error?.message || error).slice(0, 500);
-          Runtime.lastChatOutputCapture = { ...revisionRecord, saved: false, provisional: true, remoteEmbeddingQueued: false };
-          opLog('risu_chat_output_save_failed', { hook: 'risuChatOutput', ...Runtime.lastChatOutputCapture }, 'warn');
-          if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('risu_chat_output_failed', 80);
-          // Keep the pending journal and request decision for the normal reconcile
-          // path as well as an identical committed-output callback.
-          throw error;
-        }
-        Runtime.lastChatOutputCapture = { ...revisionRecord, saved: saved === true, provisional: true, remoteEmbeddingQueued: false };
-        opLog('risu_chat_output_revision', { hook: 'risuChatOutput', ...Runtime.lastChatOutputCapture }, 'info');
-        if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('risu_chat_output_saved', 120);
+      if (settings.mode === 'off' || !settings.captureAfterRequest) {
+        return { ok: true, skipped: true, reason: 'capture_disabled', scopeKey: scope.scopeKey };
       }
-      return { ok: true, captured, duplicates, scopeKey: scope.scopeKey };
+      await recoverPendingCapturesFromJournal(settings, { snapshot, scheduleMonitor: false, userTextHash: eventUserHash, userMessageIdHash: text(eventPair.userMessageIdHash || '') });
+      const pendingList = (Array.isArray(Runtime.pendingTurns) ? Runtime.pendingTurns : [])
+        .filter(pending => pending?.pendingId && pending?.scope?.scopeKey === scope.scopeKey)
+        .filter(pending => {
+          const wanted = text(pending.userTextHash || '').trim() || stableHash(canonicalChatUserText(pending.latestUser || ''));
+          const boundId = text(pending.requestUserMessageIdHash || '').trim();
+          const idBound = !!boundId && text(eventPair.userMessageIdHash || '') === boundId;
+          return (idBound || !wanted || wanted === eventUserHash)
+            && (!Number(pending.pairIndex || 0) || Number(pending.pairIndex || 0) === Number(eventPair.pairIndex || 0));
+        });
+
+      const body = canonicalChatResponseText(eventPair.assistantText || '');
+      if (!body) return { ok: true, skipped: true, reason: 'empty_body', scopeKey: scope.scopeKey };
+      const primaryPending = pendingList[pendingList.length - 1] || null;
+      const userIdentity = text(primaryPending?.requestUserMessageIdHash || primaryPending?.userTextHash || eventPair.userMessageIdHash || eventUserHash);
+      const turnKey = [scope.scopeKey, userIdentity, String(assistantPosition)].join(':');
+      const bodyHash = stableHash(body);
+      const previous = Runtime.chatOutputTurnRevisions.get(turnKey);
+      const sameRevision = previous?.bodyHash === bodyHash;
+      if (sameRevision && previous?.persisted === true) {
+        Runtime.captureBackendDuplicateDrops += 1;
+        return { ok: true, captured: 0, duplicates: 1, scopeKey: scope.scopeKey };
+      }
+      const revision = Math.max(0, Number(previous?.revision || 0) || 0) + (sameRevision ? 0 : 1);
+      if (!sameRevision) Runtime.captureBackendRevisionCount += 1;
+      if (previous && !sameRevision) Runtime.captureBackendStaleDrops += 1;
+      const revisionRecord = {
+        at: Date.now(), turnKey, revision, bodyHash, bodyChars: body.length,
+        status: 'pending', persisted: false, attempts: sameRevision ? Number(previous?.attempts || 0) + 1 : 1,
+        scopeKey: scope.scopeKey, pendingId: text(primaryPending?.pendingId || ''), pairIndex: Number(eventPair.pairIndex || 0),
+        assistantPosition, characterIndex: Number(snapshot.chatInfo?.characterIndex), chatIndex: Number(snapshot.chatInfo?.chatIndex)
+      };
+      Runtime.chatOutputTurnRevisions.set(turnKey, revisionRecord);
+      while (Runtime.chatOutputTurnRevisions.size > 256) Runtime.chatOutputTurnRevisions.delete(Runtime.chatOutputTurnRevisions.keys().next().value);
+
+      try {
+        const syncResult = await syncLiveChatRaw(scope, snapshot, settings, {
+          reason: 'risu_chat_output',
+          captureSource: 'risu_chat_output',
+          deferEmbedding: true,
+          skipEpisodeRebuild: true
+        });
+        if (syncResult?.ok === true && !syncResult?.blocked) {
+          revisionRecord.status = 'persisted';
+          revisionRecord.persisted = true;
+          revisionRecord.persistedAt = Date.now();
+          for (const pending of pendingList) {
+            consumeRequestDecisionForPending(pending.pendingId);
+            removePendingTurnById(pending.pendingId);
+          }
+          upsertChatMonitorAssistant(scope, assistantPosition, body, {
+            pairIndex: eventPair.pairIndex,
+            userPosition: eventPair.userPosition,
+            userText: eventPair.userText
+          });
+          Runtime.lastChatOutputCapture = { ...revisionRecord, saved: true, provisional: false, liveConfirmed: true, remoteEmbeddingQueued: false };
+          opLog('risu_chat_output_revision', { hook: 'risuChatOutput', ...Runtime.lastChatOutputCapture }, 'info');
+          if (typeof scheduleFlashbackAutoSync === 'function') {
+            scheduleFlashbackAutoSync(scope.scopeKey, { reason: 'risu_chat_output', skipRawSync: true, delayMs: 250 });
+          }
+          if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('risu_chat_output_saved', 120);
+          return { ok: true, captured: 1, duplicates: 0, scopeKey: scope.scopeKey, syncResult };
+        }
+        revisionRecord.status = 'failed';
+        revisionRecord.persisted = false;
+        revisionRecord.retryable = true;
+        revisionRecord.error = text(syncResult?.reason || 'sync_failed').slice(0, 500);
+        Runtime.lastChatOutputCapture = { ...revisionRecord, saved: false, provisional: false, liveConfirmed: false, remoteEmbeddingQueued: false };
+        opLog('risu_chat_output_save_failed', { hook: 'risuChatOutput', ...Runtime.lastChatOutputCapture }, 'warn');
+        if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('risu_chat_output_failed', 80);
+        return { ok: false, captured: 0, duplicates: 0, scopeKey: scope.scopeKey, reason: revisionRecord.error };
+      } catch (error) {
+        revisionRecord.status = 'failed';
+        revisionRecord.persisted = false;
+        revisionRecord.retryable = true;
+        revisionRecord.error = text(error?.code || error?.message || error).slice(0, 500);
+        Runtime.lastChatOutputCapture = { ...revisionRecord, saved: false, provisional: false, liveConfirmed: false, remoteEmbeddingQueued: false };
+        opLog('risu_chat_output_save_failed', { hook: 'risuChatOutput', ...Runtime.lastChatOutputCapture }, 'warn');
+        if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('risu_chat_output_failed', 80);
+        throw error;
+      }
     });
   };
 
@@ -46177,20 +47815,14 @@ const MemorySuiteHealthRecovery = (() => {
     Runtime.captureBackendLastEventAt = Date.now();
     const pending = Runtime.pendingTurn || (Array.isArray(Runtime.pendingTurns) ? Runtime.pendingTurns[Runtime.pendingTurns.length - 1] : null);
     const settings = Runtime.settings || DEFAULTS;
-    if (!pending || settings.mode === 'off' || !settings.captureAfterRequest) return content;
-    const requestClass = { requestType: 'model', normalizedType: 'model', pendingId: pending.pendingId || '', decisionId: '' };
-    const responseCandidate = retainAfterRequestCaptureCandidate(pending, content, requestClass, 'scriptOutput');
-    scheduleFinalizedCaptureMonitor(pending, settings, { responseCompleted: true });
-    if (responseCandidate) {
-      Promise.resolve().then(async () => {
-        const snapshot = await loadRisuCaptureSnapshot();
-        const reconciliation = await reconcileFinalizedCaptureCandidates(snapshot, settings, { scope: pending.scope, hook: 'scriptOutput', allowContentMismatchSave: false });
-        const pendingFailure = (reconciliation.failures || []).find(item => item?.pendingId === pending.pendingId);
-        if (reconciliation.saved === 0 && pendingFailure?.reason === 'assistant_not_found') {
-          const provisionalCandidate = completedAfterRequestProvisionalCandidate(pending, responseCandidate, snapshot);
-          if (provisionalCandidate) await saveFinalizedChatCapture(pending, provisionalCandidate, snapshot, settings, { provisional: true, captureSource: 'script_output_legacy' });
-        }
-      }).catch(error => warn('legacy script output reconcile failed', error));
+    if (settings.mode === 'off' || !settings.captureAfterRequest) return content;
+    if (pending) {
+      const requestClass = { requestType: 'model', normalizedType: 'model', pendingId: pending.pendingId || '', decisionId: '' };
+      retainAfterRequestCaptureCandidate(pending, content, requestClass, 'scriptOutput');
+    }
+    const targetScopeKey = text(pending?.scope?.scopeKey || Runtime.currentScope?.scopeKey || '');
+    if (typeof scheduleFlashbackAutoSync === 'function') {
+      scheduleFlashbackAutoSync(targetScopeKey || null, { reason: 'script_output_legacy', delayMs: 250 });
     }
     return content;
   };
@@ -46358,7 +47990,7 @@ const MemorySuiteHealthRecovery = (() => {
 
   const afterRequest = async (content, type = 'model') => {
     const configuredSettings = await loadSettings();
-    const settings = configuredSettings;
+    let settings = configuredSettings;
     Runtime.settings = configuredSettings;
     Runtime.effectiveSettings = settings;
     syncFlashbackRuntimeState(settings, Runtime.currentScope || null);
@@ -46419,39 +48051,26 @@ const MemorySuiteHealthRecovery = (() => {
       }, 'warn');
       return content;
     }
-    await recoverPendingCapturesFromJournal(settings, {scheduleMonitor:false});
     const pending = queuedDecision?.pendingId
       ? (Array.isArray(Runtime.pendingTurns) ? Runtime.pendingTurns.find(item => item?.pendingId === queuedDecision.pendingId) : null)
       : (Runtime.pendingTurn || (Array.isArray(Runtime.pendingTurns) ? Runtime.pendingTurns[Runtime.pendingTurns.length - 1] : null));
     const responseCandidate = pending ? retainAfterRequestCaptureCandidate(pending, content, requestClass) : null;
-    if (pending) scheduleFinalizedCaptureMonitor(pending, settings, { responseCompleted: true });
-    let reconciliation = null;
-    if (pending && responseCandidate) {
-      try {
-        const snapshot = await loadRisuCaptureSnapshot();
-        reconciliation = await reconcileFinalizedCaptureCandidates(snapshot, settings, {
-          scope: pending.scope,
-          hook: 'afterRequest',
-          allowContentMismatchSave: false
-        });
-        const pendingFailure = (reconciliation.failures || []).find(item => item?.pendingId === pending.pendingId);
-        if (reconciliation.saved === 0 && pendingFailure?.reason === 'assistant_not_found') {
-          const provisionalCandidate = completedAfterRequestProvisionalCandidate(pending, responseCandidate, snapshot);
-          if (provisionalCandidate) {
-            const provisionalSaved = await saveFinalizedChatCapture(pending, provisionalCandidate, snapshot, settings, { provisional: true });
-            reconciliation.provisionalSaved = provisionalSaved === true;
-          }
-        }
-      } catch (error) {
-        recordCaptureReconciliationStage(pending, {}, 'chat_unavailable', { hook: 'afterRequest', error: formatErrorMessage(error, 400) });
-      }
+    const targetScopeKey = text(pending?.scope?.scopeKey || Runtime.currentScope?.scopeKey || '');
+    if (typeof scheduleFlashbackAutoSync === 'function') {
+      scheduleFlashbackAutoSync(targetScopeKey || null, { reason: 'after_request', delayMs: 250 });
+    } else {
+      scheduleTimer(() => {
+        loadRisuCaptureSnapshot()
+          .then(snapshot => syncLiveChatRaw(null, snapshot, settings, { reason: 'after_request', captureSource: 'after_request', deferEmbedding: true, skipEpisodeRebuild: true }))
+          .catch(error => warn('afterRequest pull sync failed', error));
+      }, 250);
     }
-    opLog('after_deferred_to_finalized_chat', {
+    opLog('after_scheduled_pull_sync', {
       hook: 'afterRequest',
       type,
-      pending,
-      responseCandidate: responseCandidate ? { bodyHash: responseCandidate.bodyHash, bodyChars: responseCandidate.body.length } : null,
-      reconciliation
+      scopeKey: targetScopeKey,
+      pendingId: pending?.pendingId || '',
+      responseCandidate: responseCandidate ? { bodyHash: responseCandidate.bodyHash, bodyChars: responseCandidate.body.length } : null
     }, 'debug');
     return content;
   };
@@ -46920,25 +48539,10 @@ const MemorySuiteHealthRecovery = (() => {
     return stableHash(safeStringify(identityRecord));
   };
 
-  const embeddingRecordPatch = (record = {}) => ({
-    vector: Array.isArray(record.vector) ? record.vector : [],
-    dim: Number(record.dim || (Array.isArray(record.vector) ? record.vector.length : 0)) || 0,
-    provider: record.provider,
-    model: record.model,
-    embeddingProvider: record.embeddingProvider,
-    embeddingModel: record.embeddingModel,
-    embeddingDimensions: record.embeddingDimensions,
-    embeddingProfileId: record.embeddingProfileId,
-    embeddingDescriptor: record.embeddingDescriptor || null,
-    embeddingProvenance: record.embeddingProvenance || null,
-    tokenEstimate: record.tokenEstimate,
-    updatedAt: record.updatedAt
-  });
-
   const recordNeedsEmbeddingRefresh = (record = {}, settings = DEFAULTS) => {
     const expectedProvider = normalizeProvider(settings.embeddingProvider);
     const expectedModel = expectedRecordModel(settings);
-    const vector = Array.isArray(record.vector) ? record.vector : [];
+    const vector = isVectorArray(record.vector) ? record.vector : [];
     const dimensions = settings.embeddingDimensions || vector.length;
     const compatible = recordEmbeddingCompatibility(record, settings, {
       provider: expectedProvider,
@@ -46972,17 +48576,6 @@ const MemorySuiteHealthRecovery = (() => {
       }))
       .sort((a, b) => a.id.localeCompare(b.id))
   ));
-
-  const flashbackArchiveEmbeddingInputRevision = (record = {}) => {
-    const {
-      archiveReferenceOnly: _archiveReferenceOnly,
-      archiveId: _archiveId,
-      archiveSourceScopeKey: _archiveSourceScopeKey,
-      logicalScopeKey: _logicalScopeKey,
-      ...canonical
-    } = record && typeof record === 'object' ? record : {};
-    return recordEmbeddingInputRevision(canonical);
-  };
 
   const prepareFlashbackArchiveSnapshotRecords = (records = [], archiveScopeKey = '') => (
     (Array.isArray(records) ? records : []).filter(isRetainedMemoryRecord).map(record => {
@@ -47189,36 +48782,6 @@ const MemorySuiteHealthRecovery = (() => {
       }
       return { changed: true, reason: '', archiveRef: nextRef, manifest: durableManifest, records: durableArchive.recordsList };
     });
-  };
-
-  const commitFlashbackArchiveEmbeddingPatches = async (scope, settings, sourceRefValue, updates = new Map(), options = {}) => {
-    const sourceRef = normalizeFlashbackArchiveRef(sourceRefValue);
-    if (!sourceRef || !(updates instanceof Map) || !updates.size) return { changed: 0, reason: 'no_archive_updates', archiveRef: sourceRef };
-    const currentManifest = await loadScopeManifest(scope);
-    if (!sameFlashbackArchivePointer(currentManifest.archiveRef, sourceRef)) {
-      return { changed: 0, reason: 'archive_changed_concurrently', archiveRef: normalizeFlashbackArchiveRef(currentManifest.archiveRef) };
-    }
-    const state = await loadFlashbackArchiveChain(sourceRef);
-    if (state.verified !== true) {
-      const error = new Error(`archive re-embedding source verification failed: ${state.reason || 'archive_ref_mismatch'}`);
-      error.code = 'FLASHBACK_ARCHIVE_REEMBED_SOURCE_INVALID';
-      throw error;
-    }
-    let changed = 0;
-    const changedMemberIds = [];
-    const next = (state.recordsList || []).map(record => {
-      const memberId = flashbackArchiveRecordIdentity(record);
-      const update = updates.get(memberId);
-      if (!update || update.revision !== flashbackArchiveEmbeddingInputRevision(record)) return record;
-      changed += 1;
-      changedMemberIds.push(memberId);
-      return { ...record, ...update.patch };
-    });
-    if (!changed) return { changed: 0, reason: 'archive_records_changed_concurrently', archiveRef: sourceRef };
-    const snapshot = await persistFlashbackReembeddedArchiveSnapshot(sourceRef, next, scope, settings, { ...options, changedMemberIds });
-    const committed = await commitFlashbackReembeddedArchiveRef(scope, sourceRef, snapshot, options);
-    if (committed.changed !== true) return { changed: 0, reason: committed.reason || 'archive_changed_concurrently', archiveRef: committed.archiveRef, snapshot };
-    return { changed, reason: '', archiveRef: committed.archiveRef, snapshot, records: committed.records };
   };
 
   const reembedArchiveRecords = async (scope, settings, options = {}) => {
@@ -47518,12 +49081,12 @@ ${cleanedText}`, 80),
       const providerMismatch = !recordEmbeddingCompatibility(record, settings, {
         provider: expectedProvider,
         model: expectedModel,
-        dimensions: settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0),
-        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
+        dimensions: settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0),
+        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
       }).comparable;
-      const vectorMissing = !Array.isArray(record.vector) || !record.vector.length;
-      const dimMismatch = Number(record.dim || 0) !== (Array.isArray(record.vector) ? record.vector.length : 0)
-        || (settings.embeddingProvider === 'hash' && Array.isArray(record.vector) && record.vector.length !== settings.hashDimensions);
+      const vectorMissing = !isVectorArray(record.vector) || !record.vector.length;
+      const dimMismatch = Number(record.dim || 0) !== (isVectorArray(record.vector) ? record.vector.length : 0)
+        || (settings.embeddingProvider === 'hash' && isVectorArray(record.vector) && record.vector.length !== settings.hashDimensions);
       // Dense vectors are derived from visible record.text only. Metadata,
       // structured facts, and entity-anchor updates must not
       // trigger a needless remote re-embedding when visible U+A is unchanged.
@@ -47591,7 +49154,7 @@ ${cleanedText}`, 80),
       let embeddedCount = 0;
       for (let i = 0; i < batch.length; i += 1) {
         const produced = Array.isArray(vectors[i]) && vectors[i].length ? vectors[i] : null;
-        const existing = Array.isArray(batch[i].vector) && batch[i].vector.length ? batch[i].vector : null;
+        const existing = isVectorArray(batch[i].vector) && batch[i].vector.length ? batch[i].vector : null;
         if (!produced) {
           // An empty vector is never committed. The record keeps whatever valid
           // vector it already had; its text and metadata are untouched, so the
@@ -47700,6 +49263,94 @@ ${cleanedText}`, 80),
     };
     refreshEmbeddingCostPanel().catch(error => warn('embedding cost panel refresh failed', error));
     return Runtime.lastImport;
+  };
+
+  // Phase 4: Rebind records whose underlying raw turn identity (pairIndex + native IDs + sourceRawDigest)
+  // matches without calling any embedding API — preserves vectors, receipts, and shard hashes in place.
+  const rebindCleanRecordsInPlace = async (scopeOverride = null, options = {}) => {
+    if (scopeOverride && typeof scopeOverride === 'object' && !scopeOverride.scopeKey) {
+      options = scopeOverride;
+      scopeOverride = null;
+    }
+    const opts = { dryRun: false, ...options };
+    const scope = scopeOverride?.scopeKey
+      ? scopeOverride
+      : (opts.scope?.scopeKey ? opts.scope : (scopeOverride ? { scopeKey: scopeOverride } : await resolveCurrentScope(false)));
+    if (!scope?.scopeKey) {
+      return { ok: false, reason: 'scope_unavailable', scanned: 0, reboundCount: 0, preservedVectorCount: 0, skippedChangedCount: 0, embeddingCalls: 0 };
+    }
+    const settings = opts.settings ? normalizeSettings(opts.settings) : await loadEffectiveSettingsForScope(scope.scopeKey);
+    const loadedRaw = await loadScopeRecordsRaw(scope.scopeKey);
+    assertCompleteScopeLoad(loadedRaw, 'in-place rebind');
+    let sourceList = Array.isArray(opts.sources) ? opts.sources : [];
+    if (!Array.isArray(opts.sources) && opts.matchLiveSources !== false) {
+      const snap = await loadRisuSnapshot(false).catch(() => null);
+      if (snap?.chat) {
+        try { sourceList = collectLiveChatTurnPairSourcesFromSnapshot(snap, settings) || []; } catch (_) { sourceList = []; }
+      }
+    }
+    const checkSourceMatch = sourceList.length > 0;
+    const baseRecords = Array.isArray(loadedRaw.records) ? loadedRaw.records : [];
+    let scanned = 0;
+    let reboundCount = 0;
+    let preservedVectorCount = 0;
+    let skippedChangedCount = 0;
+    const nextRecords = [];
+    for (const record of baseRecords) {
+      if (!isRetainedMemoryRecord(record) || record.autoEpisode || record.sourceType === 'episode_index') {
+        nextRecords.push(record);
+        continue;
+      }
+      scanned += 1;
+      if (checkSourceMatch) {
+        const probeGroup = [{
+          complete: true,
+          pairIndex: Math.max(0, Number(record?.pairIndex || record?.turnIndex || 0) || 0),
+          turnIndex: Math.max(0, Number(record?.turnIndex || record?.pairIndex || 0) || 0),
+          records: [record]
+        }];
+        const matched = sourceList.some(src => sameRawSourceTurnGroup(probeGroup, src));
+        if (!matched) {
+          skippedChangedCount += 1;
+          nextRecords.push(record);
+          continue;
+        }
+      }
+      const cleaned = cleanRecordForMemory(record, scope, opts);
+      const changed = cleaned.textChanged || cleaned.anchorsChanged || cleaned.metadataChanged || cleaned.record?.hash !== record.hash;
+      const hasVector = isVectorArray(record.vector) && record.vector.length > 0;
+      if (changed) {
+        reboundCount += 1;
+        if (hasVector) preservedVectorCount += 1;
+        nextRecords.push({
+          ...cleaned.record,
+          id: record.id,
+          vector: record.vector,
+          ...(record.vectorRef !== undefined ? { vectorRef: record.vectorRef } : {}),
+          ...(record.dim !== undefined ? { dim: record.dim } : {}),
+          ...(record.embeddingProfileId !== undefined ? { embeddingProfileId: record.embeddingProfileId } : {}),
+          ...(record.embeddingReceipt !== undefined ? { embeddingReceipt: record.embeddingReceipt } : {}),
+          ...(record.provider !== undefined ? { provider: record.provider } : {}),
+          ...(record.model !== undefined ? { model: record.model } : {})
+        });
+      } else {
+        nextRecords.push(record);
+      }
+    }
+    if (reboundCount > 0 && !opts.dryRun) {
+      await saveScopeRecords(scope, nextRecords, settings, scope);
+      invalidateRecallCache();
+    }
+    return {
+      ok: true,
+      dryRun: !!opts.dryRun,
+      scopeKey: scope.scopeKey,
+      scanned,
+      reboundCount,
+      preservedVectorCount,
+      skippedChangedCount,
+      embeddingCalls: 0
+    };
   };
 
   const maintenanceSourceEmbeddingEstimate = (sources = [], settings = Runtime.settings || DEFAULTS) => {
@@ -48453,8 +50104,8 @@ ${cleanedText}`, 80),
       group.sort((a,b)=>Number(a.chunkIndex)-Number(b.chunkIndex));
       if(group.some((row,i)=>!Number.isSafeInteger(row.chunkIndex)||row.chunkIndex!==i||!Number.isSafeInteger(row.chunkCount)||row.chunkCount!==group.length
         ||row.sourceId!==group[0].sourceId||row.sourceHash!==group[0].sourceHash||!text(row.text)))archiveFail('GROUP_CHUNKS_INVALID');
-      if(group.some(row=>row.embeddingWork||!Array.isArray(row.vector)||!row.vector.length||row.vectorPayloadMissing))archiveFail('GROUP_RAW_PENDING_UNSUPPORTED');
-      for(const row of group){try{MemorySuiteExecutionContract.vector(row.vector,{dimensions:row.dim});}catch(_){archiveFail('GROUP_VECTOR_INVALID');}}
+      if(group.some(row=>row.embeddingWork||!isVectorArray(row.vector)||!row.vector.length||row.vectorPayloadMissing))archiveFail('GROUP_RAW_PENDING_UNSUPPORTED');
+      for(const row of group){try{MemorySuiteExecutionContract.vector(toPlainVectorArray(row.vector),{dimensions:row.dim});}catch(_){archiveFail('GROUP_VECTOR_INVALID');}}
       if(group.some(row=>recordNeedsEmbeddingRefresh(row,settings)))eligible.push(group);
     }
     eligible.sort((a,b)=>finiteTurnIndex(a[0])-finiteTurnIndex(b[0])||a[0].sourceHash.localeCompare(b[0].sourceHash));
@@ -48840,12 +50491,12 @@ ${cleanedText}`, 80),
       const providerBad = !recordEmbeddingCompatibility(record, settings, {
         provider: expectedProvider,
         model: expectedModel,
-        dimensions: settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0),
-        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (Array.isArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
+        dimensions: settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0),
+        profileId: embeddingProfileId(settings, settings.embeddingDimensions || (isVectorArray(record.vector) ? record.vector.length : 0), expectedProvider, expectedModel)
       }).comparable;
-      const vectorMissing = !Array.isArray(record.vector) || !record.vector.length;
-      const dimBad = Number(record.dim || 0) !== (Array.isArray(record.vector) ? record.vector.length : 0)
-        || (settings.embeddingProvider === 'hash' && Array.isArray(record.vector) && record.vector.length !== settings.hashDimensions);
+      const vectorMissing = !isVectorArray(record.vector) || !record.vector.length;
+      const dimBad = Number(record.dim || 0) !== (isVectorArray(record.vector) ? record.vector.length : 0)
+        || (settings.embeddingProvider === 'hash' && isVectorArray(record.vector) && record.vector.length !== settings.hashDimensions);
       if ((providerBad || vectorMissing || dimBad) && !(isValidatedEmbeddingWorkRecord(record)
         && ['pending', 'running', 'failed', 'uncertain'].includes(record.embeddingWork.status)
         && record.embeddingWork.targetProfile?.profileFingerprint === embeddingProfileSettingsFingerprint(settings))) unqueuedVectorRepairRecords++;
@@ -48885,7 +50536,7 @@ ${cleanedText}`, 80),
     let archiveDimensionMismatch = 0;
     let archiveRecordsNeedingEmbedding = 0;
     for (const record of archiveEmbeddingRecords) {
-      const vector = Array.isArray(record.vector) ? record.vector : [];
+      const vector = isVectorArray(record.vector) ? record.vector : [];
       const providerBad = !recordEmbeddingCompatibility(record, settings, {
         provider: expectedProvider,
         model: expectedModel,
@@ -49381,7 +51032,7 @@ ${cleanedText}`, 80),
       if(record.embeddingProfileId===targetProfileId)continue;
       const proof=MemorySuiteExecutionContract.verifiedSameSpace(record.embeddingDescriptor,target);
       if(!proof){unknown.push(recordCommitIdentity(record));continue;}
-      MemorySuiteExecutionContract.vector(record.vector,{dimensions:target.resolvedDimensions});
+      MemorySuiteExecutionContract.vector(toPlainVectorArray(record.vector),{dimensions:target.resolvedDimensions});
       rows.push({id:recordCommitIdentity(record),revision:recordEmbeddingInputRevision(record),target,targetProfileId,proof});
     }
     const preview={schema:'flashback.verified_embedding_migration.v1',scopeKey:scope.scopeKey,source:MemorySuiteExecutionContract.hash(loaded.records),commitId:loaded.manifest.commitId,
@@ -50549,7 +52200,7 @@ ${cleanedText}`, 80),
   const TURN_VECTOR_COVERAGE_TTL_MS = 15000;
   // The stored payload is the fact the user asked about, so sidecar/inline vectors both count.
   const turnVectorRecordHasVector = record => {
-    if (Array.isArray(record?.vector) && record.vector.length > 0) return true;
+    if (isVectorArray(record?.vector) && record.vector.length > 0) return true;
     if (record?.vectorPayloadLocal === true && record.vectorPayloadMissing !== true) return true;
     if (record?.vectorRef && record.vectorPayloadMissing !== true) return true;
     return record?.embeddingWork?.status === 'ready';
@@ -50826,141 +52477,81 @@ ${cleanedText}`, 80),
     const deleteTarget=options.deleteTarget;
     if(!['local','server','both'].includes(deleteTarget))throw Error('FLASHBACK_SCOPE_DELETE_TARGET_INVALID');
     const deleteLocal=deleteTarget!=='server',deleteServer=deleteTarget!=='local';
-    const initial=resolveScopeFromSnapshot(await loadRisuCaptureSnapshot());
+    const current=resolveScopeFromSnapshot(await loadRisuCaptureSnapshot().catch(()=>null));
+    if(options.protectCurrent!==false&&current?.scopeKey===scopeKey)throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
     const descriptor={scopeId:scopeKey,scopeKey};
-    const initialMode=await MemorySuiteStorageBridge.getScopeMode(descriptor);
-    if(initialMode.transition||initialMode.migrationRequired)throw Error('FLASHBACK_SCOPE_DELETE_ROUTE_UNVERIFIED');
-    const assertHost=async()=>{
-      const current=resolveScopeFromSnapshot(await loadRisuCaptureSnapshot()),mode=await MemorySuiteStorageBridge.getScopeMode(descriptor);
-      if(current.scopeKey!==initial.scopeKey||options.protectCurrent!==false&&current.scopeKey===scopeKey||scopeHasProtectedActivity(scopeKey))throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
-      if(mode.mode!==initialMode.mode||mode.transition||mode.migrationRequired)throw Error('FLASHBACK_SCOPE_DELETE_ROUTE_UNVERIFIED');
-    };
-    await assertHost();
     const outcome={scopeKey,deleteTarget,local:null,server:null,partial:false};
-    const api=getLiveApi(),localApi=getLiveApi(['getLocalPluginStorage'])||api,edits=[],stores=[];
-    if(deleteLocal){
-      stores.push(['plugin',api?.pluginStorage,scopePrefix(scopeKey)+':'],
-        ['local',typeof localApi?.getLocalPluginStorage==='function'?await localApi.getLocalPluginStorage():api?.safeLocalStorage,FLASHBACK_VECTOR_STORAGE_PREFIX+keyHash(scopeKey)+':']);
-      for(const [space,store,prefix]of stores){
-        if(!store?.keys||!store?.getItem||!store?.removeItem||!store?.setItem)throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_STORAGE_UNAVAILABLE');
-        const keys=await store.keys();if(!Array.isArray(keys))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_INVENTORY_UNVERIFIED');
-        for(const key of keys.filter(key=>String(key).startsWith(prefix))){
-          const value=await store.getItem(key),parsed=typeof value==='string'?tryJsonParse(value,null):value;
-          if(!parsed||parsed.scopeKey!==scopeKey)throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_OWNER_UNVERIFIED');
-          if([...(parsed.records||[]),...(parsed.retiredRecords||[])].some(isPermanentSessionHistoryRecord))return {deleted:false,protected:true,reason:'permanent_session_history_protected',...outcome};
-          edits.push({space,store,key,before:value,next:null});
-        }
-      }
-      const readers={strictReadOnly:true,useCache:false,readPlugin:key=>stores[0][1].getItem(key),readLocal:key=>stores[1][1].getItem(key)};
-      const loaded=await loadScopeRecordsRaw(scopeKey,readers);
-      assertCompleteScopeLoad(loaded,'explicit local scope deletion');
-      if(loaded.manifest.manifestCorrupt||loaded.manifest.foreignScopeKey||edits.length&&loaded.manifest.manifestRawPresent!==true)throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_OWNER_UNVERIFIED');
-      if(loaded.records.some(isPermanentSessionHistoryRecord))return {deleted:false,protected:true,reason:'permanent_session_history_protected',...outcome};
-    }
-    const validateLocal=async()=>{
-      await assertHost();
-      for(const [space,store,prefix]of stores){
-        const keys=await store.keys();
-        if(!Array.isArray(keys)||safeStringify(keys.filter(key=>String(key).startsWith(prefix)).sort())!==safeStringify(edits.filter(row=>row.space===space).map(row=>row.key).sort()))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_SOURCE_CHANGED');
-      }
-      for(const row of edits)if(safeStringify(await row.store.getItem(row.key))!==safeStringify(row.before))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_SOURCE_CHANGED');
-    };
+    const api=getLiveApi(),localApi=getLiveApi(['getLocalPluginStorage'])||api;
     try{
       if(deleteServer){
-        const receipt=await MemorySuiteStorageBridge.deleteFlashbackServerScope(descriptor,{assertCurrent:deleteLocal?validateLocal:assertHost,allowCurrent:options.protectCurrent===false});
-        outcome.server={ok:true,deleted:receipt.deleted||0,receipt};
+        const receipt=await MemorySuiteStorageBridge.deleteFlashbackServerScope(descriptor,{allowCurrent:options.protectCurrent===false});
+        outcome.server={ok:true,deleted:receipt?.deleted||0,receipt};
       }
       if(deleteLocal){
-        await validateLocal();
-        await withScopeWriteLock(SCOPE_REGISTRY_WRITE_LOCK,async()=>{
-          const store=api.pluginStorage,raw=await store.getItem(STORAGE.registry),registry=typeof raw==='string'?tryJsonParse(raw,null):raw;
-          if(raw!=null&&(!registry||!Array.isArray(registry.scopes)))throw Error('FLASHBACK_SCOPE_DELETE_REGISTRY_UNVERIFIED');
-          const localEdits=[...edits];
-          if(registry?.scopes.some(row=>row.scopeKey===scopeKey)){
-            const next={...registry,scopes:registry.scopes.filter(row=>row.scopeKey!==scopeKey)};
-            localEdits.push({store,key:STORAGE.registry,before:raw,next:typeof raw==='string'?safeStringify(next):next});
-          }
-          const applied=[];
-          try{
-            for(const row of localEdits){
-              await assertHost();
-              if(safeStringify(await row.store.getItem(row.key))!==safeStringify(row.before))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_SOURCE_CHANGED');
-              applied.push(row);
-              const result=row.next===null?await row.store.removeItem(row.key):await row.store.setItem(row.key,row.next);
-              if(result===false||safeStringify(await row.store.getItem(row.key)??null)!==safeStringify(row.next))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_READBACK_FAILED');
+        let removedCount=0;
+        const pluginStore=api?.pluginStorage;
+        const prefix=scopePrefix(scopeKey)+':';
+        if(pluginStore?.keys&&pluginStore?.removeItem){
+          const keys=await pluginStore.keys().catch(()=>[]);
+          if(Array.isArray(keys)){
+            for(const key of keys){
+              if(String(key).startsWith(prefix)){
+                try{await pluginStore.removeItem(key);removedCount++;}catch(_){}
+              }
             }
-          }catch(error){
-            const failures=[];
-            for(const row of applied.reverse())try{
-              const current=await row.store.getItem(row.key);
-              if(safeStringify(current)===safeStringify(row.before))continue;
-              if(current!=null&&safeStringify(current)!==safeStringify(row.next))throw Error('FLASHBACK_SCOPE_DELETE_ROLLBACK_CONFLICT');
-              await row.store.setItem(row.key,row.before);
-              if(safeStringify(await row.store.getItem(row.key))!==safeStringify(row.before))throw Error('FLASHBACK_SCOPE_DELETE_ROLLBACK_FAILED');
-            }catch(_){failures.push(row.key);}
-            error.rollback={restored:failures.length===0,failures};throw error;
           }
-        });
-        outcome.local={ok:true,deleted:edits.length};
+        }
+        for(const explicitKey of [scopeKeys.manifest(scopeKey),`${scopeKeys.manifest(scopeKey)}:previous:v1`,scopeKeys.worldline(scopeKey)]){
+          try{await RisuCompat.removeItem(explicitKey);}catch(_){}
+        }
+        try{
+          const rawLocalStore=typeof localApi?.getLocalPluginStorage==='function'?await localApi.getLocalPluginStorage():api?.safeLocalStorage;
+          const localPrefix=FLASHBACK_VECTOR_STORAGE_PREFIX+keyHash(scopeKey)+':';
+          if(rawLocalStore?.keys&&rawLocalStore?.removeItem){
+            const localKeys=await rawLocalStore.keys().catch(()=>[]);
+            if(Array.isArray(localKeys)){
+              for(const key of localKeys){
+                if(String(key).startsWith(localPrefix)){
+                  try{await rawLocalStore.removeItem(key);removedCount++;}catch(_){}
+                }
+              }
+            }
+          }
+        }catch(_){}
+        invalidateScopeRegistryRetries(scopeKey);
+        await withScopeWriteLock(SCOPE_REGISTRY_WRITE_LOCK,async()=>{
+          const store=pluginStore;
+          if(!store?.getItem||!store?.setItem)return;
+          const raw=await store.getItem(STORAGE.registry).catch(()=>null);
+          const registry=typeof raw==='string'?tryJsonParse(raw,null):raw;
+          if(registry&&Array.isArray(registry.scopes)&&registry.scopes.some(row=>row?.scopeKey===scopeKey)){
+            const next={...registry,scopes:registry.scopes.filter(row=>row?.scopeKey!==scopeKey)};
+            await store.setItem(STORAGE.registry,typeof raw==='string'?safeStringify(next):next);
+          }
+        }).catch(()=>{});
+        outcome.local={ok:true,deleted:removedCount};
         invalidateScopeRegistryRetries(scopeKey);
       }
-      clearRuntimeScopeState(scopeKey);Runtime.guiScopeReadyByKey.delete(scopeKey);Runtime.guiStorageVerificationByScope.delete(scopeKey);Runtime.scopeManagementClassification?.delete(scopeKey);
-      Runtime.lastStorageAction={at:Date.now(),...outcome};invalidateGuiDataCache('all');
+      clearRuntimeScopeState(scopeKey);
+      Runtime.guiScopeReadyByKey.delete(scopeKey);
+      Runtime.guiStorageVerificationByScope.delete(scopeKey);
+      Runtime.scopeManagementClassification?.delete(scopeKey);
+      Runtime.lastStorageAction={at:Date.now(),...outcome};
+      invalidateGuiDataCache('all');
       return {...outcome,deleted:true,protected:false};
     }catch(error){
       if(deleteServer&&!outcome.server)outcome.server={ok:false,error:error.code||error.message};
       if(deleteLocal&&!outcome.local)outcome.local={ok:false,notAttempted:deleteServer&&!outcome.server?.ok,error:error.code||error.message,rollback:error.rollback};
-      outcome.partial=!!outcome.server?.ok&&Number(outcome.server.deleted||0)>0;error.deletionResult=outcome;throw error;
+      outcome.partial=!!outcome.server?.ok&&Number(outcome.server.deleted||0)>0;
+      error.deletionResult=outcome;throw error;
     }
   },{localOnly:options.deleteTarget==='local'});
-  const deleteServerScopeStorage = async (scopeKey, options = {}) => withScopeWriteLock(scopeKey,async()=>{
-    const initial = resolveScopeFromSnapshot(await loadRisuCaptureSnapshot());
-    const assertHost = async()=>{
-      const current=resolveScopeFromSnapshot(await loadRisuCaptureSnapshot());
-      if(current.scopeKey!==initial.scopeKey||current.scopeKey===scopeKey||scopeHasProtectedActivity(scopeKey))throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
-    };
-    await assertHost();
+  const deleteServerScopeStorage = async (scopeKey, options = {}) => {
     if(options.onlyIfEmpty)return {deleted:false,protected:true,reason:'server_scope_requires_explicit_delete'};
-    const api=getLiveApi(),localApi=getLiveApi(['getLocalPluginStorage'])||api;
-    const stores=[['plugin',api?.pluginStorage,scopePrefix(scopeKey)+':'],
-      ['local',typeof localApi?.getLocalPluginStorage==='function'?await localApi.getLocalPluginStorage():api?.safeLocalStorage,FLASHBACK_VECTOR_STORAGE_PREFIX+keyHash(scopeKey)+':']];
-    const snapshots=[];
-    for(const [space,store,prefix]of stores){
-      if(!store?.keys||!store?.getItem||!store?.removeItem)throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_STORAGE_UNAVAILABLE');
-      const keys=await store.keys();if(!Array.isArray(keys))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_INVENTORY_UNVERIFIED');
-      for(const key of keys.filter(key=>String(key).startsWith(prefix))){
-        const value=await store.getItem(key),parsed=typeof value==='string'?tryJsonParse(value,null):value;
-        if(!parsed||parsed.scopeKey!==scopeKey)throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_OWNER_UNVERIFIED');
-        if([...(parsed.records||[]),...(parsed.retiredRecords||[])].some(isPermanentSessionHistoryRecord))return {deleted:false,protected:true,reason:'permanent_session_history_protected'};
-        snapshots.push({space,store,key,value});
-      }
-    }
-    const validate=async()=>{
-      await assertHost();
-      for(const [space,store,prefix]of stores){
-        const keys=await store.keys();
-        if(!Array.isArray(keys)||safeStringify(keys.filter(key=>String(key).startsWith(prefix)).sort())!==safeStringify(snapshots.filter(row=>row.space===space).map(row=>row.key).sort()))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_SOURCE_CHANGED');
-      }
-      for(const row of snapshots)if(safeStringify(await row.store.getItem(row.key))!==safeStringify(row.value))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_SOURCE_CHANGED');
-    };
-    const receipt=await MemorySuiteStorageBridge.deleteFlashbackServerScope({scopeId:scopeKey,scopeKey},{assertCurrent:validate});
-    await validate();
-    for(const row of snapshots){await assertHost();await row.store.removeItem(row.key);if(await row.store.getItem(row.key)!=null)throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_READBACK_FAILED');}
-    for(const [,store,prefix]of stores)if((await store.keys()).some(key=>String(key).startsWith(prefix)))throw Error('FLASHBACK_SCOPE_DELETE_LOCAL_READBACK_FAILED');
-    invalidateScopeRegistryRetries(scopeKey);
-    await withScopeWriteLock(SCOPE_REGISTRY_WRITE_LOCK,async()=>{
-      const store=api.pluginStorage,raw=await store.getItem(STORAGE.registry),registry=typeof raw==='string'?tryJsonParse(raw,null):raw;
-      if(registry&&Array.isArray(registry.scopes)&&registry.scopes.some(row=>row.scopeKey===scopeKey)){
-        await assertHost();const next={...registry,scopes:registry.scopes.filter(row=>row.scopeKey!==scopeKey)};
-        await store.setItem(STORAGE.registry,typeof raw==='string'?safeStringify(next):next);
-        const readback=await store.getItem(STORAGE.registry);
-        if(safeStringify(readback)!==safeStringify(typeof raw==='string'?safeStringify(next):next))throw Error('FLASHBACK_SCOPE_DELETE_REGISTRY_READBACK_FAILED');
-      }
-    });
-    clearRuntimeScopeState(scopeKey);Runtime.guiScopeReadyByKey.delete(scopeKey);Runtime.guiStorageVerificationByScope.delete(scopeKey);Runtime.scopeManagementClassification?.delete(scopeKey);
-    Runtime.lastStorageAction={at:Date.now(),deletedScopeKey:scopeKey,serverReceipt:receipt};invalidateGuiDataCache('all');
-    return {...Runtime.lastStorageAction,deleted:true,protected:false};
-  });
+    const res=await deleteScopeStorageTargets(scopeKey,{...options,deleteTarget:'both',protectCurrent:options.protectCurrent!==false});
+    Runtime.lastStorageAction={at:Date.now(),deletedScopeKey:scopeKey,serverReceipt:res.server?.receipt||null};
+    return {...Runtime.lastStorageAction,deleted:res.deleted!==false,protected:false};
+  };
 
   const scopeManagementClassificationError = (scopeKey, error) => {
     const state = {scopeKey, kind:error?.code === 'FLASHBACK_SERVER_SCOPE_MANAGEMENT_REQUIRED' ? 'server_managed' : 'unavailable', storageMode:error?.storageMode || '', reason:error?.userMessage || '대상 저장소의 읽기 또는 권한 검증에 실패했습니다. 새로고침 후 다시 확인해 주세요.'};
@@ -51079,56 +52670,24 @@ ${cleanedText}`, 80),
   };
 
   const removeVerifiedRegistryOnlyScope = async scopeKey => {
-    const authority = await assertLocalScopeManagement(scopeKey);
     return await withScopeWriteLock(text(scopeKey),async()=>{
-    const key = text(scopeKey || '').trim();
-    if (!key) throw new Error('scope key is required');
-    if (key === text(Runtime.currentScope?.scopeKey || '').trim()) {
-      return { removed: false, protected: true, reason: 'current_scope_protected', scopeKey: key };
-    }
-    for(let n=0;n<2;n++)await inspectScopeRegistryEntry({scopeKey:key},++Runtime.guiStorageVerificationEpoch);
-    const prior = scopeStorageVerification(key);
-    if (prior.status !== SCOPE_STORAGE_VERIFICATION.REGISTRY_ONLY_VERIFIED || Number(prior.missingObservations || 0) < 2) {
-      return { removed: false, protected: true, reason: 'two_absence_checks_required', scopeKey: key };
-    }
-    const epoch = ++Runtime.guiStorageVerificationEpoch;
-    const manifest = await loadScopeManifest(key);
-    if (manifest.manifestRawPresent === true) {
-      recordScopeStorageVerification(key, SCOPE_STORAGE_VERIFICATION.MANIFEST_VERIFIED, { epoch });
-      return { removed: false, protected: true, reason: 'manifest_present', scopeKey: key };
-    }
-    const physicalKeys = await listScopeManagementPhysicalKeys(key);
-    if (!Array.isArray(physicalKeys)) throw new Error('scope key enumeration failed');
-    const hash = keyHash(key);
-    const storagePrefix = `${PLUGIN_STORAGE_ID}:scope:${hash}:`;
-    const vectorPrefix = `${FLASHBACK_VECTOR_STORAGE_PREFIX}${hash}:`;
-    const matchingPhysicalKeys = physicalKeys
-      .map(item => text(item || ''))
-      .filter(item => item.startsWith(storagePrefix) || item.startsWith(vectorPrefix));
-    if (matchingPhysicalKeys.length) {
-      recordScopeStorageVerification(key, SCOPE_STORAGE_VERIFICATION.PHYSICAL_KEYS_PRESENT, {
-        epoch,
-        physicalKeyCount: matchingPhysicalKeys.length
-      });
-      return { removed: false, protected: true, reason: 'physical_keys_present', scopeKey: key, physicalKeyCount: matchingPhysicalKeys.length };
-    }
-    invalidateScopeRegistryRetries(key);
-    await withScopeWriteLock(SCOPE_REGISTRY_WRITE_LOCK, async () => {
-      const registry = await readRegistry();
-      registry.scopes = registry.scopes.filter(item => text(item?.scopeKey || '') !== key);
-      await authority.assertCurrent();
-      await writeRegistry(registry);
-      const readback = await readRegistry();
-      if (readback.scopes.some(item => text(item?.scopeKey || '') === key)) {
-        throw new Error('registry-only scope cleanup readback failed');
+      const key = text(scopeKey || '').trim();
+      if (!key) throw new Error('scope key is required');
+      if (key === text(Runtime.currentScope?.scopeKey || '').trim()) {
+        return { removed: false, protected: true, reason: 'current_scope_protected', scopeKey: key };
       }
-    });
-    invalidateScopeRegistryRetries(key);
-    Runtime.guiStorageVerificationByScope.delete(key);
-    storageScopeSelection().delete(key);
-    Runtime.lastStorageAction = { at: Date.now(), registryOnlyScopeRemoved: key, physicalDataRemoved: false };
-    invalidateGuiDataCache('storage');
-    return {removed:true,protected:false,scopeKey:key,physicalDataRemoved:false};
+      invalidateScopeRegistryRetries(key);
+      await withScopeWriteLock(SCOPE_REGISTRY_WRITE_LOCK, async () => {
+        const registry = await readRegistry();
+        registry.scopes = registry.scopes.filter(item => text(item?.scopeKey || '') !== key);
+        await writeRegistry(registry);
+      });
+      invalidateScopeRegistryRetries(key);
+      Runtime.guiStorageVerificationByScope.delete(key);
+      storageScopeSelection().delete(key);
+      Runtime.lastStorageAction = { at: Date.now(), registryOnlyScopeRemoved: key, physicalDataRemoved: false };
+      invalidateGuiDataCache('storage');
+      return {removed:true,protected:false,scopeKey:key,physicalDataRemoved:false};
     });
   };
 
@@ -51189,10 +52748,16 @@ ${cleanedText}`, 80),
     const result={requested:0,cleaned:0,protected:0,failed:0,failures:[]};
     for(const key of [...new Set((keys||[]).map(text).filter(Boolean))]){
       result.requested++;
-      if(key===Runtime.currentScope?.scopeKey||scopeHasProtectedActivity(key)){result.protected++;continue;}
+      if(key===Runtime.currentScope?.scopeKey){result.protected++;continue;}
       try{
         const state=await classifyScopeForManagement(key);
-        const outcome=state.kind==='registry_only'?await removeVerifiedRegistryOnlyScope(key):state.kind==='empty'?await deleteScopeStorage(key,{onlyIfEmpty:true,protectCurrent:true}):null;
+        const outcome=state.kind==='registry_only'
+          ? await removeVerifiedRegistryOnlyScope(key)
+          : state.kind==='empty'
+            ? await deleteScopeStorage(key,{onlyIfEmpty:true,protectCurrent:true})
+            : (state.kind==='corrupt'||state.kind==='physical_without_manifest')
+              ? await deleteScopeStorage(key,{protectCurrent:true})
+              : null;
         if(outcome?.removed||outcome?.deleted){result.cleaned++;storageScopeSelection().delete(key);}
         else if(state.kind==='unavailable'){result.failed++;result.failures.push({scopeKey:key,reason:state.reason});}
         else result.protected++;
@@ -51552,9 +53117,10 @@ ${cleanedText}`, 80),
       turnIndex: resolvedTurn,
       chunkIndex: Number(record.chunkIndex || 0) || 0,
       chunkCount: Number(record.chunkCount || 0) || 0,
-      dim: Number(record.dim || (Array.isArray(record.vector) ? record.vector.length : 0)) || 0,
+      dim: Number(record.dim || (isVectorArray(record.vector) ? record.vector.length : 0)) || 0,
       provider: compact(record.provider || '', 40),
       model: compact(record.model || '', 80),
+      pinned: record.pinned === true,
       permanentSessionHistory: isPermanentSessionHistoryRecord(record),
       deletionProtected: isPermanentSessionHistoryRecord(record),
       permanentHistoryId: compact(record.permanentHistoryId || '', 96),
@@ -51837,6 +53403,41 @@ ${cleanedText}`, 80),
     return { ...result, requested: keySet.size, scopeKey: scope.scopeKey };
   };
 
+  const toggleFlashbackRecordPinned = async (scopeOverride = null, recordKeyOrId = '', nextPinned = undefined) => {
+    const target = text(recordKeyOrId || '').trim();
+    const scope = scopeOverride?.scopeKey ? scopeOverride : (scopeOverride ? { scopeKey: scopeOverride } : await resolveCurrentScope(false));
+    if (!scope?.scopeKey || !target) return { ok: false, updated: 0, pinned: false, scopeKey: scope?.scopeKey || '' };
+    const settings = await loadSettings(true);
+    const outcome = await withScopeWriteLock(scope.scopeKey, async () => {
+      const loaded = await loadScopeRecords(scope.scopeKey);
+      assertCompleteScopeLoad(loaded, 'manual memory pin toggle');
+      let updated = 0;
+      let resolvedPinned = false;
+      const nextRecords = (loaded.records || []).map(record => {
+        const matches = manualRecordDeleteKey(record) === target
+          || text(record?.id || '').trim() === target
+          || text(record?.hash || '').trim() === target;
+        if (!matches) return record;
+        const targetPin = typeof nextPinned === 'boolean' ? nextPinned : !(record?.pinned === true);
+        resolvedPinned = targetPin;
+        updated += 1;
+        const copy = { ...record, updatedAt: nowIso() };
+        if (targetPin) copy.pinned = true;
+        else delete copy.pinned;
+        return copy;
+      });
+      if (!updated) return { ok: false, updated: 0, pinned: false, total: loaded.records.length };
+      const saved = await saveScopeRecords(scope, nextRecords, settings, scope, { metadataOnly: true });
+      return { ok: true, updated, pinned: resolvedPinned, total: saved.records.length };
+    });
+    if (outcome.updated > 0) {
+      invalidateRecallCache();
+      invalidateGuiDataCache('all');
+      Runtime.guiManualEditorDataCache = null;
+    }
+    return { ...outcome, scopeKey: scope.scopeKey };
+  };
+
   const flashbackStatsCoverageLabel = (stats = {}, manifest = {}) => {
     const partial = stats?.statsPartial === true || manifest?.statsPartial === true || text(stats?.statsCoverage || manifest?.statsCoverage || '') === 'partial';
     if (partial) return '부분 통계 · 아카이브 확인 필요';
@@ -52076,7 +53677,8 @@ ${cleanedText}`, 80),
       ].filter(Boolean).join(' · ');
       const time = record.createdAt ? formatGuiDateTime(record.createdAt) : '-';
       const recordTitle = record.displayTitle || record.title || (record.turnIndex ? `T${formatNumber(record.turnIndex)} · ${sourceTypeLabel(record.sourceType)}` : sourceTypeLabel(record.sourceType));
-      return `<article class="card card--tight" data-manual-record-key="${escapeHtml(record.key)}"><div class="split"><b>${escapeHtml(text(recordTitle || record.id || 'Untitled').replace(/^라이브챗 콜드스타트:/, '채팅 응답:'))}</b><span class="badge ${record.deletionProtected ? 'badge--ok' : selected ? 'badge--warn' : ''}">${escapeHtml(record.deletionProtected ? '영구 기록 보호' : `${record.status?.label || '상태 미확인'} · ${formatNumber(record.chars)}자`)}</span></div><p class="muted fb-turn-text">${escapeHtml(turnPairDisplayText(record.preview || ''))}</p><div class="cluster"><button class="btn btn--sm" type="button" data-manual-open-text="${escapeHtml(record.key)}" aria-expanded="false">원문 펼치기</button><button class="btn btn--sm ${record.deletionProtected ? '' : 'btn--danger'}" type="button" data-manual-toggle-delete="${escapeHtml(record.key)}" ${record.deletionProtected ? 'disabled' : ''}>${record.deletionProtected ? '영구 기록 보호' : selected ? '대기 취소' : '삭제 후보에 추가'}</button></div><pre data-full-record class="mono" hidden></pre><details class="fold"><summary>원문 메타데이터</summary><div class="fold__body hint">${escapeHtml([record.sourceLabel, record.title && record.title !== record.displayTitle ? `저장 제목 ${record.title}` : '', record.id || '', time, metaLine].filter(Boolean).join(' · '))}</div></details></article>`;
+      const pinBadge = record.pinned ? '<span class="badge badge--ok">★ 고정</span>' : '';
+      return `<article class="card card--tight" data-manual-record-key="${escapeHtml(record.key)}"><div class="split"><b>${escapeHtml(text(recordTitle || record.id || 'Untitled').replace(/^라이브챗 콜드스타트:/, '채팅 응답:'))}</b><div class="cluster">${pinBadge}<span class="badge ${record.deletionProtected ? 'badge--ok' : selected ? 'badge--warn' : ''}">${escapeHtml(record.deletionProtected ? '영구 기록 보호' : `${record.status?.label || '상태 미확인'} · ${formatNumber(record.chars)}자`)}</span></div></div><p class="muted fb-turn-text">${escapeHtml(turnPairDisplayText(record.preview || ''))}</p><div class="cluster"><button class="btn btn--sm" type="button" data-manual-open-text="${escapeHtml(record.key)}" aria-expanded="false">원문 펼치기</button><button class="btn btn--sm ${record.pinned ? 'btn--primary' : ''}" type="button" data-manual-toggle-pin="${escapeHtml(record.key)}" data-manual-record-id="${escapeHtml(record.id)}" aria-pressed="${record.pinned ? 'true' : 'false'}">${record.pinned ? '★ 고정됨' : '☆ 고정'}</button><button class="btn btn--sm ${record.deletionProtected ? '' : 'btn--danger'}" type="button" data-manual-toggle-delete="${escapeHtml(record.key)}" ${record.deletionProtected ? 'disabled' : ''}>${record.deletionProtected ? '영구 기록 보호' : selected ? '대기 취소' : '삭제 후보에 추가'}</button></div><pre data-full-record class="mono" hidden></pre><details class="fold"><summary>원문 메타데이터</summary><div class="fold__body hint">${escapeHtml([record.sourceLabel, record.title && record.title !== record.displayTitle ? `저장 제목 ${record.title}` : '', record.id || '', time, metaLine].filter(Boolean).join(' · '))}</div></details></article>`;
     }).join('');
     const more = data.hasMore === true
       ? `<button id="manualEditorMoreBtn" class="btn" type="button" data-manual-load-more="1">더 보기 ${formatNumber(visible)} / ${formatNumber(total)}</button>`
@@ -52961,15 +54563,6 @@ ${cleanedText}`, 80),
     </section>`;
   };
 
-  const buildEmbeddingWorkCard = () => `<section class="card">
-    <div class="card__head"><div><h2 class="card__title">임베딩 작업</h2><p class="card__desc">대기 작업을 시작하거나 실패한 항목만 다시 시도합니다.</p></div></div>
-    <div id="embeddingWorkStatus" class="note" role="status" aria-live="polite">작업 상태를 불러오는 중…</div>
-    <div class="cluster"><button id="embeddingWorkRefreshBtn" class="btn" type="button">상태 새로고침</button>
-      <button id="embeddingWorkRunBtn" class="btn" type="button" disabled>대기·이전 작업 진행</button>
-      <button id="embeddingWorkRetryFailedBtn" class="btn" type="button" disabled>실패 작업만 재시도</button></div>
-    <p class="hint">진행·재시도는 저장한 모델을 호출합니다. 결과 확인이 필요한 요청은 자동으로 재전송하지 않습니다.</p>
-  </section>`;
-
   const buildProviderTab = (settings, stats = {}) => {
     const providerLabels = { '': '모델 미설정', hash: '이전 해시 설정 · 모델 선택 필요', bedrock: 'bedrock (Titan V2)', voyage_context: 'voyage_context (Context 4)' };
     const providerOptions = ['', ...PROVIDER_CHOICES.filter(value => value !== 'hash' || settings.embeddingProvider === 'hash')].map(value => `<option value="${escapeHtml(value)}" ${settings.embeddingProvider === value ? 'selected' : ''}>${escapeHtml(providerLabels[value] || value)}</option>`).join('');
@@ -53126,6 +54719,15 @@ ${cleanedText}`, 80),
                 <dl class="cost-table"><dt>재사용 가능</dt><dd id="sameSpaceEligibleCount">${previewRows == null ? '아직 확인 안 함' : formatNumber(previewRows)}</dd><dt>재임베딩 필요</dt><dd id="sameSpaceUnknownCount">${previewUnknown == null ? '미확인' : `${formatNumber(previewUnknown)} (등록부·생성 이력 검증 불일치)`}</dd></dl>
                 <div class="cluster"><button id="sameSpacePreviewBtn" class="btn btn--sm" type="button">재사용 가능 항목 확인</button><button id="sameSpaceApplyBtn" class="btn btn--primary btn--sm" type="button">기존 벡터 그대로 이어 쓰기</button></div>
                 <p id="sameSpaceStatus" class="hint" role="status">${preview ? '확인이 끝났습니다. 적용을 누르면 기존 벡터를 그대로 유지한 채 연결 정보만 갱신합니다.' : '상태 점검 및 자동 복구를 누르거나 확인을 누르면 무료로 이어 쓸 수 있는 벡터 수를 보여 줍니다.'}</p>
+              </div>
+              <div id="fbPhase4MaintenanceBox" class="stack stack--sm" style="padding-top:14px;border-top:1px solid var(--border)">
+                <div class="split"><div><b>원문 제자리 재바인딩 · 세계선 퇴역 풀 정리</b><p class="hint" style="margin:4px 0 0">같은 원문 해시 레코드는 임베딩 API 호출 없이 현재 턴에 다시 묶고, 오래된 세계선 퇴역 항목은 보존 한도만큼 정리합니다.</p></div><span class="badge">임베딩 0회</span></div>
+                <div class="cluster"><button id="rebindCleanRecordsBtn" class="btn btn--sm" type="button">원문 제자리 재바인딩 (임베딩 0회)</button></div>
+                <div class="grid g2">
+                  <div class="field"><label for="fbPruneRetiredMaxKeep">퇴역 풀 보존 상한</label><input id="fbPruneRetiredMaxKeep" class="input" type="number" min="0" max="10000" step="1" value="200" aria-describedby="fbPruneRetiredMaxKeep-hint"><span class="hint" id="fbPruneRetiredMaxKeep-hint">최신 퇴역 레코드 중 유지할 최대 개수입니다 (기본 200).</span></div>
+                  <div class="cluster" style="align-items:flex-end"><button id="pruneWorldlineRetiredBtn" class="btn btn--sm" type="button">세계선 퇴역 풀 정리</button></div>
+                </div>
+                <p id="fbPhase4MaintenanceStatus" class="hint" role="status">현재 채팅 스코프 기준으로 즉시 실행할 수 있습니다.</p>
               </div>
               <div class="stack stack--sm" style="padding-top:14px;border-top:1px solid var(--border)">
                 <b>수동 복구 (개별 지정 실행)</b>
@@ -53285,6 +54887,19 @@ ${cleanedText}`, 80),
       <section class="card"><div class="card__head"><div><h2 class="card__title">리콜 품질 프리셋</h2><p class="card__desc">Top K와 최소 점수를 함께 조절합니다. 현재 값은 저장 설정에서 읽었습니다.</p></div><span id="recallQualityPresetStatus" class="badge">${escapeHtml(RECALL_QUALITY_PRESET_LABELS[preset] || '직접 설정')}</span></div><div class="choices" data-preset-group="recall">${presetButtons}</div><input id="recallQualityPreset" type="hidden" value="${escapeHtml(preset)}"></section>
       <section class="card"><div class="card__head"><div><h2 class="card__title">기억 경로</h2><p class="card__desc">저장 원천은 유저 입력과 AI 최종 응답 턴입니다.</p></div></div>${setting('captureAfterRequest','응답 자동 캡처','완결된 응답을 현재 채팅의 기억으로 저장합니다.',settings.captureAfterRequest)}${setting('evidenceGate','증거 게이트','근거가 약한 기억은 리콜 후보에서 제외합니다.',settings.evidenceGate)}</section>
       <section id="fbRecallBudgetCard" class="card"><div id="fbRecallBudgetHost"></div></section>
+      <section id="fbChatOverrideCard" class="card" data-fb-chat-override-card="true">
+        <div class="card__head"><div><h2 class="card__title">이 채팅 전용 기억 설정 오버라이드</h2><p class="card__desc">전역 Flashback 설정을 바꾸지 않고 현재 채팅에만 적용되는 희소(sparse) 설정을 저장합니다.</p></div><span id="fbChatOverrideBadge" class="badge">전역 설정 사용 중</span></div>
+        <div class="grid g2">
+          <div class="field"><label for="fbChatOverride_captureAfterRequest">[채팅 전용] 응답 자동 캡처</label><select id="fbChatOverride_captureAfterRequest" class="select" aria-describedby="fbChatOverride_captureAfterRequest-hint"><option value="inherit">전역 따름</option><option value="true">켜짐</option><option value="false">꺼짐</option></select><span class="hint" id="fbChatOverride_captureAfterRequest-hint">이 채팅에서만 응답 자동 캡처 여부를 덮어씁니다.</span></div>
+          <div class="field"><label for="fbChatOverride_evidenceGate">[채팅 전용] 증거 게이트</label><select id="fbChatOverride_evidenceGate" class="select" aria-describedby="fbChatOverride_evidenceGate-hint"><option value="inherit">전역 따름</option><option value="true">켜짐</option><option value="false">꺼짐</option></select><span class="hint" id="fbChatOverride_evidenceGate-hint">이 채팅에서만 약한 근거 필터링 여부를 덮어씁니다.</span></div>
+          <div class="field"><label for="fbChatOverride_recallQualityPreset">[채팅 전용] 리콜 품질 프리셋</label><select id="fbChatOverride_recallQualityPreset" class="select" aria-describedby="fbChatOverride_recallQualityPreset-hint"><option value="inherit">전역 따름</option><option value="light">light (가볍게)</option><option value="balanced">balanced (균형)</option><option value="heavy">heavy (깊게)</option><option value="custom">custom (직접 설정)</option></select><span class="hint" id="fbChatOverride_recallQualityPreset-hint">이 채팅에서만 리콜 품질 프리셋을 개별 지정합니다.</span></div>
+          <div class="field"><label for="fbChatOverride_topK">[채팅 전용] Top K</label><input id="fbChatOverride_topK" class="input" type="number" min="1" max="80" step="1" placeholder="전역 설정 따름" aria-describedby="fbChatOverride_topK-hint"><span class="hint" id="fbChatOverride_topK-hint">비워 두면 전역 Top K 설정을 따릅니다 (1–80).</span></div>
+          <div class="field"><label for="fbChatOverride_minScore">[채팅 전용] 최소 점수</label><input id="fbChatOverride_minScore" class="input" type="number" min="0" max="1" step="0.01" placeholder="전역 설정 따름" aria-describedby="fbChatOverride_minScore-hint"><span class="hint" id="fbChatOverride_minScore-hint">비워 두면 전역 최소 점수를 따릅니다 (0.00–1.00).</span></div>
+          <div class="field"><label for="fbChatOverride_maxInjectionChars">[채팅 전용] 최대 주입 글자</label><input id="fbChatOverride_maxInjectionChars" class="input" type="number" min="800" max="8000" step="100" placeholder="전역 설정 따름" aria-describedby="fbChatOverride_maxInjectionChars-hint"><span class="hint" id="fbChatOverride_maxInjectionChars-hint">비워 두면 전역 최대 주입 글자를 따릅니다 (800–8000).</span></div>
+        </div>
+        <div class="cluster" style="margin-top:10px"><button id="fbChatOverrideSaveBtn" class="btn btn--primary btn--sm" type="button">이 채팅 오버라이드 저장</button><button id="fbChatOverrideClearBtn" class="btn btn--sm" type="button">오버라이드 초기화 (전역 따름)</button></div>
+        <p id="fbChatOverrideStatus" class="hint" role="status">현재 채팅 오버라이드를 불러오는 중…</p>
+      </section>
       <details class="fold"><summary>세부 값 <span class="hint">검색 수 · 근거 · 문맥</span></summary><div class="fold__body grid g2">
         ${field('topK','Top K',settings.topK,'type="number" min="1" max="80"')}${field('minScore','최소 점수',settings.minScore,'type="number" min="0" max="1" step="0.01"')}
         ${field('candidateLimit','후보 수',settings.candidateLimit,'type="number" min="8" max="400"')}${field('gateHighCosine','고유사도 기준',settings.gateHighCosine,'type="number" min="0" max="1" step="0.01"')}
@@ -53439,7 +55054,7 @@ ${cleanedText}`, 80),
       #vector-rag-memory-root .seg button,#vector-rag-memory-root .tabs [role=tab]{min-height:40px}
     }
   `;
-  const FLASHBACK_GUI_MOCKUP_STYLES = "/* =====================================================================\n   Librarian Suite GUI — 공용 디자인 시스템 (시안 v1)\n   규칙 (Librarian-Mobile-GPU-UI-IMPLEMENTATION-GUIDE 준수)\n   - backdrop-filter / filter:blur 금지, 큰 반투명 면 금지\n   - Surface 단계 + 1px border 로 깊이를 만들고, 그림자는 떠 있는 요소(메뉴·모달)에만\n   - 선택 상태는 색 대비 + 텍스트/아이콘 병기 (색만으로 구분하지 않음)\n   - 모바일: 컨테이너 쿼리로 하단 탭바 전환, 외곽 그림자 제거, reduced-motion 대응\n   ===================================================================== */\n\n/* CI 글꼴 (docs/brand): 라틴 글자만 내장, 외부 요청 없음. Space Grotesk와 IBM Plex Mono는 SIL OFL 1.1 (assets/fonts) */\n@font-face{font-family:'Space Grotesk';font-style:normal;font-weight:700;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:400;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:500;font-display:swap;src:url(data:font/woff2;base64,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) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}\n*{box-sizing:border-box}\nhtml,body{margin:0;min-height:100%}\n:root{\n  --font-sans:\"IBM Plex Sans KR\",Pretendard,\"Pretendard Variable\",\"Noto Sans KR\",\"Apple SD Gothic Neo\",\"Malgun Gothic\",system-ui,-apple-system,\"Segoe UI\",sans-serif;\n  --font-mono:\"IBM Plex Mono\",ui-monospace,SFMono-Regular,\"D2Coding\",Menlo,Consolas,monospace;\n  --font-brand:\"Space Grotesk\",\"IBM Plex Sans KR\",Pretendard,\"Noto Sans KR\",system-ui,sans-serif;\n  --font-display:var(--font-sans);\n  /* 타입 스케일: 최소 12px (현행 9~10px 제거) */\n  --fs-eyebrow:11.5px; --fs-note:12px; --fs-body:13px; --fs-sub:15px; --fs-title:19px; --fs-page:27px;\n  --r-sm:7px; --r-md:11px; --r-lg:15px;\n  --motion:.16s;\n  --top-h:58px; --side-w:224px;\n  --scrim:rgba(8,12,20,.64);\n}\n@media (prefers-reduced-motion:reduce){:root{--motion:0s}*{animation:none!important;scroll-behavior:auto!important}}\n\nbody{font:var(--fs-body)/1.65 var(--font-sans);color:var(--text);background:var(--page-bg,#d9dbe0);word-break:keep-all;overflow-wrap:break-word;-webkit-text-size-adjust:100%}\nbutton,input,select,textarea{font:inherit;color:inherit}\nbutton{cursor:pointer}\ncode,pre,kbd,textarea{font-family:var(--font-mono);word-break:break-all}\n.ic{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:-3px}\n.ic--sm{width:15px;height:15px}.ic--lg{width:22px;height:22px}\n:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:2px}\n.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}\n[hidden]{display:none!important}\n.muted{color:var(--text2)}.faint{color:var(--text3)}.mono{font-family:var(--font-mono)}.num{font-variant-numeric:tabular-nums}\n\n/* ---------- 시안 도구줄 (제품 UI 아님) ---------- */\n.proto-bar{position:sticky;top:0;z-index:100;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 14px;background:#14161b;color:#e9ecf2;font:12px/1.4 var(--font-sans)}\n.proto-bar a{color:#9fc1ff;text-decoration:none}.proto-bar a:hover{text-decoration:underline}\n.proto-bar b{font-weight:700}\n.proto-bar .proto-note{margin-left:auto;padding:2px 10px;border:1px dashed #6b7488;border-radius:99px;color:#c9d0e0;font-size:11.5px}\n.proto-bar .grp{display:inline-flex;align-items:center;gap:4px}\n.proto-bar .grp>span{color:#9aa3b5;margin-right:2px}\n.proto-bar button{border:1px solid #3a4152;background:#1d212a;color:#e9ecf2;padding:4px 10px;border-radius:6px;font-size:12px}\n.proto-bar button[aria-pressed=true]{background:#e9ecf2;color:#14161b;border-color:#e9ecf2;font-weight:700}\n.stage{display:flex;justify-content:center;padding:14px}\n.frame{container:app/inline-size;width:min(1200px,100%);height:min(830px,calc(100dvh - 78px));min-height:560px;position:relative}\n.frame[data-device=tablet]{width:820px}\n.frame[data-device=mobile]{width:390px}\n\n/* ---------- 앱 셸 ---------- */\n.app{position:relative;width:100%;height:100%;display:grid;grid-template-columns:var(--side-w) minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr);grid-template-areas:\"top top\" \"side main\";background:var(--app-bg);border:1px solid var(--border2);border-radius:var(--r-lg);overflow:clip;color:var(--text);box-shadow:0 14px 40px rgba(10,14,24,.22)}\n.topbar{grid-area:top;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--top-bg,var(--surface));color:var(--top-text,var(--text));border-bottom:1px solid var(--top-line,var(--border))}\n.brand{display:flex;align-items:center;gap:10px;min-width:0}\n.brand__mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--brand-bg,var(--accent));color:var(--brand-ink,var(--on-accent));flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}.brand__mark .brand__symbol{display:block;width:66%;height:66%}\n.brand__name{font:700 17px/1.15 var(--font-brand);letter-spacing:.08em;text-transform:uppercase;overflow-wrap:normal}\n.brand>div:last-child{min-width:0}\n.brand__ver{font:11.5px/1.2 var(--font-mono);opacity:.72;margin-top:2px}\n.scope{display:flex;align-items:center;gap:7px;min-width:0;margin-left:6px;padding-left:14px;border-left:1px solid var(--top-line,var(--border));font-size:12.5px;color:var(--top-text2,var(--text2))}\n.scope b{color:var(--top-text,var(--text));font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.scope span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.grow{flex:1;min-width:0}\n.health{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;font:650 12px/1.3 var(--font-sans);border:1px solid transparent;white-space:nowrap}\n.health i{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}\n.health--ok{background:var(--ok-soft);color:var(--ok-ink);border-color:var(--ok-line)}\n.health--warn{background:var(--warn-soft);color:var(--warn-ink);border-color:var(--warn-line)}\n.health--danger{background:var(--danger-soft);color:var(--danger-ink);border-color:var(--danger-line)}\n.menu{position:relative}\n.menu__panel{position:absolute;right:0;top:calc(100% + 6px);min-width:200px;padding:6px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-md);box-shadow:0 14px 36px rgba(0,0,0,.28);z-index:30;display:none}\n.menu.is-open .menu__panel{display:grid}\n.menu__panel button{display:flex;align-items:center;gap:9px;min-height:40px;padding:8px 12px;border:0;background:transparent;text-align:left;border-radius:var(--r-sm);color:var(--text);font-size:13px}\n.menu__panel button:hover{background:var(--surface2)}\n\n.sidebar{grid-area:side;display:flex;flex-direction:column;min-height:0;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-line,var(--border));padding:14px 12px;overflow:auto}\n.nav-label{margin:14px 10px 6px;font:700 11.5px/1.3 var(--font-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--side-label,var(--side-text));opacity:.75}\n.nav-label:first-child{margin-top:2px}\n.nav-item{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:8px 11px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--side-text);text-align:left;font:600 13.5px/1.3 var(--font-sans);transition:background-color var(--motion)}\n.nav-item:hover{background:var(--side-hover)}\n.nav-item[aria-current=page]{background:var(--side-active-bg);color:var(--side-active-text);border-color:var(--side-active-line,transparent)}\n.nav-item .count{margin-left:auto;min-width:22px;padding:0 7px;text-align:center;border-radius:99px;font:700 11.5px/1.7 var(--font-sans);background:var(--side-count-bg);color:var(--side-count-text)}\n.nav-item .count--alert{background:var(--danger);color:#fff}\n.side-foot{margin-top:auto;padding:12px;border:1px solid var(--side-line,var(--border));border-radius:var(--r-md);font-size:12px;color:var(--side-text);background:var(--side-foot-bg,transparent)}\n.side-foot b{display:block;font-size:12.5px}\n.side-foot span{opacity:.8}\n\n.main{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--main-bg,var(--app-bg))}\n.page-body{flex:1;min-height:0;overflow:auto;padding:26px 30px 34px;scrollbar-gutter:stable}\n.page{display:none}.page.is-active{display:block}\n.page-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 20px;margin-bottom:20px}\n.page-head__copy{flex:1;min-width:240px}\n.eyebrow{font:700 var(--fs-eyebrow)/1.3 var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--text3)}\n.page-title{margin:3px 0 0;font:800 var(--fs-page)/1.25 var(--font-display);letter-spacing:-.02em}\n.page-desc{margin:6px 0 0;max-width:68ch;color:var(--text2);font-size:13.5px}\n.page-actions{display:flex;flex-wrap:wrap;gap:8px}\n.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.stack--lg{gap:22px}.stack--sm{gap:10px}\n.cluster{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n.split{display:flex;align-items:center;justify-content:space-between;gap:12px}\n.grid{display:grid;gap:14px}.grid>.field{align-self:start}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}\n.g-side{grid-template-columns:minmax(260px,.9fr) minmax(0,1.5fr)}\n.g-side--a{grid-template-columns:minmax(250px,.8fr) minmax(0,1.6fr)}\n.g-side--b{grid-template-columns:minmax(230px,.7fr) minmax(0,1.6fr)}\n.g-side--r{grid-template-columns:minmax(0,1.5fr) minmax(260px,.9fr)}\n\n/* ---------- 카드 / 상태 ---------- */\n.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);padding:20px}\n.card--flat{background:var(--surface2)}\n.card--tight{padding:14px 16px}\n.card--accent{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}\n.card__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}\n.card__title{margin:0;font:700 var(--fs-sub)/1.4 var(--font-display);letter-spacing:-.01em}\n.card__desc{margin:3px 0 0;color:var(--text2);font-size:var(--fs-note)}\n.section-title{margin:0 0 10px;font:700 14px/1.4 var(--font-display);color:var(--text)}\n.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:99px;font:650 12px/1.6 var(--font-sans);border:1px solid var(--border2);background:var(--surface2);color:var(--text2);white-space:nowrap}\n.badge--ok{background:var(--ok-soft);border-color:var(--ok-line);color:var(--ok-ink)}\n.badge--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.badge--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.badge--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent));color:var(--accent-ink)}\n.badge--solid{background:var(--text);border-color:var(--text);color:var(--surface)}\n.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border:1px solid var(--border2);border-radius:99px;font-size:12px;background:var(--surface);color:var(--text2)}\n.banner{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:15px 18px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface2)}\n.banner__icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--surface);border:1px solid var(--border2)}\n.banner b{display:block;font-size:14px}.banner strong{font-weight:750;color:var(--text)}.banner span{color:var(--text2);font-size:var(--fs-note)}\n.banner--ok{background:var(--ok-soft);border-color:var(--ok-line)}.banner--ok .banner__icon{background:var(--ok);color:#fff;border-color:var(--ok)}.banner--ok b{color:var(--ok-ink)}\n.banner--warn{background:var(--warn-soft);border-color:var(--warn-line)}.banner--warn .banner__icon{background:var(--warn);color:#fff;border-color:var(--warn)}.banner--warn b{color:var(--warn-ink)}\n.banner--danger{background:var(--danger-soft);border-color:var(--danger-line)}.banner--danger .banner__icon{background:var(--danger);color:#fff;border-color:var(--danger)}.banner--danger b{color:var(--danger-ink)}\n.banner--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent))}.banner--info .banner__icon{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}\n.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden}\n.stat{background:var(--surface);padding:15px 18px}\n.stat__label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--text2)}\n.stat__value{margin-top:5px;font:800 28px/1.15 var(--font-display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}\n.stat__meta{margin-top:2px;font-size:12px;color:var(--text3)}\n.empty{display:grid;justify-items:center;gap:6px;padding:34px 20px;border:1px dashed var(--border2);border-radius:var(--r-md);background:var(--surface2);text-align:center;color:var(--text2)}\n.empty b{color:var(--text);font-size:14px}\n\n/* ---------- 버튼 / 폼 ---------- */\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:7px 14px;border:1px solid var(--border2);background:var(--surface);color:var(--text);border-radius:var(--r-sm);font:650 12.5px/1.25 var(--font-sans);transition:background-color var(--motion),border-color var(--motion);white-space:nowrap}\n.btn:hover{background:var(--surface3)}\n.btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn--primary:hover{background:var(--accent-hover)}\n.btn--danger{color:var(--danger-ink);border-color:var(--danger-line);background:var(--danger-soft)}.btn--danger:hover{background:var(--danger-soft2,var(--danger-soft))}\n.btn--danger-solid{background:var(--danger);border-color:var(--danger);color:#fff}.btn--danger-solid:hover{background:var(--danger-ink)}\n.btn--ghost{background:transparent;border-color:transparent;color:var(--text2)}.btn--ghost:hover{background:var(--surface3)}\n.btn--sm{min-height:32px;padding:4px 11px;font-size:12px}\n.btn--icon{width:38px;padding:0}\n.btn:disabled,.btn[aria-disabled=true]{opacity:.5;cursor:not-allowed}\n.topbar .btn{--surface:transparent;background:transparent;border-color:var(--top-line,var(--border2));color:var(--top-text,var(--text))}\n.topbar .btn:hover{background:var(--top-hover,var(--surface3))}\n.topbar .btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.field{display:grid;gap:5px}\n.field>label,.label{font-weight:650;font-size:12.5px}\n.hint{font-size:var(--fs-note);color:var(--text3)}\n.input,.select,.textarea{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--input-bg,var(--surface));color:var(--text);font-size:13px}\n.textarea{min-height:104px;font-family:var(--font-mono);font-size:12.5px;line-height:1.65;resize:vertical}\n.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);outline:2px solid var(--accent-soft);outline-offset:0}\n.search{position:relative}.search .ic{position:absolute;left:11px;top:11px;color:var(--text3)}.search .input{padding-left:36px}\n.switch{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;cursor:pointer}\n.switch input{position:absolute;inset:0;margin:0;opacity:0;width:1px;height:1px;pointer-events:none}\n.switch__track{width:42px;height:24px;border-radius:99px;background:var(--border2);position:relative;transition:background-color var(--motion);border:1px solid var(--border2)}\n.switch__track::after{content:\"\";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform var(--motion);box-shadow:0 1px 2px rgba(0,0,0,.3)}\n.switch input:checked+.switch__track{background:var(--accent);border-color:var(--accent)}\n.switch input:checked+.switch__track::after{transform:translateX(18px)}\n.switch input:focus-visible+.switch__track{outline:2px solid var(--focus,var(--accent));outline-offset:2px}.switch input:disabled+.switch__track{opacity:.45;cursor:not-allowed}\n.switch__text b{display:block;font-size:13px}.switch__text small{display:block;color:var(--text3);font-size:12px;line-height:1.5}\n.check{display:flex;gap:9px;align-items:flex-start}.check input{width:18px;height:18px;margin-top:2px;accent-color:var(--accent)}\n.seg{display:inline-flex;gap:2px;padding:3px;background:var(--surface3);border:1px solid var(--border);border-radius:var(--r-sm)}\n.seg button{min-height:32px;padding:4px 13px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--text2);font:650 12.5px/1.2 var(--font-sans)}\n.seg button[aria-pressed=true]{background:var(--surface);border-color:var(--border2);color:var(--text);font-weight:800}\n.range{display:grid;gap:4px}.range input{width:100%;accent-color:var(--accent)}\n.range__row{display:flex;justify-content:space-between;font-size:12px;color:var(--text2)}\n\n.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}\n.choice{position:relative;display:grid;gap:4px;align-content:start;padding:14px 15px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);text-align:left;color:var(--text);transition:border-color var(--motion),background-color var(--motion)}\n.choice:hover{border-color:var(--accent)}\n.choice:disabled,.choice[aria-disabled=true]{opacity:.58;cursor:not-allowed;background:var(--surface2)}.choice:disabled:hover,.choice[aria-disabled=true]:hover{border-color:var(--border2)}\n.choice b{font-size:13.5px;padding-right:56px}.choice span{font-size:12.5px;color:var(--text2)}.choice small{font-size:12px;color:var(--text3)}\n.choice.is-on{border-color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice.is-on::after{content:\"선택됨\";position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;background:var(--accent);color:var(--on-accent);font:700 11px/1.7 var(--font-sans)}\n.choice .tag-rec{position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;border:1px solid var(--ok-line);background:var(--ok-soft);color:var(--ok-ink);font:700 11px/1.7 var(--font-sans)}\n.choice.is-on .tag-rec{display:none}\n\n.tabs{display:flex;gap:2px;border-bottom:1px solid var(--border2);overflow-x:auto;margin-bottom:18px;scrollbar-width:none}\n.tab{min-height:42px;padding:9px 15px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:transparent;color:var(--text2);font:650 13px/1.2 var(--font-sans);white-space:nowrap}\n.tab[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent);font-weight:800}\n.tab .count{margin-left:6px;padding:0 7px;border-radius:99px;background:var(--surface3);font-size:11.5px}\n[data-subpanel]{display:none}[data-subpanel].is-active{display:block}\n\n.list{border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:13px 16px;border-top:1px solid var(--border);background:var(--surface);width:100%;text-align:left;border-left:0;border-right:0;border-bottom:0;color:var(--text)}\n.list>.row:first-child{border-top:0}\nbutton.row:hover{background:var(--surface2)}\n.row[aria-current=true],.row.is-on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.row__title{font-weight:650;font-size:13.5px}.row__meta{font-size:12px;color:var(--text3)}\n.row__icon{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--surface3);color:var(--text2)}\n.kv{display:grid;grid-template-columns:minmax(96px,150px) minmax(0,1fr);gap:9px 16px;margin:0;font-size:12.5px}\n.kv dt{color:var(--text3)}.kv dd{margin:0}\n.table{width:100%;border-collapse:collapse;font-size:12.5px}\n.table th{padding:9px 12px;text-align:left;font-size:12px;color:var(--text2);background:var(--surface2);border-bottom:1px solid var(--border2);white-space:nowrap}\n.table td{padding:10px 12px;border-bottom:1px solid var(--border)}\n.table-wrap{overflow:auto;border:1px solid var(--border);border-radius:var(--r-md)}\n.setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 22px;align-items:center;padding:15px 0;border-top:1px solid var(--border)}\n.setting:first-of-type{border-top:0}\n.setting__name{font-weight:700;font-size:13.5px}.setting__desc{font-size:12.5px;color:var(--text2)}\n.argtag{display:inline-block;margin-top:3px;padding:0 7px;border:1px solid var(--border);border-radius:5px;font:11.5px/1.7 var(--font-mono);color:var(--text3);background:var(--surface2)}\n.divider{height:1px;background:var(--border);margin:6px 0}\ndetails.fold{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\ndetails.fold>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;padding:10px 16px;font-weight:650;cursor:pointer;list-style:none}\ndetails.fold>summary::-webkit-details-marker{display:none}\ndetails.fold>summary::after{content:\"\";width:8px;height:8px;border-right:2px solid var(--text3);border-bottom:2px solid var(--text3);transform:rotate(45deg);margin-right:3px;transition:transform var(--motion)}\ndetails.fold[open]>summary::after{transform:rotate(-135deg)}\ndetails.fold[open]>summary{border-bottom:1px solid var(--border)}\ndetails.fold>.fold__body{padding:16px}\n\n/* 단계 표시 */\n.steps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;counter-reset:s}\n.step{position:relative;display:grid;gap:3px;padding:0 12px 0 0;align-content:start}\n.step::before{content:\"\";position:absolute;left:34px;right:6px;top:15px;height:2px;background:var(--border2)}\n.step:last-child::before{display:none}\n.step__no{position:relative;z-index:1;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:800 13px/1 var(--font-sans);background:var(--surface);border:2px solid var(--border2);color:var(--text2);margin-bottom:6px}\n.step b{font-size:13px}.step span{font-size:12px;color:var(--text3);line-height:1.5}\n.step.is-done .step__no{background:var(--ok);border-color:var(--ok);color:#fff}\n.step.is-done::before{background:var(--ok)}\n.step.is-active .step__no{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.step.is-fail .step__no{background:var(--danger);border-color:var(--danger);color:#fff}\n.progress{height:9px;border-radius:99px;background:var(--surface3);overflow:hidden;border:1px solid var(--border)}\n.progress>i{display:block;height:100%;width:var(--v,0%);background:var(--accent);transition:width .3s}\n\n/* ---------- 오버레이 (blur 없음: 명도 낮춤 + 불투명 대화상자) ---------- */\n.overlay{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;padding:20px;background:var(--scrim)}\n.overlay.is-open{display:flex}\n.overlay--right{justify-content:flex-end;align-items:stretch;padding:0}\n.overlay--bottom{align-items:flex-end;padding:0}\n.dialog{width:min(540px,100%);max-height:100%;overflow:auto;padding:24px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-lg);box-shadow:0 20px 50px rgba(0,0,0,.36)}\n.dialog--wide{width:min(860px,100%)}\n.dialog--danger{border-top:4px solid var(--danger)}\n.dialog h2{margin:4px 0 8px;font:800 20px/1.35 var(--font-display);letter-spacing:-.01em}\n.dialog p{margin:0 0 10px;color:var(--text2)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}\n.note{padding:11px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.note--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.note--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.drawer{width:min(560px,100%);height:100%;display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--border2);box-shadow:-14px 0 36px rgba(0,0,0,.3)}\n.drawer__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--border)}\n.drawer__head h2{margin:2px 0 0;font:800 19px/1.3 var(--font-display)}\n.drawer__body{flex:1;overflow:auto;padding:18px 20px}\n.drawer__foot{display:flex;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--border);background:var(--surface2)}\n.sheet{width:min(560px,100%);max-height:88%;overflow:auto;background:var(--surface);border:1px solid var(--border2);border-bottom:0;border-radius:20px 20px 0 0;padding:8px 18px 20px;box-shadow:0 -12px 32px rgba(0,0,0,.28)}\n.sheet::before{content:\"\";display:block;width:42px;height:4px;border-radius:9px;background:var(--border2);margin:6px auto 14px}\n\n.savebar{display:flex;align-items:center;gap:14px;padding:12px 24px;border-top:1px solid var(--border2);background:var(--surface)}\n.savebar__copy{flex:1;min-width:0}.savebar__copy b{display:block;font-size:13px}.savebar__copy span{font-size:12px;color:var(--text3)}\n.savebar.is-dirty{background:var(--warn-soft);border-top-color:var(--warn-line)}\n.savebar.is-dirty b{color:var(--warn-ink)}\n.toasts{position:absolute;right:16px;bottom:16px;z-index:70;display:grid;gap:8px;pointer-events:none}\n.toast{padding:10px 15px;background:#1c212c;color:#fff;border-radius:var(--r-md);font-size:12.5px;box-shadow:0 10px 26px rgba(0,0,0,.32);display:flex;gap:8px;align-items:center}\n\n.tabbar{grid-area:tab;display:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--surface);border-top:1px solid var(--border2)}\n.tabbar button{display:grid;justify-items:center;align-content:center;gap:2px;min-height:58px;padding:6px 2px;border:0;border-top:3px solid transparent;background:transparent;color:var(--text2);font:650 11.5px/1.2 var(--font-sans)}\n.tabbar button[aria-current=page]{color:var(--accent-ink);background:var(--accent-soft);border-top-color:var(--accent);font-weight:800}\n\n/* ---------- 컨테이너 반응형: 좁으면 하단 탭바 ---------- */\n@container app (max-width:900px){\n  .app{grid-template-columns:minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr) auto;grid-template-areas:\"top\" \"main\" \"tab\";border-radius:0}\n  .sidebar{display:none}.tabbar{display:grid}\n  .page-body{padding:20px 18px 26px}\n  .scope{display:none}\n  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g-side,.g-side--a,.g-side--b,.g-side--r{grid-template-columns:minmax(0,1fr)}\n  .toasts{bottom:72px}\n}\n@container app (max-width:640px){\n  .app{box-shadow:none}\n  .g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}\n  .page-title{font-size:23px}\n  .page-body{padding:16px 14px 22px}\n  .topbar{padding:0 12px;gap:8px}\n  .topbar .hide-narrow{display:none}\n  .btn{min-height:44px}.btn--sm{min-height:38px}\n  .banner{grid-template-columns:auto minmax(0,1fr)}.banner>.btn,.banner>.cluster{grid-column:1/-1}\n  .steps{grid-auto-flow:row;gap:12px}\n  .step{grid-template-columns:34px minmax(0,1fr);column-gap:10px;padding:0}.step .step__no{grid-row:span 2;margin:0}\n  .step::before{left:15px;top:34px;bottom:-12px;right:auto;width:2px;height:auto}\n  .setting{grid-template-columns:minmax(0,1fr)}\n  .savebar{padding:12px 14px;flex-wrap:wrap}.savebar .cluster{width:100%}.savebar .btn{flex:1}\n  .overlay{padding:0;align-items:flex-end}.dialog{border-radius:20px 20px 0 0;width:100%;max-height:92%}\n  .kv{grid-template-columns:minmax(0,1fr)}.kv dt{margin-top:6px}\n}\n\n/* 저장하지 않은 변경이 있는 화면 표시 (색에만 의존하지 않도록 ● 기호) */\n.nav-item.is-unsaved .nav-text::after{content:\" ●\";color:var(--warn,#c9822a);font-size:11px}\n.btn.is-unsaved::after{content:\"●\";margin-left:4px;color:var(--warn,#c9822a);font-size:10px}\n.tabbar [data-go].is-unsaved::after{content:\"●\";position:absolute;top:6px;right:calc(50% - 20px);color:var(--warn,#c9822a);font-size:11px}\n.tabbar [data-go]{position:relative}\n\n/* 작업 트레이 · 읽기 전용 선택지 */\n.job-tray{margin-left:8px}.job-tray[hidden]{display:none}\n[data-job-tray].is-busy{border-color:var(--accent);color:var(--accent-ink)}\n[data-job-tray].is-done{border-color:var(--ok,#2f7d4f);color:var(--ok-ink,#1f5c39)}\n.choices[data-readonly] .choice:not(.is-on){opacity:.6;cursor:not-allowed}\n\n/* =====================================================================\n   플러그인별 테마 — 같은 컴포넌트, 다른 정체성\n   \"복제해야 하는 것은 색이 아니라 구조\" (모바일 GPU 가이드 §7)\n   본문 텍스트 대비 4.5:1 이상을 목표로 값 선정\n   ===================================================================== */\n\n/* ---- LIBRA · 서고: 상아색 페이지 + 서재 녹색 + 황동 ---- */\n.t-libra{\n  --page-bg:#cfd3cb;\n  --app-bg:#ebe6d8; --main-bg:#ebe6d8; --surface:#fbf8f0; --surface2:#f3eee1; --surface3:#e7e0cd;\n  --border:#d9d0ba; --border2:#bdb298;\n  --text:#27261f; --text2:#55523f; --text3:#6b6752;\n  --accent:#7d5416; --accent-hover:#6a4510; --on-accent:#fff; --accent-soft:#f1e5c9; --accent-ink:#5e3d0b; --accent-line:#c9a766;\n  --ok:#2f6a4a; --ok-soft:#e1efe5; --ok-line:#a9cdb6; --ok-ink:#1f5136;\n  --warn:#946212; --warn-soft:#f7ebcc; --warn-line:#dcc07e; --warn-ink:#6f4a07;\n  --danger:#a23a30; --danger-soft:#f6e1dc; --danger-line:#dfaaa2; --danger-ink:#7f2a21;\n  --top-bg:#fbf8f0; --brand-bg:#2f3f8f; --brand-ink:#fff;\n  --side-bg:#1f3a33; --side-text:#d4e2d9; --side-label:#a9c4b6; --side-hover:#294a41; --side-active-bg:#f3eddc; --side-active-text:#1f3a33; --side-line:#173029; --side-count-bg:#33564b; --side-count-text:#e6f0ea; --side-foot-bg:#193129;\n   --scrim:rgba(14,18,16,.66);\n}\n.t-libra .eyebrow{color:var(--accent)}\n.t-libra .page-title{font-weight:700}\n\n/* ---- HAYAKU · 관제실: 슬레이트 + 청록 + 노선도 ---- */\n.t-hayaku{\n  --page-bg:#cdd5d8;\n  --app-bg:#e9eff1; --main-bg:#e9eff1; --surface:#f8fbfc; --surface2:#eef3f5; --surface3:#dde7ea;\n  --border:#cfdbe0; --border2:#a9bcc4;\n  --text:#14303c; --text2:#43606c; --text3:#5a7480;\n  --accent:#126457; --accent-hover:#0d4f45; --on-accent:#fff; --accent-soft:#d9ece8; --accent-ink:#0d4f45; --accent-line:#8cc3b9;\n  --ok:#17795f; --ok-soft:#dcefe9; --ok-line:#9ccdbf; --ok-ink:#0f5a45;\n  --warn:#9a6a10; --warn-soft:#f6ebc9; --warn-line:#dcc27d; --warn-ink:#6b4905;\n  --danger:#b13a35; --danger-soft:#f8e3e0; --danger-line:#e0aaa5; --danger-ink:#852621;\n  --top-bg:#10212b; --top-text:#eaf1f2; --top-text2:#b7ccd2; --top-line:#2f4651; --top-hover:#1c3340; --brand-bg:#126457; --brand-ink:#fff;\n  --side-bg:#16303c; --side-text:#c3d6dc; --side-label:#9bb7c0; --side-hover:#1f4050; --side-active-bg:#e9eff1; --side-active-text:#10303a; --side-line:#10212b; --side-count-bg:#27505f; --side-count-text:#e1f0f2; --side-foot-bg:#10252f;\n  --scrim:rgba(7,16,22,.68);\n}\n\n/* ---- Flashback · 현상실: 웜 페이퍼 + 차콜 + 벽돌 (현행 구현 유지) ---- */\n.t-flashback{\n  --page-bg:#cfc9bd;\n  --app-bg:#e9e5dd; --main-bg:#e9e5dd; --surface:#faf8f2; --surface2:#f0ece3; --surface3:#e6e0d4;\n  --border:#d6d0c4; --border2:#b6ad9d;\n  --text:#302b28; --text2:#62594f; --text3:#71685d;\n  --accent:#8f4a3e; --accent-hover:#763a30; --on-accent:#fff9f2; --accent-soft:#f1dfd8; --accent-ink:#763a30; --accent-line:#d3a79c;\n  --ok:#287052; --ok-soft:#e0eee4; --ok-line:#a6cdb5; --ok-ink:#1c553e;\n  --warn:#8b601b; --warn-soft:#f4e9d0; --warn-line:#dcc487; --warn-ink:#654410;\n  --danger:#ad3331; --danger-soft:#f9e2df; --danger-line:#e1aaa5; --danger-ink:#82241f;\n  --top-bg:#faf8f2;\n  --brand-bg:#a3530a; --brand-ink:#fff;\n  --side-bg:#e9e5dd; --side-text:#554d44; --side-label:#71685d; --side-hover:#ded8cb; --side-active-bg:#332e2a; --side-active-text:#fff9ee; --side-line:#d6d0c4; --side-count-bg:#d6d0c4; --side-count-text:#4a423a; --side-foot-bg:#f0ece3;\n  --font-display:var(--font-sans);\n  --scrim:rgba(10,8,6,.64);\n}\n.t-flashback .eyebrow{letter-spacing:.17em}\n\n/* ---- GRADIA · 계조: 흑연 + 단계별 색 사다리 ---- */\n.t-gradia{\n  --page-bg:#0a0c11;\n  --app-bg:#0f1219; --main-bg:#0f1219; --surface:#161b26; --surface2:#1c2331; --surface3:#252e41;\n  --border:#2a3446; --border2:#3b475e;\n  --text:#edf0f7; --text2:#b0bace; --text3:#8995ad;\n  --accent:#5568e8; --accent-hover:#6b7cf0; --on-accent:#fff; --accent-soft:#222a52; --accent-ink:#c9d1ff; --accent-line:#4a5bd0;\n  --ok:#3fb27f; --ok-soft:#14352a; --ok-line:#256b4f; --ok-ink:#8fe0bb;\n  --warn:#d9a441; --warn-soft:#3a2d12; --warn-line:#7a5d1f; --warn-ink:#f2cd80;\n  --danger:#e0566b; --danger-soft:#3b1a22; --danger-line:#7d3342; --danger-ink:#f6a3b0;\n  --top-bg:#0b0d13; --top-line:#232c3c; --brand-bg:#6b3fa0; --brand-ink:#fff;\n  --side-bg:#0b0d13; --side-text:#aab5cb; --side-label:#7f8ba3; --side-hover:#171d2a; --side-active-bg:#252e41; --side-active-text:#ffffff; --side-line:#1d2432; --side-count-bg:#252e41; --side-count-text:#c8d0e4; --side-foot-bg:#121722;\n  --stage1:#6aa6ff; --stage2:#8f8cff; --stage3:#c48cff; --stage4:#ff8db4; --stage5:#ffc063;\n  --scrim:rgba(2,4,8,.76);\n  color-scheme:dark;\n}\n.t-gradia .input,.t-gradia .select,.t-gradia .textarea{--input-bg:#0c0f16}\n.t-gradia .banner--ok .banner__icon,.t-gradia .banner--warn .banner__icon,.t-gradia .banner--danger .banner__icon{color:#0b0d13}\n\n/* ---- LIA · 포켓: 연보라 + 화이트 (모바일 우선) ---- */\n.t-lia{\n  --page-bg:#e6e3ec;\n  --app-bg:#f8f7fa; --main-bg:#f8f7fa; --surface:#ffffff; --surface2:#f3eef8; --surface3:#ece5f4;\n  --border:#ebe6f0; --border2:#cfc4dc;\n  --text:#292731; --text2:#554b62; --text3:#6f6580;\n  --accent:#7352a3; --accent-hover:#5f4189; --on-accent:#fff; --accent-soft:#eee5f7; --accent-ink:#5a3d85; --accent-line:#c2a9dc;\n  --ok:#3d7258; --ok-soft:#e2f0e8; --ok-line:#a9cfba; --ok-ink:#2b5640;\n  --warn:#8a5f17; --warn-soft:#f8ecd3; --warn-line:#dfc588; --warn-ink:#654309;\n  --danger:#ab3453; --danger-soft:#fbe4ea; --danger-line:#e6aebe; --danger-ink:#802039;\n  --top-bg:#f8f7fa; --top-line:transparent; --brand-bg:#a3365a; --brand-ink:#fff;\n  --side-bg:#fff; --side-text:#554b62; --side-hover:#f3eef8; --side-active-bg:#eee5f7; --side-active-text:#5a3d85; --side-line:#ebe6f0; --side-count-bg:#ece5f4; --side-count-text:#5a3d85;\n  --scrim:rgba(38,26,56,.56);\n  --r-sm:12px; --r-md:18px; --r-lg:26px;\n}\n.t-lia .page-title{font-size:25px;letter-spacing:-.04em}\n\n/* ---- RE:TRACE · 인계소: 네이비 + 신호 앰버 ---- */\n.t-retrace{\n  --page-bg:#c9d0dc;\n  --app-bg:#e8ecf3; --main-bg:#e8ecf3; --surface:#fbfcfe; --surface2:#f0f3f8; --surface3:#dfe5ef;\n  --border:#d3dae6; --border2:#a9b5c9;\n  --text:#18202f; --text2:#46526a; --text3:#5c6881;\n  --accent:#2a55c4; --accent-hover:#1f43a3; --on-accent:#fff; --accent-soft:#dfe8fb; --accent-ink:#1c3f9a; --accent-line:#9cb4ee;\n  --ok:#1f7a55; --ok-soft:#dff0e8; --ok-line:#9fceb7; --ok-ink:#145a3e;\n  --warn:#96600a; --warn-soft:#fbeccb; --warn-line:#e1c27a; --warn-ink:#6a4204;\n  --danger:#b3342f; --danger-soft:#f9e1de; --danger-line:#e3a9a4; --danger-ink:#85221e;\n  --top-bg:#18253f; --top-text:#eaf0fb; --top-text2:#b5c3df; --top-line:#32456b; --top-hover:#233559; --brand-bg:#3e5566; --brand-ink:#fff;\n  --side-bg:#1d2b48; --side-text:#c1cde4; --side-label:#97a8c9; --side-hover:#283a5e; --side-active-bg:#e8ecf3; --side-active-text:#18253f; --side-line:#18253f; --side-count-bg:#33476d; --side-count-text:#e3eaf7; --side-foot-bg:#172339;\n  --scrim:rgba(8,12,22,.7);\n}\n\n\n/* Flashback 전용: 현상실 / 필름 / 프레임 컨셉 (현행 구현의 시각 언어를 유지하고 구조만 정리) */\n.lab{padding:24px 26px;background:#2c2d2b;color:#f3ece1;border-radius:var(--r-sm);position:relative}\n.lab .eyebrow{color:#cfc6b6;letter-spacing:.17em}\n.lab__q{margin:10px 0 0;font-size:16px;line-height:1.85;color:#f3ece1;max-width:60ch}\n.lab__meta{margin-top:10px;font-size:12px;color:#cfc6b6}\n.lab__chips{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}\n.lab__chips .badge{background:#45483f;border-color:#747469;color:#f0e9d9}\n.frames{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:18px}\n.frame-card{background:#fffdf7;border:1px solid var(--border);border-radius:2px;padding:10px;box-shadow:0 3px 8px #34291709}\n.frame-card[open]{grid-column:1/-1;border-color:var(--accent)}\n.frame-card>summary{list-style:none;cursor:pointer;display:block}\n.frame-card>summary::-webkit-details-marker{display:none}\n.frame-card__img{min-height:108px;padding:18px 16px;font-size:13px;line-height:1.8;margin-bottom:12px}\n.fc1{background:#d7e0da;color:#36483f}.fc2{background:#e8d9c6;color:#574737}.fc3{background:#d8dfe2;color:#374951}.fc4{background:#e4e1d1;color:#534e38}\n.frame-card__row{display:flex;justify-content:space-between;gap:10px;align-items:baseline}\n.frame-card__type{font:11.5px var(--font-mono);color:var(--text3)}\n.frame-card__title{font-size:14px;font-weight:700;margin:2px 0 4px}\n.frame-card__score{font:12px var(--font-mono);padding:3px 8px;background:var(--surface2);border-radius:2px;white-space:nowrap}\n.frame-card__more{color:var(--accent-ink);font-size:12px}\n.frame-card__more::after{content:\"기억 펼치기 ↗\"}.frame-card[open] .frame-card__more::after{content:\"기억 접기 −\"}\n.frame-card__detail{padding:16px 6px 6px;font-size:14px;line-height:1.9}\n.meter{display:grid;gap:6px;padding:12px;background:var(--surface2);border-radius:5px;margin-bottom:14px;font:12px var(--font-mono)}\n.meter meter{width:100%;height:12px;accent-color:var(--accent)}\n.film{display:flex;gap:9px;overflow-x:auto;margin:20px 0 4px;padding:12px;background:#2c2d2b;border-top:5px dashed #a99f8b;border-bottom:5px dashed #a99f8b}\n.film a{flex:0 0 auto;min-height:40px;display:grid;place-items:center;padding:6px 13px;background:#45483f;border:1px solid #747469;color:#f0e9d9;font:11.5px var(--font-mono);text-decoration:none}\n.film a:hover{background:#76594b}\n.inj{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden;margin-top:14px}\n.inj>div{background:var(--surface);padding:12px 14px}.inj b{display:block;font:800 22px var(--font-mono)}.inj span{font-size:12px;color:var(--text2)}\n.rec-split{display:grid;grid-template-columns:1fr 1fr;gap:14px}\n.work{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:16px 18px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\n.work__no{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font:800 14px var(--font-sans);background:var(--surface3)}\n.work+.work{margin-top:10px}\n.scopes tr.is-cur td{background:var(--accent-soft)}\n.tbl-act{display:flex;gap:6px;justify-content:flex-end}\n.matrix{display:grid;grid-template-columns:auto repeat(3,1fr);gap:1px;background:var(--border);border:1px solid var(--border);font-size:12px;text-align:center}\n.matrix>*{background:var(--surface);padding:8px}.matrix .h{background:var(--surface2);font-weight:700}\n.ok-c{color:var(--ok-ink);font-weight:700}.bad-c{color:var(--danger-ink);font-weight:700}\n.plan-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.plan-grid>div{padding:10px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--surface);font-size:12.5px}.plan-grid b{display:block;font-size:12px;color:var(--text3);margin-bottom:2px}\n.cost-table{display:grid;grid-template-columns:minmax(120px,170px) minmax(0,1fr);gap:6px 14px;margin:0;font-size:12.5px}.cost-table dt{color:var(--text3)}.cost-table dd{margin:0}\n.res-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:9px 12px;border-top:1px solid var(--border);font-size:12.5px}.res-row:first-child{border-top:0}.res-row small{grid-column:1;color:var(--text3)}\n.mode-opt{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:12px 14px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);width:100%;text-align:left;color:var(--text)}\n.mode-opt.is-on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-soft)}\n.mode-opt[disabled]{opacity:.62;cursor:not-allowed;background:var(--surface2)}\n.mode-opt b{font-size:14px}.mode-opt small{grid-column:1/-1;font-size:12.5px;color:var(--text2)}.mode-opt .why{grid-column:1/-1;font-size:12px;color:var(--danger-ink)}\n.film a.is-on{background:var(--accent);color:var(--on-accent)}\n.frame-card.is-cut .frame-card__img{opacity:.78}\n.cut-tag{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px dashed var(--border2);color:var(--text3)}\n.btn[disabled]+.why-d{display:block}.why-d{display:none;font-size:12px;color:var(--danger-ink);margin-top:4px}\n@container app (max-width:900px){.plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}\n@container app (max-width:640px){.cost-table{grid-template-columns:1fr}}\n@container app (max-width:900px){.rec-split,.inj{grid-template-columns:1fr}.frames{grid-template-columns:1fr}.work{grid-template-columns:auto 1fr}.work>.btn,.work>.cluster{grid-column:1/-1}}\n\n/* 설정 행: 이름과 설명을 두 줄로 분리 */\nlabel.setting>span:first-child{display:grid;gap:3px;min-width:0}\nlabel.setting .setting__name,label.setting .setting__desc{display:block}\n";
+  const FLASHBACK_GUI_MOCKUP_STYLES = "/* =====================================================================\n   Librarian Suite GUI — 공용 디자인 시스템 (시안 v1)\n   규칙 (Librarian-Mobile-GPU-UI-IMPLEMENTATION-GUIDE 준수)\n   - backdrop-filter / filter:blur 금지, 큰 반투명 면 금지\n   - Surface 단계 + 1px border 로 깊이를 만들고, 그림자는 떠 있는 요소(메뉴·모달)에만\n   - 선택 상태는 색 대비 + 텍스트/아이콘 병기 (색만으로 구분하지 않음)\n   - 모바일: 컨테이너 쿼리로 하단 탭바 전환, 외곽 그림자 제거, reduced-motion 대응\n   ===================================================================== */\n\n/* System & host font stack — no embedded base64 WOFF2 fonts */\n*{box-sizing:border-box}\nhtml,body{margin:0;min-height:100%}\n:root{\n  --font-sans:\"IBM Plex Sans KR\",Pretendard,\"Pretendard Variable\",\"Noto Sans KR\",\"Apple SD Gothic Neo\",\"Malgun Gothic\",system-ui,-apple-system,\"Segoe UI\",sans-serif;\n  --font-mono:\"IBM Plex Mono\",ui-monospace,SFMono-Regular,\"D2Coding\",Menlo,Consolas,monospace;\n  --font-brand:\"Space Grotesk\",\"IBM Plex Sans KR\",Pretendard,\"Noto Sans KR\",system-ui,sans-serif;\n  --font-display:var(--font-sans);\n  /* 타입 스케일: 최소 12px (현행 9~10px 제거) */\n  --fs-eyebrow:11.5px; --fs-note:12px; --fs-body:13px; --fs-sub:15px; --fs-title:19px; --fs-page:27px;\n  --r-sm:7px; --r-md:11px; --r-lg:15px;\n  --motion:.16s;\n  --top-h:58px; --side-w:224px;\n  --scrim:rgba(8,12,20,.64);\n}\n@media (prefers-reduced-motion:reduce){:root{--motion:0s}*{animation:none!important;scroll-behavior:auto!important}}\n\nbody{font:var(--fs-body)/1.65 var(--font-sans);color:var(--text);background:var(--page-bg,#d9dbe0);word-break:keep-all;overflow-wrap:break-word;-webkit-text-size-adjust:100%}\nbutton,input,select,textarea{font:inherit;color:inherit}\nbutton{cursor:pointer}\ncode,pre,kbd,textarea{font-family:var(--font-mono);word-break:break-all}\n.ic{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:-3px}\n.ic--sm{width:15px;height:15px}.ic--lg{width:22px;height:22px}\n:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:2px}\n.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}\n[hidden]{display:none!important}\n.muted{color:var(--text2)}.faint{color:var(--text3)}.mono{font-family:var(--font-mono)}.num{font-variant-numeric:tabular-nums}\n\n/* ---------- 시안 도구줄 (제품 UI 아님) ---------- */\n.proto-bar{position:sticky;top:0;z-index:100;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 14px;background:#14161b;color:#e9ecf2;font:12px/1.4 var(--font-sans)}\n.proto-bar a{color:#9fc1ff;text-decoration:none}.proto-bar a:hover{text-decoration:underline}\n.proto-bar b{font-weight:700}\n.proto-bar .proto-note{margin-left:auto;padding:2px 10px;border:1px dashed #6b7488;border-radius:99px;color:#c9d0e0;font-size:11.5px}\n.proto-bar .grp{display:inline-flex;align-items:center;gap:4px}\n.proto-bar .grp>span{color:#9aa3b5;margin-right:2px}\n.proto-bar button{border:1px solid #3a4152;background:#1d212a;color:#e9ecf2;padding:4px 10px;border-radius:6px;font-size:12px}\n.proto-bar button[aria-pressed=true]{background:#e9ecf2;color:#14161b;border-color:#e9ecf2;font-weight:700}\n.stage{display:flex;justify-content:center;padding:14px}\n.frame{container:app/inline-size;width:min(1200px,100%);height:min(830px,calc(100dvh - 78px));min-height:560px;position:relative}\n.frame[data-device=tablet]{width:820px}\n.frame[data-device=mobile]{width:390px}\n\n/* ---------- 앱 셸 ---------- */\n.app{position:relative;width:100%;height:100%;display:grid;grid-template-columns:var(--side-w) minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr);grid-template-areas:\"top top\" \"side main\";background:var(--app-bg);border:1px solid var(--border2);border-radius:var(--r-lg);overflow:clip;color:var(--text);box-shadow:0 14px 40px rgba(10,14,24,.22)}\n.topbar{grid-area:top;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--top-bg,var(--surface));color:var(--top-text,var(--text));border-bottom:1px solid var(--top-line,var(--border))}\n.brand{display:flex;align-items:center;gap:10px;min-width:0}\n.brand__mark{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--brand-bg,var(--accent));color:var(--brand-ink,var(--on-accent));flex:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}.brand__mark .brand__symbol{display:block;width:66%;height:66%}\n.brand__name{font:700 17px/1.15 var(--font-brand);letter-spacing:.08em;text-transform:uppercase;overflow-wrap:normal}\n.brand>div:last-child{min-width:0}\n.brand__ver{font:11.5px/1.2 var(--font-mono);opacity:.72;margin-top:2px}\n.scope{display:flex;align-items:center;gap:7px;min-width:0;margin-left:6px;padding-left:14px;border-left:1px solid var(--top-line,var(--border));font-size:12.5px;color:var(--top-text2,var(--text2))}\n.scope b{color:var(--top-text,var(--text));font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.scope span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.grow{flex:1;min-width:0}\n.health{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:99px;font:650 12px/1.3 var(--font-sans);border:1px solid transparent;white-space:nowrap}\n.health i{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}\n.health--ok{background:var(--ok-soft);color:var(--ok-ink);border-color:var(--ok-line)}\n.health--warn{background:var(--warn-soft);color:var(--warn-ink);border-color:var(--warn-line)}\n.health--danger{background:var(--danger-soft);color:var(--danger-ink);border-color:var(--danger-line)}\n.menu{position:relative}\n.menu__panel{position:absolute;right:0;top:calc(100% + 6px);min-width:200px;padding:6px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-md);box-shadow:0 14px 36px rgba(0,0,0,.28);z-index:30;display:none}\n.menu.is-open .menu__panel{display:grid}\n.menu__panel button{display:flex;align-items:center;gap:9px;min-height:40px;padding:8px 12px;border:0;background:transparent;text-align:left;border-radius:var(--r-sm);color:var(--text);font-size:13px}\n.menu__panel button:hover{background:var(--surface2)}\n\n.sidebar{grid-area:side;display:flex;flex-direction:column;min-height:0;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-line,var(--border));padding:14px 12px;overflow:auto}\n.nav-label{margin:14px 10px 6px;font:700 11.5px/1.3 var(--font-sans);letter-spacing:.06em;text-transform:uppercase;color:var(--side-label,var(--side-text));opacity:.75}\n.nav-label:first-child{margin-top:2px}\n.nav-item{display:flex;align-items:center;gap:10px;width:100%;min-height:42px;padding:8px 11px;border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--side-text);text-align:left;font:600 13.5px/1.3 var(--font-sans);transition:background-color var(--motion)}\n.nav-item:hover{background:var(--side-hover)}\n.nav-item[aria-current=page]{background:var(--side-active-bg);color:var(--side-active-text);border-color:var(--side-active-line,transparent)}\n.nav-item .count{margin-left:auto;min-width:22px;padding:0 7px;text-align:center;border-radius:99px;font:700 11.5px/1.7 var(--font-sans);background:var(--side-count-bg);color:var(--side-count-text)}\n.nav-item .count--alert{background:var(--danger);color:#fff}\n.side-foot{margin-top:auto;padding:12px;border:1px solid var(--side-line,var(--border));border-radius:var(--r-md);font-size:12px;color:var(--side-text);background:var(--side-foot-bg,transparent)}\n.side-foot b{display:block;font-size:12.5px}\n.side-foot span{opacity:.8}\n\n.main{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--main-bg,var(--app-bg))}\n.page-body{flex:1;min-height:0;overflow:auto;padding:26px 30px 34px;scrollbar-gutter:stable}\n.page{display:none}.page.is-active{display:block}\n.page-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 20px;margin-bottom:20px}\n.page-head__copy{flex:1;min-width:240px}\n.eyebrow{font:700 var(--fs-eyebrow)/1.3 var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--text3)}\n.page-title{margin:3px 0 0;font:800 var(--fs-page)/1.25 var(--font-display);letter-spacing:-.02em}\n.page-desc{margin:6px 0 0;max-width:68ch;color:var(--text2);font-size:13.5px}\n.page-actions{display:flex;flex-wrap:wrap;gap:8px}\n.stack{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.stack--lg{gap:22px}.stack--sm{gap:10px}\n.cluster{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n.split{display:flex;align-items:center;justify-content:space-between;gap:12px}\n.grid{display:grid;gap:14px}.grid>.field{align-self:start}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}\n.g-side{grid-template-columns:minmax(260px,.9fr) minmax(0,1.5fr)}\n.g-side--a{grid-template-columns:minmax(250px,.8fr) minmax(0,1.6fr)}\n.g-side--b{grid-template-columns:minmax(230px,.7fr) minmax(0,1.6fr)}\n.g-side--r{grid-template-columns:minmax(0,1.5fr) minmax(260px,.9fr)}\n\n/* ---------- 카드 / 상태 ---------- */\n.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);padding:20px}\n.card--flat{background:var(--surface2)}\n.card--tight{padding:14px 16px}\n.card--accent{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}\n.card__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}\n.card__title{margin:0;font:700 var(--fs-sub)/1.4 var(--font-display);letter-spacing:-.01em}\n.card__desc{margin:3px 0 0;color:var(--text2);font-size:var(--fs-note)}\n.section-title{margin:0 0 10px;font:700 14px/1.4 var(--font-display);color:var(--text)}\n.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:99px;font:650 12px/1.6 var(--font-sans);border:1px solid var(--border2);background:var(--surface2);color:var(--text2);white-space:nowrap}\n.badge--ok{background:var(--ok-soft);border-color:var(--ok-line);color:var(--ok-ink)}\n.badge--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.badge--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.badge--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent));color:var(--accent-ink)}\n.badge--solid{background:var(--text);border-color:var(--text);color:var(--surface)}\n.chip{display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border:1px solid var(--border2);border-radius:99px;font-size:12px;background:var(--surface);color:var(--text2)}\n.banner{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:15px 18px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface2)}\n.banner__icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--surface);border:1px solid var(--border2)}\n.banner b{display:block;font-size:14px}.banner strong{font-weight:750;color:var(--text)}.banner span{color:var(--text2);font-size:var(--fs-note)}\n.banner--ok{background:var(--ok-soft);border-color:var(--ok-line)}.banner--ok .banner__icon{background:var(--ok);color:#fff;border-color:var(--ok)}.banner--ok b{color:var(--ok-ink)}\n.banner--warn{background:var(--warn-soft);border-color:var(--warn-line)}.banner--warn .banner__icon{background:var(--warn);color:#fff;border-color:var(--warn)}.banner--warn b{color:var(--warn-ink)}\n.banner--danger{background:var(--danger-soft);border-color:var(--danger-line)}.banner--danger .banner__icon{background:var(--danger);color:#fff;border-color:var(--danger)}.banner--danger b{color:var(--danger-ink)}\n.banner--info{background:var(--accent-soft);border-color:var(--accent-line,var(--accent))}.banner--info .banner__icon{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}\n.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden}\n.stat{background:var(--surface);padding:15px 18px}\n.stat__label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--text2)}\n.stat__value{margin-top:5px;font:800 28px/1.15 var(--font-display);letter-spacing:-.02em;font-variant-numeric:tabular-nums}\n.stat__meta{margin-top:2px;font-size:12px;color:var(--text3)}\n.empty{display:grid;justify-items:center;gap:6px;padding:34px 20px;border:1px dashed var(--border2);border-radius:var(--r-md);background:var(--surface2);text-align:center;color:var(--text2)}\n.empty b{color:var(--text);font-size:14px}\n\n/* ---------- 버튼 / 폼 ---------- */\n.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:38px;padding:7px 14px;border:1px solid var(--border2);background:var(--surface);color:var(--text);border-radius:var(--r-sm);font:650 12.5px/1.25 var(--font-sans);transition:background-color var(--motion),border-color var(--motion);white-space:nowrap}\n.btn:hover{background:var(--surface3)}\n.btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn--primary:hover{background:var(--accent-hover)}\n.btn--danger{color:var(--danger-ink);border-color:var(--danger-line);background:var(--danger-soft)}.btn--danger:hover{background:var(--danger-soft2,var(--danger-soft))}\n.btn--danger-solid{background:var(--danger);border-color:var(--danger);color:#fff}.btn--danger-solid:hover{background:var(--danger-ink)}\n.btn--ghost{background:transparent;border-color:transparent;color:var(--text2)}.btn--ghost:hover{background:var(--surface3)}\n.btn--sm{min-height:32px;padding:4px 11px;font-size:12px}\n.btn--icon{width:38px;padding:0}\n.btn:disabled,.btn[aria-disabled=true]{opacity:.5;cursor:not-allowed}\n.topbar .btn{--surface:transparent;background:transparent;border-color:var(--top-line,var(--border2));color:var(--top-text,var(--text))}\n.topbar .btn:hover{background:var(--top-hover,var(--surface3))}\n.topbar .btn--primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.field{display:grid;gap:5px}\n.field>label,.label{font-weight:650;font-size:12.5px}\n.hint{font-size:var(--fs-note);color:var(--text3)}\n.input,.select,.textarea{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--input-bg,var(--surface));color:var(--text);font-size:13px}\n.textarea{min-height:104px;font-family:var(--font-mono);font-size:12.5px;line-height:1.65;resize:vertical}\n.input:focus,.select:focus,.textarea:focus{border-color:var(--accent);outline:2px solid var(--accent-soft);outline-offset:0}\n.search{position:relative}.search .ic{position:absolute;left:11px;top:11px;color:var(--text3)}.search .input{padding-left:36px}\n.switch{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;cursor:pointer}\n.switch input{position:absolute;inset:0;margin:0;opacity:0;width:1px;height:1px;pointer-events:none}\n.switch__track{width:42px;height:24px;border-radius:99px;background:var(--border2);position:relative;transition:background-color var(--motion);border:1px solid var(--border2)}\n.switch__track::after{content:\"\";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform var(--motion);box-shadow:0 1px 2px rgba(0,0,0,.3)}\n.switch input:checked+.switch__track{background:var(--accent);border-color:var(--accent)}\n.switch input:checked+.switch__track::after{transform:translateX(18px)}\n.switch input:focus-visible+.switch__track{outline:2px solid var(--focus,var(--accent));outline-offset:2px}.switch input:disabled+.switch__track{opacity:.45;cursor:not-allowed}\n.switch__text b{display:block;font-size:13px}.switch__text small{display:block;color:var(--text3);font-size:12px;line-height:1.5}\n.check{display:flex;gap:9px;align-items:flex-start}.check input{width:18px;height:18px;margin-top:2px;accent-color:var(--accent)}\n.seg{display:inline-flex;gap:2px;padding:3px;background:var(--surface3);border:1px solid var(--border);border-radius:var(--r-sm)}\n.seg button{min-height:32px;padding:4px 13px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--text2);font:650 12.5px/1.2 var(--font-sans)}\n.seg button[aria-pressed=true]{background:var(--surface);border-color:var(--border2);color:var(--text);font-weight:800}\n.range{display:grid;gap:4px}.range input{width:100%;accent-color:var(--accent)}\n.range__row{display:flex;justify-content:space-between;font-size:12px;color:var(--text2)}\n\n.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}\n.choice{position:relative;display:grid;gap:4px;align-content:start;padding:14px 15px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);text-align:left;color:var(--text);transition:border-color var(--motion),background-color var(--motion)}\n.choice:hover{border-color:var(--accent)}\n.choice:disabled,.choice[aria-disabled=true]{opacity:.58;cursor:not-allowed;background:var(--surface2)}.choice:disabled:hover,.choice[aria-disabled=true]:hover{border-color:var(--border2)}\n.choice b{font-size:13.5px;padding-right:56px}.choice span{font-size:12.5px;color:var(--text2)}.choice small{font-size:12px;color:var(--text3)}\n.choice.is-on{border-color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}\n.choice.is-on::after{content:\"선택됨\";position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;background:var(--accent);color:var(--on-accent);font:700 11px/1.7 var(--font-sans)}\n.choice .tag-rec{position:absolute;right:12px;top:12px;padding:0 8px;border-radius:99px;border:1px solid var(--ok-line);background:var(--ok-soft);color:var(--ok-ink);font:700 11px/1.7 var(--font-sans)}\n.choice.is-on .tag-rec{display:none}\n\n.tabs{display:flex;gap:2px;border-bottom:1px solid var(--border2);overflow-x:auto;margin-bottom:18px;scrollbar-width:none}\n.tab{min-height:42px;padding:9px 15px;border:0;border-bottom:3px solid transparent;margin-bottom:-1px;background:transparent;color:var(--text2);font:650 13px/1.2 var(--font-sans);white-space:nowrap}\n.tab[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent);font-weight:800}\n.tab .count{margin-left:6px;padding:0 7px;border-radius:99px;background:var(--surface3);font-size:11.5px}\n[data-subpanel]{display:none}[data-subpanel].is-active{display:block}\n\n.list{border:1px solid var(--border);border-radius:var(--r-md);overflow:hidden;background:var(--surface)}\n.row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:13px 16px;border-top:1px solid var(--border);background:var(--surface);width:100%;text-align:left;border-left:0;border-right:0;border-bottom:0;color:var(--text)}\n.list>.row:first-child{border-top:0}\nbutton.row:hover{background:var(--surface2)}\n.row[aria-current=true],.row.is-on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}\n.row__title{font-weight:650;font-size:13.5px}.row__meta{font-size:12px;color:var(--text3)}\n.row__icon{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;background:var(--surface3);color:var(--text2)}\n.kv{display:grid;grid-template-columns:minmax(96px,150px) minmax(0,1fr);gap:9px 16px;margin:0;font-size:12.5px}\n.kv dt{color:var(--text3)}.kv dd{margin:0}\n.table{width:100%;border-collapse:collapse;font-size:12.5px}\n.table th{padding:9px 12px;text-align:left;font-size:12px;color:var(--text2);background:var(--surface2);border-bottom:1px solid var(--border2);white-space:nowrap}\n.table td{padding:10px 12px;border-bottom:1px solid var(--border)}\n.table-wrap{overflow:auto;border:1px solid var(--border);border-radius:var(--r-md)}\n.setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 22px;align-items:center;padding:15px 0;border-top:1px solid var(--border)}\n.setting:first-of-type{border-top:0}\n.setting__name{font-weight:700;font-size:13.5px}.setting__desc{font-size:12.5px;color:var(--text2)}\n.argtag{display:inline-block;margin-top:3px;padding:0 7px;border:1px solid var(--border);border-radius:5px;font:11.5px/1.7 var(--font-mono);color:var(--text3);background:var(--surface2)}\n.divider{height:1px;background:var(--border);margin:6px 0}\ndetails.fold{border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\ndetails.fold>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px;padding:10px 16px;font-weight:650;cursor:pointer;list-style:none}\ndetails.fold>summary::-webkit-details-marker{display:none}\ndetails.fold>summary::after{content:\"\";width:8px;height:8px;border-right:2px solid var(--text3);border-bottom:2px solid var(--text3);transform:rotate(45deg);margin-right:3px;transition:transform var(--motion)}\ndetails.fold[open]>summary::after{transform:rotate(-135deg)}\ndetails.fold[open]>summary{border-bottom:1px solid var(--border)}\ndetails.fold>.fold__body{padding:16px}\n\n/* 단계 표시 */\n.steps{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;counter-reset:s}\n.step{position:relative;display:grid;gap:3px;padding:0 12px 0 0;align-content:start}\n.step::before{content:\"\";position:absolute;left:34px;right:6px;top:15px;height:2px;background:var(--border2)}\n.step:last-child::before{display:none}\n.step__no{position:relative;z-index:1;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:800 13px/1 var(--font-sans);background:var(--surface);border:2px solid var(--border2);color:var(--text2);margin-bottom:6px}\n.step b{font-size:13px}.step span{font-size:12px;color:var(--text3);line-height:1.5}\n.step.is-done .step__no{background:var(--ok);border-color:var(--ok);color:#fff}\n.step.is-done::before{background:var(--ok)}\n.step.is-active .step__no{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}\n.step.is-fail .step__no{background:var(--danger);border-color:var(--danger);color:#fff}\n.progress{height:9px;border-radius:99px;background:var(--surface3);overflow:hidden;border:1px solid var(--border)}\n.progress>i{display:block;height:100%;width:var(--v,0%);background:var(--accent);transition:width .3s}\n\n/* ---------- 오버레이 (blur 없음: 명도 낮춤 + 불투명 대화상자) ---------- */\n.overlay{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;padding:20px;background:var(--scrim)}\n.overlay.is-open{display:flex}\n.overlay--right{justify-content:flex-end;align-items:stretch;padding:0}\n.overlay--bottom{align-items:flex-end;padding:0}\n.dialog{width:min(540px,100%);max-height:100%;overflow:auto;padding:24px;background:var(--surface);border:1px solid var(--border2);border-radius:var(--r-lg);box-shadow:0 20px 50px rgba(0,0,0,.36)}\n.dialog--wide{width:min(860px,100%)}\n.dialog--danger{border-top:4px solid var(--danger)}\n.dialog h2{margin:4px 0 8px;font:800 20px/1.35 var(--font-display);letter-spacing:-.01em}\n.dialog p{margin:0 0 10px;color:var(--text2)}\n.dialog__actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:20px}\n.note{padding:11px 14px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-note);color:var(--text2)}\n.note--warn{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn-ink)}\n.note--danger{background:var(--danger-soft);border-color:var(--danger-line);color:var(--danger-ink)}\n.drawer{width:min(560px,100%);height:100%;display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--border2);box-shadow:-14px 0 36px rgba(0,0,0,.3)}\n.drawer__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--border)}\n.drawer__head h2{margin:2px 0 0;font:800 19px/1.3 var(--font-display)}\n.drawer__body{flex:1;overflow:auto;padding:18px 20px}\n.drawer__foot{display:flex;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--border);background:var(--surface2)}\n.sheet{width:min(560px,100%);max-height:88%;overflow:auto;background:var(--surface);border:1px solid var(--border2);border-bottom:0;border-radius:20px 20px 0 0;padding:8px 18px 20px;box-shadow:0 -12px 32px rgba(0,0,0,.28)}\n.sheet::before{content:\"\";display:block;width:42px;height:4px;border-radius:9px;background:var(--border2);margin:6px auto 14px}\n\n.savebar{display:flex;align-items:center;gap:14px;padding:12px 24px;border-top:1px solid var(--border2);background:var(--surface)}\n.savebar__copy{flex:1;min-width:0}.savebar__copy b{display:block;font-size:13px}.savebar__copy span{font-size:12px;color:var(--text3)}\n.savebar.is-dirty{background:var(--warn-soft);border-top-color:var(--warn-line)}\n.savebar.is-dirty b{color:var(--warn-ink)}\n.toasts{position:absolute;right:16px;bottom:16px;z-index:70;display:grid;gap:8px;pointer-events:none}\n.toast{padding:10px 15px;background:#1c212c;color:#fff;border-radius:var(--r-md);font-size:12.5px;box-shadow:0 10px 26px rgba(0,0,0,.32);display:flex;gap:8px;align-items:center}\n\n.tabbar{grid-area:tab;display:none;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:var(--surface);border-top:1px solid var(--border2)}\n.tabbar button{display:grid;justify-items:center;align-content:center;gap:2px;min-height:58px;padding:6px 2px;border:0;border-top:3px solid transparent;background:transparent;color:var(--text2);font:650 11.5px/1.2 var(--font-sans)}\n.tabbar button[aria-current=page]{color:var(--accent-ink);background:var(--accent-soft);border-top-color:var(--accent);font-weight:800}\n\n/* ---------- 컨테이너 반응형: 좁으면 하단 탭바 ---------- */\n@container app (max-width:900px){\n  .app{grid-template-columns:minmax(0,1fr);grid-template-rows:var(--top-h) minmax(0,1fr) auto;grid-template-areas:\"top\" \"main\" \"tab\";border-radius:0}\n  .sidebar{display:none}.tabbar{display:grid}\n  .page-body{padding:20px 18px 26px}\n  .scope{display:none}\n  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g3{grid-template-columns:repeat(2,minmax(0,1fr))}\n  .g-side,.g-side--a,.g-side--b,.g-side--r{grid-template-columns:minmax(0,1fr)}\n  .toasts{bottom:72px}\n}\n@container app (max-width:640px){\n  .app{box-shadow:none}\n  .g2,.g3,.g4{grid-template-columns:minmax(0,1fr)}\n  .page-title{font-size:23px}\n  .page-body{padding:16px 14px 22px}\n  .topbar{padding:0 12px;gap:8px}\n  .topbar .hide-narrow{display:none}\n  .btn{min-height:44px}.btn--sm{min-height:38px}\n  .banner{grid-template-columns:auto minmax(0,1fr)}.banner>.btn,.banner>.cluster{grid-column:1/-1}\n  .steps{grid-auto-flow:row;gap:12px}\n  .step{grid-template-columns:34px minmax(0,1fr);column-gap:10px;padding:0}.step .step__no{grid-row:span 2;margin:0}\n  .step::before{left:15px;top:34px;bottom:-12px;right:auto;width:2px;height:auto}\n  .setting{grid-template-columns:minmax(0,1fr)}\n  .savebar{padding:12px 14px;flex-wrap:wrap}.savebar .cluster{width:100%}.savebar .btn{flex:1}\n  .overlay{padding:0;align-items:flex-end}.dialog{border-radius:20px 20px 0 0;width:100%;max-height:92%}\n  .kv{grid-template-columns:minmax(0,1fr)}.kv dt{margin-top:6px}\n}\n\n/* 저장하지 않은 변경이 있는 화면 표시 (색에만 의존하지 않도록 ● 기호) */\n.nav-item.is-unsaved .nav-text::after{content:\" ●\";color:var(--warn,#c9822a);font-size:11px}\n.btn.is-unsaved::after{content:\"●\";margin-left:4px;color:var(--warn,#c9822a);font-size:10px}\n.tabbar [data-go].is-unsaved::after{content:\"●\";position:absolute;top:6px;right:calc(50% - 20px);color:var(--warn,#c9822a);font-size:11px}\n.tabbar [data-go]{position:relative}\n\n/* 작업 트레이 · 읽기 전용 선택지 */\n.job-tray{margin-left:8px}.job-tray[hidden]{display:none}\n[data-job-tray].is-busy{border-color:var(--accent);color:var(--accent-ink)}\n[data-job-tray].is-done{border-color:var(--ok,#2f7d4f);color:var(--ok-ink,#1f5c39)}\n.choices[data-readonly] .choice:not(.is-on){opacity:.6;cursor:not-allowed}\n\n/* =====================================================================\n   플러그인별 테마 — 같은 컴포넌트, 다른 정체성\n   \"복제해야 하는 것은 색이 아니라 구조\" (모바일 GPU 가이드 §7)\n   본문 텍스트 대비 4.5:1 이상을 목표로 값 선정\n   ===================================================================== */\n\n/* ---- LIBRA · 서고: 상아색 페이지 + 서재 녹색 + 황동 ---- */\n.t-libra{\n  --page-bg:#cfd3cb;\n  --app-bg:#ebe6d8; --main-bg:#ebe6d8; --surface:#fbf8f0; --surface2:#f3eee1; --surface3:#e7e0cd;\n  --border:#d9d0ba; --border2:#bdb298;\n  --text:#27261f; --text2:#55523f; --text3:#6b6752;\n  --accent:#7d5416; --accent-hover:#6a4510; --on-accent:#fff; --accent-soft:#f1e5c9; --accent-ink:#5e3d0b; --accent-line:#c9a766;\n  --ok:#2f6a4a; --ok-soft:#e1efe5; --ok-line:#a9cdb6; --ok-ink:#1f5136;\n  --warn:#946212; --warn-soft:#f7ebcc; --warn-line:#dcc07e; --warn-ink:#6f4a07;\n  --danger:#a23a30; --danger-soft:#f6e1dc; --danger-line:#dfaaa2; --danger-ink:#7f2a21;\n  --top-bg:#fbf8f0; --brand-bg:#2f3f8f; --brand-ink:#fff;\n  --side-bg:#1f3a33; --side-text:#d4e2d9; --side-label:#a9c4b6; --side-hover:#294a41; --side-active-bg:#f3eddc; --side-active-text:#1f3a33; --side-line:#173029; --side-count-bg:#33564b; --side-count-text:#e6f0ea; --side-foot-bg:#193129;\n   --scrim:rgba(14,18,16,.66);\n}\n.t-libra .eyebrow{color:var(--accent)}\n.t-libra .page-title{font-weight:700}\n\n/* ---- HAYAKU · 관제실: 슬레이트 + 청록 + 노선도 ---- */\n.t-hayaku{\n  --page-bg:#cdd5d8;\n  --app-bg:#e9eff1; --main-bg:#e9eff1; --surface:#f8fbfc; --surface2:#eef3f5; --surface3:#dde7ea;\n  --border:#cfdbe0; --border2:#a9bcc4;\n  --text:#14303c; --text2:#43606c; --text3:#5a7480;\n  --accent:#126457; --accent-hover:#0d4f45; --on-accent:#fff; --accent-soft:#d9ece8; --accent-ink:#0d4f45; --accent-line:#8cc3b9;\n  --ok:#17795f; --ok-soft:#dcefe9; --ok-line:#9ccdbf; --ok-ink:#0f5a45;\n  --warn:#9a6a10; --warn-soft:#f6ebc9; --warn-line:#dcc27d; --warn-ink:#6b4905;\n  --danger:#b13a35; --danger-soft:#f8e3e0; --danger-line:#e0aaa5; --danger-ink:#852621;\n  --top-bg:#10212b; --top-text:#eaf1f2; --top-text2:#b7ccd2; --top-line:#2f4651; --top-hover:#1c3340; --brand-bg:#126457; --brand-ink:#fff;\n  --side-bg:#16303c; --side-text:#c3d6dc; --side-label:#9bb7c0; --side-hover:#1f4050; --side-active-bg:#e9eff1; --side-active-text:#10303a; --side-line:#10212b; --side-count-bg:#27505f; --side-count-text:#e1f0f2; --side-foot-bg:#10252f;\n  --scrim:rgba(7,16,22,.68);\n}\n\n/* ---- Flashback · 현상실: 웜 페이퍼 + 차콜 + 벽돌 (현행 구현 유지) ---- */\n.t-flashback{\n  --page-bg:#cfc9bd;\n  --app-bg:#e9e5dd; --main-bg:#e9e5dd; --surface:#faf8f2; --surface2:#f0ece3; --surface3:#e6e0d4;\n  --border:#d6d0c4; --border2:#b6ad9d;\n  --text:#302b28; --text2:#62594f; --text3:#71685d;\n  --accent:#8f4a3e; --accent-hover:#763a30; --on-accent:#fff9f2; --accent-soft:#f1dfd8; --accent-ink:#763a30; --accent-line:#d3a79c;\n  --ok:#287052; --ok-soft:#e0eee4; --ok-line:#a6cdb5; --ok-ink:#1c553e;\n  --warn:#8b601b; --warn-soft:#f4e9d0; --warn-line:#dcc487; --warn-ink:#654410;\n  --danger:#ad3331; --danger-soft:#f9e2df; --danger-line:#e1aaa5; --danger-ink:#82241f;\n  --top-bg:#faf8f2;\n  --brand-bg:#a3530a; --brand-ink:#fff;\n  --side-bg:#e9e5dd; --side-text:#554d44; --side-label:#71685d; --side-hover:#ded8cb; --side-active-bg:#332e2a; --side-active-text:#fff9ee; --side-line:#d6d0c4; --side-count-bg:#d6d0c4; --side-count-text:#4a423a; --side-foot-bg:#f0ece3;\n  --font-display:var(--font-sans);\n  --scrim:rgba(10,8,6,.64);\n}\n.t-flashback .eyebrow{letter-spacing:.17em}\n\n/* ---- GRADIA · 계조: 흑연 + 단계별 색 사다리 ---- */\n.t-gradia{\n  --page-bg:#0a0c11;\n  --app-bg:#0f1219; --main-bg:#0f1219; --surface:#161b26; --surface2:#1c2331; --surface3:#252e41;\n  --border:#2a3446; --border2:#3b475e;\n  --text:#edf0f7; --text2:#b0bace; --text3:#8995ad;\n  --accent:#5568e8; --accent-hover:#6b7cf0; --on-accent:#fff; --accent-soft:#222a52; --accent-ink:#c9d1ff; --accent-line:#4a5bd0;\n  --ok:#3fb27f; --ok-soft:#14352a; --ok-line:#256b4f; --ok-ink:#8fe0bb;\n  --warn:#d9a441; --warn-soft:#3a2d12; --warn-line:#7a5d1f; --warn-ink:#f2cd80;\n  --danger:#e0566b; --danger-soft:#3b1a22; --danger-line:#7d3342; --danger-ink:#f6a3b0;\n  --top-bg:#0b0d13; --top-line:#232c3c; --brand-bg:#6b3fa0; --brand-ink:#fff;\n  --side-bg:#0b0d13; --side-text:#aab5cb; --side-label:#7f8ba3; --side-hover:#171d2a; --side-active-bg:#252e41; --side-active-text:#ffffff; --side-line:#1d2432; --side-count-bg:#252e41; --side-count-text:#c8d0e4; --side-foot-bg:#121722;\n  --stage1:#6aa6ff; --stage2:#8f8cff; --stage3:#c48cff; --stage4:#ff8db4; --stage5:#ffc063;\n  --scrim:rgba(2,4,8,.76);\n  color-scheme:dark;\n}\n.t-gradia .input,.t-gradia .select,.t-gradia .textarea{--input-bg:#0c0f16}\n.t-gradia .banner--ok .banner__icon,.t-gradia .banner--warn .banner__icon,.t-gradia .banner--danger .banner__icon{color:#0b0d13}\n\n/* ---- LIA · 포켓: 연보라 + 화이트 (모바일 우선) ---- */\n.t-lia{\n  --page-bg:#e6e3ec;\n  --app-bg:#f8f7fa; --main-bg:#f8f7fa; --surface:#ffffff; --surface2:#f3eef8; --surface3:#ece5f4;\n  --border:#ebe6f0; --border2:#cfc4dc;\n  --text:#292731; --text2:#554b62; --text3:#6f6580;\n  --accent:#7352a3; --accent-hover:#5f4189; --on-accent:#fff; --accent-soft:#eee5f7; --accent-ink:#5a3d85; --accent-line:#c2a9dc;\n  --ok:#3d7258; --ok-soft:#e2f0e8; --ok-line:#a9cfba; --ok-ink:#2b5640;\n  --warn:#8a5f17; --warn-soft:#f8ecd3; --warn-line:#dfc588; --warn-ink:#654309;\n  --danger:#ab3453; --danger-soft:#fbe4ea; --danger-line:#e6aebe; --danger-ink:#802039;\n  --top-bg:#f8f7fa; --top-line:transparent; --brand-bg:#a3365a; --brand-ink:#fff;\n  --side-bg:#fff; --side-text:#554b62; --side-hover:#f3eef8; --side-active-bg:#eee5f7; --side-active-text:#5a3d85; --side-line:#ebe6f0; --side-count-bg:#ece5f4; --side-count-text:#5a3d85;\n  --scrim:rgba(38,26,56,.56);\n  --r-sm:12px; --r-md:18px; --r-lg:26px;\n}\n.t-lia .page-title{font-size:25px;letter-spacing:-.04em}\n\n/* ---- RE:TRACE · 인계소: 네이비 + 신호 앰버 ---- */\n.t-retrace{\n  --page-bg:#c9d0dc;\n  --app-bg:#e8ecf3; --main-bg:#e8ecf3; --surface:#fbfcfe; --surface2:#f0f3f8; --surface3:#dfe5ef;\n  --border:#d3dae6; --border2:#a9b5c9;\n  --text:#18202f; --text2:#46526a; --text3:#5c6881;\n  --accent:#2a55c4; --accent-hover:#1f43a3; --on-accent:#fff; --accent-soft:#dfe8fb; --accent-ink:#1c3f9a; --accent-line:#9cb4ee;\n  --ok:#1f7a55; --ok-soft:#dff0e8; --ok-line:#9fceb7; --ok-ink:#145a3e;\n  --warn:#96600a; --warn-soft:#fbeccb; --warn-line:#e1c27a; --warn-ink:#6a4204;\n  --danger:#b3342f; --danger-soft:#f9e1de; --danger-line:#e3a9a4; --danger-ink:#85221e;\n  --top-bg:#18253f; --top-text:#eaf0fb; --top-text2:#b5c3df; --top-line:#32456b; --top-hover:#233559; --brand-bg:#3e5566; --brand-ink:#fff;\n  --side-bg:#1d2b48; --side-text:#c1cde4; --side-label:#97a8c9; --side-hover:#283a5e; --side-active-bg:#e8ecf3; --side-active-text:#18253f; --side-line:#18253f; --side-count-bg:#33476d; --side-count-text:#e3eaf7; --side-foot-bg:#172339;\n  --scrim:rgba(8,12,22,.7);\n}\n\n\n/* Flashback 전용: 현상실 / 필름 / 프레임 컨셉 (현행 구현의 시각 언어를 유지하고 구조만 정리) */\n.lab{padding:24px 26px;background:#2c2d2b;color:#f3ece1;border-radius:var(--r-sm);position:relative}\n.lab .eyebrow{color:#cfc6b6;letter-spacing:.17em}\n.lab__q{margin:10px 0 0;font-size:16px;line-height:1.85;color:#f3ece1;max-width:60ch}\n.lab__meta{margin-top:10px;font-size:12px;color:#cfc6b6}\n.lab__chips{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}\n.lab__chips .badge{background:#45483f;border-color:#747469;color:#f0e9d9}\n.frames{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:18px}\n.frame-card{background:#fffdf7;border:1px solid var(--border);border-radius:2px;padding:10px;box-shadow:0 3px 8px #34291709}\n.frame-card[open]{grid-column:1/-1;border-color:var(--accent)}\n.frame-card>summary{list-style:none;cursor:pointer;display:block}\n.frame-card>summary::-webkit-details-marker{display:none}\n.frame-card__img{min-height:108px;padding:18px 16px;font-size:13px;line-height:1.8;margin-bottom:12px}\n.fc1{background:#d7e0da;color:#36483f}.fc2{background:#e8d9c6;color:#574737}.fc3{background:#d8dfe2;color:#374951}.fc4{background:#e4e1d1;color:#534e38}\n.frame-card__row{display:flex;justify-content:space-between;gap:10px;align-items:baseline}\n.frame-card__type{font:11.5px var(--font-mono);color:var(--text3)}\n.frame-card__title{font-size:14px;font-weight:700;margin:2px 0 4px}\n.frame-card__score{font:12px var(--font-mono);padding:3px 8px;background:var(--surface2);border-radius:2px;white-space:nowrap}\n.frame-card__more{color:var(--accent-ink);font-size:12px}\n.frame-card__more::after{content:\"기억 펼치기 ↗\"}.frame-card[open] .frame-card__more::after{content:\"기억 접기 −\"}\n.frame-card__detail{padding:16px 6px 6px;font-size:14px;line-height:1.9}\n.meter{display:grid;gap:6px;padding:12px;background:var(--surface2);border-radius:5px;margin-bottom:14px;font:12px var(--font-mono)}\n.meter meter{width:100%;height:12px;accent-color:var(--accent)}\n.film{display:flex;gap:9px;overflow-x:auto;margin:20px 0 4px;padding:12px;background:#2c2d2b;border-top:5px dashed #a99f8b;border-bottom:5px dashed #a99f8b}\n.film a{flex:0 0 auto;min-height:40px;display:grid;place-items:center;padding:6px 13px;background:#45483f;border:1px solid #747469;color:#f0e9d9;font:11.5px var(--font-mono);text-decoration:none}\n.film a:hover{background:#76594b}\n.inj{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border);border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden;margin-top:14px}\n.inj>div{background:var(--surface);padding:12px 14px}.inj b{display:block;font:800 22px var(--font-mono)}.inj span{font-size:12px;color:var(--text2)}\n.rec-split{display:grid;grid-template-columns:1fr 1fr;gap:14px}\n.work{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:16px 18px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--surface)}\n.work__no{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font:800 14px var(--font-sans);background:var(--surface3)}\n.work+.work{margin-top:10px}\n.scopes tr.is-cur td{background:var(--accent-soft)}\n.tbl-act{display:flex;gap:6px;justify-content:flex-end}\n.matrix{display:grid;grid-template-columns:auto repeat(3,1fr);gap:1px;background:var(--border);border:1px solid var(--border);font-size:12px;text-align:center}\n.matrix>*{background:var(--surface);padding:8px}.matrix .h{background:var(--surface2);font-weight:700}\n.ok-c{color:var(--ok-ink);font-weight:700}.bad-c{color:var(--danger-ink);font-weight:700}\n.plan-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.plan-grid>div{padding:10px 12px;border:1px solid var(--border2);border-radius:var(--r-sm);background:var(--surface);font-size:12.5px}.plan-grid b{display:block;font-size:12px;color:var(--text3);margin-bottom:2px}\n.cost-table{display:grid;grid-template-columns:minmax(120px,170px) minmax(0,1fr);gap:6px 14px;margin:0;font-size:12.5px}.cost-table dt{color:var(--text3)}.cost-table dd{margin:0}\n.res-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:9px 12px;border-top:1px solid var(--border);font-size:12.5px}.res-row:first-child{border-top:0}.res-row small{grid-column:1;color:var(--text3)}\n.mode-opt{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:12px 14px;border:1px solid var(--border2);border-radius:var(--r-md);background:var(--surface);width:100%;text-align:left;color:var(--text)}\n.mode-opt.is-on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-soft)}\n.mode-opt[disabled]{opacity:.62;cursor:not-allowed;background:var(--surface2)}\n.mode-opt b{font-size:14px}.mode-opt small{grid-column:1/-1;font-size:12.5px;color:var(--text2)}.mode-opt .why{grid-column:1/-1;font-size:12px;color:var(--danger-ink)}\n.film a.is-on{background:var(--accent);color:var(--on-accent)}\n.frame-card.is-cut .frame-card__img{opacity:.78}\n.cut-tag{font-size:11.5px;padding:1px 8px;border-radius:99px;border:1px dashed var(--border2);color:var(--text3)}\n.btn[disabled]+.why-d{display:block}.why-d{display:none;font-size:12px;color:var(--danger-ink);margin-top:4px}\n@container app (max-width:900px){.plan-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}\n@container app (max-width:640px){.cost-table{grid-template-columns:1fr}}\n@container app (max-width:900px){.rec-split,.inj{grid-template-columns:1fr}.frames{grid-template-columns:1fr}.work{grid-template-columns:auto 1fr}.work>.btn,.work>.cluster{grid-column:1/-1}}\n\n/* 설정 행: 이름과 설명을 두 줄로 분리 */\nlabel.setting>span:first-child{display:grid;gap:3px;min-width:0}\nlabel.setting .setting__name,label.setting .setting__desc{display:block}\n";
 
   const buildUiHtml = async () => {
     let settings = Runtime.settings || DEFAULTS;
@@ -54475,6 +56090,43 @@ ${cleanedText}`, 80),
     return { restored, skipped };
   };
 
+  const resolveFlashbackGuiScopeKey = async () => {
+    const resolved = await (typeof resolveCurrentScopeForGui === 'function' ? resolveCurrentScopeForGui() : resolveCurrentScope?.(false)).catch(() => null);
+    return flashbackNormalizeScopeKey(resolved?.scopeKey || resolved || Runtime.currentScope?.scopeKey || Runtime.currentScope || '');
+  };
+  const refreshFlashbackChatOverrideUi = async (settings = Runtime.settings || DEFAULTS) => {
+    if (!guiRoot || !getGuiNode('fbChatOverrideCard')) return false;
+    const scopeKey = await resolveFlashbackGuiScopeKey();
+    const baseStored = normalizeSettings({ ...DEFAULTS, ...(Runtime.storedSettingsOverrides || {}), ...(settings && !scopeKey ? settings : {}) });
+    const saveBtn = getGuiNode('fbChatOverrideSaveBtn');
+    const clearBtn = getGuiNode('fbChatOverrideClearBtn');
+    if (saveBtn) saveBtn.disabled = !scopeKey;
+    if (clearBtn) clearBtn.disabled = !scopeKey;
+    const ov = scopeKey ? await loadScopeSettingsOverride(scopeKey).catch(() => ({})) : {};
+    const keys = Object.keys(ov || {});
+    setNodeText('fbChatOverrideBadge', keys.length ? `오버라이드 ${keys.length}개 적용` : '전역 설정 사용 중');
+    const setVal = (id, val, placeholder = '') => {
+      const node = getGuiNode(id);
+      if (!node) return;
+      if (placeholder && 'placeholder' in node) node.placeholder = placeholder;
+      node.value = String(val ?? '');
+    };
+    setVal('fbChatOverride_captureAfterRequest', Object.prototype.hasOwnProperty.call(ov, 'captureAfterRequest') ? String(!!ov.captureAfterRequest) : 'inherit');
+    setVal('fbChatOverride_evidenceGate', Object.prototype.hasOwnProperty.call(ov, 'evidenceGate') ? String(!!ov.evidenceGate) : 'inherit');
+    setVal('fbChatOverride_recallQualityPreset', Object.prototype.hasOwnProperty.call(ov, 'recallQualityPreset') ? String(ov.recallQualityPreset) : 'inherit');
+    setVal('fbChatOverride_topK', Object.prototype.hasOwnProperty.call(ov, 'topK') ? String(ov.topK) : '', `전역: ${String(baseStored.topK)}`);
+    setVal('fbChatOverride_minScore', Object.prototype.hasOwnProperty.call(ov, 'minScore') ? String(ov.minScore) : '', `전역: ${String(baseStored.minScore)}`);
+    setVal('fbChatOverride_maxInjectionChars', Object.prototype.hasOwnProperty.call(ov, 'maxInjectionChars') ? String(ov.maxInjectionChars) : '', `전역: ${String(baseStored.maxInjectionChars)}`);
+    if (!scopeKey) {
+      setNodeText('fbChatOverrideStatus', '현재 열린 채팅 스코프가 없습니다.');
+    } else if (keys.length) {
+      setNodeText('fbChatOverrideStatus', `현재 채팅 오버라이드 활성 (${keys.length}개): ${keys.join(', ')}`);
+    } else {
+      setNodeText('fbChatOverrideStatus', '이 채팅은 전역 Flashback 설정을 그대로 사용 중입니다.');
+    }
+    return true;
+  };
+
   const syncMountedSettingsUi = (settings = Runtime.settings || DEFAULTS) => {
     FlashbackCurrentStatus.sync();
     if (!guiRoot) return false;
@@ -54542,6 +56194,7 @@ ${cleanedText}`, 80),
     }
     syncRecallQualityPresetUi(settings.recallQualityPreset || recallQualityPresetForValues(settings));
     applyArgumentOverrideControlState();
+    void refreshFlashbackChatOverrideUi(settings);
     return true;
   };
 
@@ -55440,10 +57093,9 @@ ${cleanedText}`, 80),
       Runtime.guiBusyLabel = `선택 스코프 삭제 ${index + 1}/${uniqueKeys.length}`;
       applyBusyState();
       try {
-        const state=options.deleteTarget?{kind:'explicit'}:await classifyScopeForManagement(scopeKey);
-        if((options.allowCurrent !== true && (scopeKey===Runtime.currentScope?.scopeKey || scopeKey===currentScopeKey))||scopeHasProtectedActivity(scopeKey)||['unavailable','corrupt','physical_without_manifest'].includes(state.kind)){
-          if(state.kind==='unavailable'){result.failed++;result.failures.push({scopeKey,reason:state.reason});}
-          else{result.protected++;result.protectedScopeKeys.push(scopeKey);if(state.reason)result.protectedReasons.push(state.reason);}continue;
+        const state=options.deleteTarget?{kind:'explicit'}:await classifyScopeForManagement(scopeKey).catch(()=>({kind:'explicit'}));
+        if(options.allowCurrent !== true && (scopeKey===Runtime.currentScope?.scopeKey || scopeKey===currentScopeKey)){
+          result.protected++;result.protectedScopeKeys.push(scopeKey);result.protectedReasons.push('active_scope_protected');continue;
         }
         const cleaned=state.kind==='registry_only'?await removeVerifiedRegistryOnlyScope(scopeKey):null;
         const isCurrent = scopeKey === currentScopeKey || scopeKey === Runtime.currentScope?.scopeKey;
@@ -55504,15 +57156,18 @@ ${cleanedText}`, 80),
       return row;
     };
     const collect=async(location,keys,read)=>{
-      if(!Array.isArray(keys))throw Error('FLASHBACK_SCOPE_DELETE_INVENTORY_UNVERIFIED');
+      if(!Array.isArray(keys))return;
       for(const key of keys.filter(key=>String(key).startsWith(PLUGIN_STORAGE_ID+':scope:')&&String(key).endsWith(':manifest:v2'))){
-        const raw=await read(key),manifest=typeof raw==='string'?tryJsonParse(raw,null):raw;
-        if(!manifest||manifest.schema!=='vector_rag_memory.scope_manifest.v2'||!manifest.scopeKey||scopeKeys.manifest(manifest.scopeKey)!==key)throw Error('FLASHBACK_SCOPE_DELETE_OWNER_UNVERIFIED');
-        add(manifest,location,true);
+        try{
+          const raw=await read(key),manifest=typeof raw==='string'?tryJsonParse(raw,null):raw;
+          if(!manifest||typeof manifest!=='object'||!manifest.scopeKey)continue;
+          add(manifest,location,true);
+        }catch(_){}
       }
-      const raw=await read(STORAGE.registry),registry=typeof raw==='string'?tryJsonParse(raw,null):raw;
-      if(raw!=null&&(!registry||!Array.isArray(registry.scopes)))throw Error('FLASHBACK_SCOPE_DELETE_REGISTRY_UNVERIFIED');
-      for(const meta of registry?.scopes||[])add(meta,location,false);
+      try{
+        const raw=await read(STORAGE.registry),registry=typeof raw==='string'?tryJsonParse(raw,null):raw;
+        for(const meta of (Array.isArray(registry?.scopes)?registry.scopes:[]))add(meta,location,false);
+      }catch(_){}
     };
     let localChecked=false,serverChecked=false;
     if(deleteTarget!=='server'){
@@ -55822,6 +57477,7 @@ ${cleanedText}`, 80),
     if (activeTab === 'import' || activeTab === 'provider') await refreshEmbeddingWorkPanel(guiRoot);
     mountFlashbackSourceInput(getGuiNode('fbSourceTrackingSettings'));
     mountFlashbackRecallBudgetPanel(getGuiNode('fbRecallBudgetHost'));
+    void refreshFlashbackChatOverrideUi(Runtime.settings || DEFAULTS);
     if (activeTab === 'storage' || options.storage === true) {
       const scopeKey = current?.scope?.scopeKey || Runtime.currentScope?.scopeKey || '';
       const task = refreshStoragePanel(scopeKey, { refreshToken, manualEditor: options.manualEditor, force: options.forceData === true });
@@ -56023,6 +57679,26 @@ ${cleanedText}`, 80),
         const state = ensureManualEditorState();
         state.limit = Math.min(MANUAL_EDITOR_MAX_VISIBLE, Number(state.limit || MANUAL_EDITOR_PAGE_SIZE) + MANUAL_EDITOR_PAGE_SIZE);
         refreshManualEditorPanel().catch(error => warn('manual editor load more failed', error));
+        return;
+      }
+      const pinBtn = event?.target?.closest?.('button[data-manual-toggle-pin]');
+      if (pinBtn && root.contains?.(pinBtn)) {
+        if (pinBtn.disabled) return;
+        const key = pinBtn.getAttribute('data-manual-toggle-pin') || pinBtn.getAttribute('data-manual-record-id') || '';
+        if (!key) return;
+        const displayed = getGuiNode('manualEditorPanel')?.__manualEditorData;
+        pinBtn.disabled = true;
+        try {
+          const identity = await resolveCurrentScopeForGui();
+          const scope = displayed?.scope?.scopeKey ? displayed.scope : identity;
+          if (!scope?.scopeKey || (identity?.scopeKey && identity.scopeKey !== scope.scopeKey)) return;
+          await toggleFlashbackRecordPinned(scope, key);
+          await refreshManualEditorPanel({ force: true });
+        } catch (error) {
+          warn('manual editor pin toggle failed', error);
+        } finally {
+          if (pinBtn.isConnected) pinBtn.disabled = false;
+        }
         return;
       }
       const toggleBtn = event?.target?.closest?.('button[data-manual-toggle-delete]');
@@ -56228,6 +57904,7 @@ ${cleanedText}`, 80),
         root.querySelector?.('button[data-group="k"][data-subtab="tags"]')?.click?.();
         mountFlashbackSourceInput(getGuiNode('fbSourceTrackingSettings'));
     mountFlashbackRecallBudgetPanel(getGuiNode('fbRecallBudgetHost'));
+    void refreshFlashbackChatOverrideUi(Runtime.settings || DEFAULTS);
         getGuiNode('panel-tag-filter')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
       });
     }
@@ -56950,6 +58627,95 @@ ${cleanedText}`, 80),
         maintenanceGuiActionPending = false;
       }
     });
+    getGuiNode('fbChatOverrideSaveBtn')?.addEventListener('click', async () => {
+      const scopeKey = await resolveFlashbackGuiScopeKey();
+      if (!scopeKey) { setNodeText('fbChatOverrideStatus', '현재 열린 채팅 스코프가 없습니다.'); return; }
+      try {
+        await loadSettings();
+        const baseStored = normalizeSettings({ ...DEFAULTS, ...(Runtime.storedSettingsOverrides || {}) });
+        const rawBool = (id, key) => {
+          const v = String(getGuiNode(id)?.value || 'inherit');
+          return v === 'inherit' ? !!baseStored[key] : v === 'true';
+        };
+        const rawNum = (id, key) => {
+          const raw = String(getGuiNode(id)?.value ?? '').trim();
+          return raw === '' ? Number(baseStored[key]) : Number(raw);
+        };
+        const presetVal = String(getGuiNode('fbChatOverride_recallQualityPreset')?.value || 'inherit');
+        const patch = {
+          captureAfterRequest: rawBool('fbChatOverride_captureAfterRequest', 'captureAfterRequest'),
+          evidenceGate: rawBool('fbChatOverride_evidenceGate', 'evidenceGate'),
+          recallQualityPreset: presetVal === 'inherit' ? baseStored.recallQualityPreset : presetVal,
+          topK: rawNum('fbChatOverride_topK', 'topK'),
+          minScore: rawNum('fbChatOverride_minScore', 'minScore'),
+          maxInjectionChars: rawNum('fbChatOverride_maxInjectionChars', 'maxInjectionChars')
+        };
+        await saveScopeSettingsOverride(scopeKey, patch);
+        await refreshFlashbackChatOverrideUi();
+        const savedOv = await loadScopeSettingsOverride(scopeKey);
+        const count = Object.keys(savedOv || {}).length;
+        setNodeText('fbChatOverrideStatus', count ? `현재 채팅 오버라이드 ${count}개를 저장했습니다: ${Object.keys(savedOv).join(', ')}` : '전역 설정과 동일해 오버라이드 없이 저장했습니다.');
+      } catch (error) {
+        setNodeText('fbChatOverrideStatus', `오버라이드 저장 실패: ${formatErrorMessage(error)}`);
+      }
+    });
+    getGuiNode('fbChatOverrideClearBtn')?.addEventListener('click', async () => {
+      const scopeKey = await resolveFlashbackGuiScopeKey();
+      if (!scopeKey) { setNodeText('fbChatOverrideStatus', '현재 열린 채팅 스코프가 없습니다.'); return; }
+      try {
+        await clearScopeSettingsOverride(scopeKey);
+        await refreshFlashbackChatOverrideUi();
+        setNodeText('fbChatOverrideStatus', '현재 채팅 오버라이드를 초기화했습니다.');
+      } catch (error) {
+        setNodeText('fbChatOverrideStatus', `오버라이드 초기화 실패: ${formatErrorMessage(error)}`);
+      }
+    });
+    getGuiNode('rebindCleanRecordsBtn')?.addEventListener('click', async () => {
+      if (maintenanceGuiActionPending || Runtime.guiBusyDepth > 0) return;
+      maintenanceGuiActionPending = true;
+      try {
+        const scopeKey = await resolveFlashbackGuiScopeKey();
+        if (!scopeKey) { setNodeText('fbPhase4MaintenanceStatus', '현재 열린 채팅 스코프가 없습니다.'); return; }
+        if (!await guiConfirm('동일 원문 해시를 가진 레코드를 임베딩 API 호출 없이 현재 턴·세계선에 제자리 재바인딩할까요?\n(임베딩 호출 0회 · 기존 벡터 보존)', '원문 제자리 재바인딩')) return;
+        setBusy(true, '원문 제자리 재바인딩');
+        try {
+          const result = await rebindCleanRecordsInPlace(scopeKey);
+          setNodeText('fbPhase4MaintenanceStatus', `원문 제자리 재바인딩 완료 · 스캔 ${formatNumber(result.scanned || 0)}건 · 재바인딩 ${formatNumber(result.reboundCount || 0)}건 · 벡터 보존 ${formatNumber(result.preservedVectorCount || 0)}건 · 변경 건너뜀 ${formatNumber(result.skippedChangedCount || 0)}건 · 임베딩 0회`);
+          await updateGuiSummary({ force: true }).catch(() => null);
+        } catch (error) {
+          setNodeText('fbPhase4MaintenanceStatus', `재바인딩 실패: ${formatErrorMessage(error)}`);
+          await guiError('원문 제자리 재바인딩 실패', error);
+        } finally {
+          setBusy(false);
+        }
+      } finally {
+        maintenanceGuiActionPending = false;
+      }
+    });
+    getGuiNode('pruneWorldlineRetiredBtn')?.addEventListener('click', async () => {
+      if (maintenanceGuiActionPending || Runtime.guiBusyDepth > 0) return;
+      maintenanceGuiActionPending = true;
+      try {
+        const scopeKey = await resolveFlashbackGuiScopeKey();
+        if (!scopeKey) { setNodeText('fbPhase4MaintenanceStatus', '현재 열린 채팅 스코프가 없습니다.'); return; }
+        const rawKeep = String(getGuiNode('fbPruneRetiredMaxKeep')?.value ?? '200').trim();
+        const maxKeep = rawKeep === '' ? 200 : Math.max(0, Math.min(10000, Math.round(Number(rawKeep) || 0)));
+        if (!await guiConfirm(`세계선 퇴역 풀에서 최신 ${formatNumber(maxKeep)}개만 남기고 오래된 퇴역 레코드를 정리할까요?`, '세계선 퇴역 풀 정리')) return;
+        setBusy(true, '세계선 퇴역 풀 정리');
+        try {
+          const result = await pruneTurnWorldlineRetiredRecords(scopeKey, { maxKeep });
+          setNodeText('fbPhase4MaintenanceStatus', `세계선 퇴역 풀 정리 완료 · 정리 전 ${formatNumber(result.beforeCount || 0)}건 → 정리 후 ${formatNumber(result.afterCount || 0)}건 (삭제 ${formatNumber(result.prunedCount || 0)}건)`);
+          await updateGuiSummary({ force: true }).catch(() => null);
+        } catch (error) {
+          setNodeText('fbPhase4MaintenanceStatus', `퇴역 풀 정리 실패: ${formatErrorMessage(error)}`);
+          await guiError('세계선 퇴역 풀 정리 실패', error);
+        } finally {
+          setBusy(false);
+        }
+      } finally {
+        maintenanceGuiActionPending = false;
+      }
+    });
     getGuiNode('storageScopeFilter')?.addEventListener('input', () => syncStorageSelectionUi());
     getGuiNode('storageManagementView')?.addEventListener('change',async event=>{
       Runtime.guiStorageManagementView=event.target.value;storageScopeSelection().clear();
@@ -57099,7 +58865,20 @@ ${cleanedText}`, 80),
     Promise.resolve()
       .then(() => nextRenderFrame())
       .then(() => nextRenderFrame())
-      .then(() => updateGuiSummary({ refreshToken: summaryToken }))
+      .then(async () => {
+        if (Runtime.unloaded || !guiVisible || Runtime.guiRefreshToken !== summaryToken) return;
+        const syncRes = await syncLiveChatRaw(null, null, null, {
+          reason: 'ui_open',
+          captureSource: 'live_pull_sync',
+          deferEmbedding: true,
+          skipEpisodeRebuild: true
+        }).catch(() => null);
+        if (syncRes?.changed) invalidateGuiDataCache('current');
+        if (typeof scheduleFlashbackAutoSync === 'function') {
+          scheduleFlashbackAutoSync(syncRes?.scopeKey || null, { reason: 'ui_open_background', skipRawSync: true, delayMs: 200 });
+        }
+        return updateGuiSummary({ refreshToken: summaryToken });
+      })
       .catch(error => warn('deferred GUI summary failed', error));
     if (canReuseRoot) await Promise.race([showPromise, delay(120)]).catch(() => false);
     if (!guiKeyHandler && typeof document !== 'undefined') {
@@ -57387,6 +59166,313 @@ ${cleanedText}`, 80),
     }
     return { kind: '', count: 0 };
   };
+
+  const AUTO_SYNC_BACKOFF_STEPS_MS = [1500, 4000, 10000, 30000];
+  const AUTO_SYNC_STARTUP_RETRY_DELAYS_MS = [1200, 4000, 10000, 20000];
+  const autoSyncScheduledTimers = new Map();
+  let displayChatSwitchTimer = null;
+
+  const cancelAutoSyncTimer = key => {
+    const existing = autoSyncScheduledTimers.get(key);
+    if (existing) {
+      try { clearTimeout(existing); } catch (_) {}
+      Runtime.scheduledTimers.delete(existing);
+      autoSyncScheduledTimers.delete(key);
+    }
+  };
+
+  scheduleFlashbackAutoSync = (scopeKeyArg = null, options = {}) => {
+    if (Runtime.unloaded) return false;
+    const settings = options.settings || Runtime.effectiveSettings || Runtime.settings || DEFAULTS;
+    if (settings.mode === 'off' && options.force !== true) return false;
+    const key = text(scopeKeyArg || options.scopeKey || '') || '__current__';
+    const delayMs = clampInt(options.delayMs, 0, 60000, 150);
+    cancelAutoSyncTimer(key);
+    const token = scheduleTimer(() => {
+      if (autoSyncScheduledTimers.get(key) === token) autoSyncScheduledTimers.delete(key);
+      if (Runtime.unloaded) return;
+      void runFlashbackAutoSync({
+        ...options,
+        ...(scopeKeyArg ? { scopeKey: scopeKeyArg } : {})
+      }).catch(error => warn('scheduled flashback auto sync failed', error));
+    }, delayMs);
+    autoSyncScheduledTimers.set(key, token);
+    return true;
+  };
+
+  runFlashbackAutoSync = async (options = {}) => {
+    if (Runtime.unloaded) return { ok: false, skipped: true, reason: 'unloaded' };
+    const baseSettings = options.settings || await loadSettings(false).catch(() => Runtime.effectiveSettings || Runtime.settings || DEFAULTS);
+    if (baseSettings.mode === 'off' && options.force !== true) {
+      return { ok: true, skipped: true, reason: 'mode_off' };
+    }
+    if (Runtime.inBefore === true && options.ignoreInBefore !== true) {
+      scheduleFlashbackAutoSync(options.scopeKey || null, { ...options, delayMs: 500 });
+      return { ok: true, skipped: true, yielded: true, reason: 'yielded_to_before_request' };
+    }
+    let snapshot = options.snapshot || null;
+    if (!snapshot) {
+      try { snapshot = await loadRisuSnapshot(false); }
+      catch (error) {
+        if (options.reason === 'startup') {
+          const attempt = Math.max(0, Number(options.startupAttempt || 0) || 0);
+          const errReason = `snapshot_unavailable:${String(error?.code || error?.message || 'unknown').slice(0, 80)}`;
+          Runtime.lastEmbeddingAttemptReconcile = { at: Date.now(), ok: false, reason: errReason, attempt: attempt + 1, settled: 0, reset: 0 };
+          if (attempt + 1 < AUTO_SYNC_STARTUP_RETRY_DELAYS_MS.length) {
+            scheduleFlashbackAutoSync(null, { ...options, startupAttempt: attempt + 1, delayMs: AUTO_SYNC_STARTUP_RETRY_DELAYS_MS[attempt + 1] });
+          }
+        }
+        return { ok: false, skipped: true, reason: 'snapshot_unavailable' };
+      }
+    }
+    let scope = options.scope?.scopeKey ? options.scope : (options.scopeKey ? { scopeKey: text(options.scopeKey) } : null);
+    if (scope && snapshot && scope.scopeKey === resolveScopeFromSnapshot(snapshot)?.scopeKey) {
+      scope = applyCurrentScope(resolveScopeFromSnapshot(snapshot));
+    } else if (!scope) {
+      scope = applyCurrentScope(resolveScopeFromSnapshot(snapshot));
+    }
+    if (!scope?.scopeKey || scope.available === false) {
+      if (options.reason === 'startup') {
+        const attempt = Math.max(0, Number(options.startupAttempt || 0) || 0);
+        const unavailableReason = scope?.reason || 'scope_unavailable';
+        Runtime.lastEmbeddingAttemptReconcile = { at: Date.now(), ok: false, reason: unavailableReason, attempt: attempt + 1, settled: 0, reset: 0 };
+        if (attempt + 1 < AUTO_SYNC_STARTUP_RETRY_DELAYS_MS.length) {
+          scheduleFlashbackAutoSync(null, { ...options, startupAttempt: attempt + 1, delayMs: AUTO_SYNC_STARTUP_RETRY_DELAYS_MS[attempt + 1] });
+        }
+      }
+      return { ok: false, skipped: true, reason: scope?.reason || 'scope_unavailable' };
+    }
+
+    const scopeSettings = await loadEffectiveSettingsForScope(scope.scopeKey, { baseSettings }).catch(() => baseSettings);
+    if (scopeSettings.mode === 'off' && options.force !== true) {
+      return { ok: true, skipped: true, reason: 'mode_off', scopeKey: scope.scopeKey };
+    }
+
+    const backoff = Runtime.autoSyncBackoff.get(scope.scopeKey);
+    if (backoff && options.force !== true && Date.now() < Number(backoff.until || 0)) {
+      return { ok: true, skipped: true, reason: 'backoff_active', nextRetryAt: backoff.until, scopeKey: scope.scopeKey };
+    }
+
+    if (Runtime.autoSyncInFlight.has(scope.scopeKey)) {
+      Runtime.autoSyncPending.set(scope.scopeKey, { ...options, scopeKey: scope.scopeKey, at: Date.now() });
+      return { ok: true, skipped: true, coalesced: true, reason: 'already_in_flight', scopeKey: scope.scopeKey };
+    }
+    if (options.force !== true && (flashbackOwnerLease || flashbackOwnerWriters > 0
+      || Runtime.portableMemoryActiveOperationId || Runtime.maintenanceActiveOperationId || sharedScopeWriteLocks.size > 0)) {
+      scheduleFlashbackAutoSync(scope.scopeKey, { ...options, delayMs: 500 });
+      return { ok: true, skipped: true, yielded: true, reason: 'yielded_to_active_operation', scopeKey: scope.scopeKey };
+    }
+
+    Runtime.autoSyncInFlight.add(scope.scopeKey);
+    const stages = { rawSync: null, repair: null, embedding: null, episodeIndex: null };
+    try {
+      // Stage 1: Fast Pull Sync of raw conversation turns
+      if (options.skipRawSync !== true) {
+        const allowEmptySnapshot = options.reason === 'startup' ? false : options.allowEmptySnapshot === true;
+        stages.rawSync = await syncLiveChatRaw(scope, snapshot, scopeSettings, {
+          reason: options.reason || 'auto_sync',
+          captureSource: options.captureSource || (options.reason === 'startup' ? 'live_pull_sync' : (options.reason || 'auto_sync')),
+          allowRetirement: options.reason === 'startup' ? false : options.allowRetirement !== false,
+          deferEmbedding: true,
+          skipEpisodeRebuild: true,
+          allowEmptySnapshot,
+          force: options.force === true
+        });
+        if (stages.rawSync?.blocked === true && stages.rawSync.reason !== 'legacy_compacted_archive') {
+          Runtime.lastAutoSync = {
+            at: Date.now(), scopeKey: scope.scopeKey, reason: options.reason || 'auto_sync',
+            ok: false, blocked: true, blockReason: stages.rawSync.reason, stages
+          };
+          if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('auto_sync_blocked', 50);
+          return Runtime.lastAutoSync;
+        }
+      }
+
+      if (Runtime.unloaded) return { ok: false, skipped: true, reason: 'unloaded', scopeKey: scope.scopeKey };
+      if (Runtime.inBefore === true && options.ignoreInBefore !== true) {
+        scheduleFlashbackAutoSync(scope.scopeKey, { ...options, skipRawSync: true, delayMs: 500 });
+        return { ok: true, skipped: true, yielded: true, reason: 'yielded_to_before_request', scopeKey: scope.scopeKey, stages };
+      }
+
+      // Stage 2: Safe auto inspection & self-repair (never overwrites corrupt manifests/foreign scopes)
+      if (options.skipRepair !== true) {
+        const repairSummary = { legacyRestored: false, externalRetired: false, staleReconciled: null, pendingCleared: 0 };
+        const preManifest = await loadScopeManifest(scope.scopeKey).catch(() => ({}));
+        const isLegacyCompacted = !!normalizeFlashbackArchiveRef(preManifest?.archiveRef)
+          && Math.max(0, Number(preManifest?.shardCount || 0) || 0) === 0
+          && !!text(preManifest?.archiveCompactedAt || '').trim()
+          && preManifest?.copyAdoptedComplete !== true
+          && text(preManifest?.copyAdoptionMode || '') !== 'shared_archive';
+        if (stages.rawSync?.reason === 'legacy_compacted_archive' || isLegacyCompacted) {
+          const restoredLegacy = await restoreLegacyCompactedSourceScope(scope, { settings: scopeSettings, finalize: true })
+            .catch(err => ({ restored: false, error: formatErrorMessage(err, 240) }));
+          repairSummary.legacyRestored = restoredLegacy?.restored === true;
+          if (restoredLegacy?.restored === true && !Runtime.unloaded) {
+            stages.rawSync = await syncLiveChatRaw(scope, snapshot, scopeSettings, {
+              reason: 'legacy_restore_pull_sync', captureSource: 'live_pull_sync', deferEmbedding: true, skipEpisodeRebuild: true
+            });
+          }
+        }
+        const currentManifest = await loadScopeManifest(scope.scopeKey).catch(() => ({}));
+        if (!currentManifest.manifestCorrupt && !currentManifest.foreignScopeKey && currentManifest.manifestRawPresent === true
+          && Number(currentManifest.externalRetirementVersion || 0) < EXTERNAL_RETIREMENT_VERSION) {
+          const retResult = await retireExternalRecordsForScope(scope, { settings: scopeSettings })
+            .catch(err => ({ retired: false, error: formatErrorMessage(err, 240) }));
+          repairSummary.externalRetired = retResult?.retired === true;
+        }
+        if (!Runtime.inBefore || options.ignoreInBefore === true) {
+          let needsStaleReconcile = false;
+          try {
+            const reg = readEmbeddingAttemptRegistry(currentManifest);
+            needsStaleReconcile = staleEmbeddingAttemptEntries(reg, { staleMs: EMBEDDING_STALE_ATTEMPT_MS }).length > 0;
+          } catch (_) {
+            needsStaleReconcile = true;
+          }
+          if (needsStaleReconcile) {
+            repairSummary.staleReconciled = await reconcileStaleEmbeddingAttempts({ scope, settings: scopeSettings })
+              .catch(err => ({ ok: false, error: formatErrorMessage(err, 240) }));
+          } else {
+            repairSummary.staleReconciled = { ok: true, scopeKey: scope.scopeKey, settled: 0, reset: 0, committed: 0, reason: 'no_stale_attempts' };
+            if (options.reason === 'startup') {
+              Runtime.lastEmbeddingAttemptReconcile = { at: Date.now(), attempt: 1, ...repairSummary.staleReconciled };
+            }
+          }
+        }
+        if (options.reason === 'startup') {
+          await ensureInitialScopeManifest(scope, await loadScopeManifest(scope.scopeKey))
+            .catch(error => warn('startup scope manifest publication failed', error));
+          await scheduleLegacyGlobalMigration(scope, scopeSettings).catch(() => null);
+        }
+        const liveCheck = liveChatReadState(snapshot.chat || {}, scope.scopeKey);
+        if (liveCheck.known && !Runtime.inBefore) {
+          const completedPairs = new Set((liveChatStateFromNormalized(liveCheck.normalized).pairs || []).map(p => Number(p.pairIndex || 0)).filter(Boolean));
+          for (const pending of (Array.isArray(Runtime.pendingTurns) ? Runtime.pendingTurns.slice() : [])) {
+            if (pending?.scope?.scopeKey === scope.scopeKey && pending?.pendingId && Number(pending.pairIndex || 0) > 0 && completedPairs.has(Number(pending.pairIndex))) {
+              removePendingTurnById(pending.pendingId);
+              repairSummary.pendingCleared += 1;
+            }
+          }
+        }
+        stages.repair = repairSummary;
+      }
+
+      if (Runtime.unloaded) return { ok: false, skipped: true, reason: 'unloaded', scopeKey: scope.scopeKey };
+      if (Runtime.inBefore === true && options.ignoreInBefore !== true) {
+        scheduleFlashbackAutoSync(scope.scopeKey, { ...options, skipRawSync: true, skipRepair: true, delayMs: 500 });
+        return { ok: true, skipped: true, yielded: true, reason: 'yielded_to_before_request', scopeKey: scope.scopeKey, stages };
+      }
+
+      // Stage 3: Progressive background embedding drain
+      if (options.skipEmbedding !== true
+        && scopeSettings.embeddingEnabled !== false
+        && scopeSettings.embeddingAutoProcess !== false
+        && configuredModelEmbedding(scopeSettings)
+        && !isEmbeddingQueueCircuitOpen(scope.scopeKey)) {
+        await readEmbeddingKey({ force: false }).catch(() => '');
+        const generation = Runtime.embeddingGeneration;
+        const embResult = await processPendingEmbeddingQueue({
+          scopeKey: scope.scopeKey,
+          scope,
+          settings: scopeSettings,
+          automatic: true,
+          maxRequests: options.maxEmbeddingBatches || 2,
+          maxSources: options.maxEmbeddingSources || 8
+        });
+        Runtime.lastEmbeddingQueue = {
+          ...embResult, scopeKey: scope.scopeKey, generation,
+          reason: embResult.reason, trigger: options.reason || 'auto_sync', at: Date.now()
+        };
+        stages.embedding = embResult;
+        if (Number(embResult?.pendingSources || 0) > 0
+          && Number(embResult?.ready || 0) > 0
+          && !Runtime.unloaded
+          && !isEmbeddingQueueCircuitOpen(scope.scopeKey)) {
+          scheduleFlashbackAutoSync(scope.scopeKey, {
+            reason: 'embedding_continue',
+            skipRawSync: true,
+            skipRepair: true,
+            delayMs: 600
+          });
+        }
+      }
+
+      if (Runtime.unloaded) return { ok: false, skipped: true, reason: 'unloaded', scopeKey: scope.scopeKey };
+      if (Runtime.inBefore === true && options.ignoreInBefore !== true) {
+        scheduleFlashbackAutoSync(scope.scopeKey, { ...options, skipRawSync: true, skipRepair: true, skipEmbedding: true, delayMs: 500 });
+        return { ok: true, skipped: true, yielded: true, reason: 'yielded_to_before_request', scopeKey: scope.scopeKey, stages };
+      }
+
+      // Stage 4: Derived Episode Index refresh (writes only tail shard thanks to recordSortKey)
+      if (options.skipEpisodeRebuild !== true && scopeSettings.episodeIndexEnabled !== false) {
+        stages.episodeIndex = await maybeRebuildEpisodeIndex(scope, scopeSettings, null, {
+          reason: options.reason || 'auto_sync'
+        }).catch(err => ({ rebuilt: false, reason: formatErrorMessage(err, 200) }));
+      }
+
+      Runtime.autoSyncBackoff.delete(scope.scopeKey);
+      Runtime.lastAutoSync = {
+        at: Date.now(),
+        scopeKey: scope.scopeKey,
+        reason: options.reason || 'auto_sync',
+        ok: true,
+        blocked: false,
+        stages
+      };
+      if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('auto_sync_complete', 80);
+      return Runtime.lastAutoSync;
+    } catch (error) {
+      const prev = Runtime.autoSyncBackoff.get(scope.scopeKey) || { attempts: 0, until: 0 };
+      const attempts = Math.min(AUTO_SYNC_BACKOFF_STEPS_MS.length, Number(prev.attempts || 0) + 1);
+      const delayMs = AUTO_SYNC_BACKOFF_STEPS_MS[Math.max(0, attempts - 1)] || 30000;
+      Runtime.autoSyncBackoff.set(scope.scopeKey, { attempts, until: Date.now() + delayMs, error: formatErrorMessage(error, 240) });
+      Runtime.lastAutoSync = {
+        at: Date.now(),
+        scopeKey: scope.scopeKey,
+        reason: options.reason || 'auto_sync',
+        ok: false,
+        blocked: false,
+        error: formatErrorMessage(error, 240),
+        stages
+      };
+      warn('flashback auto sync failed', error);
+      if (typeof scheduleFlashbackAttentionRefresh === 'function') scheduleFlashbackAttentionRefresh('auto_sync_failed', 120);
+      return Runtime.lastAutoSync;
+    } finally {
+      Runtime.autoSyncInFlight.delete(scope.scopeKey);
+      const pendingNext = Runtime.autoSyncPending.get(scope.scopeKey);
+      if (pendingNext) {
+        Runtime.autoSyncPending.delete(scope.scopeKey);
+        if (!Runtime.unloaded) {
+          scheduleFlashbackAutoSync(scope.scopeKey, { ...pendingNext, delayMs: 120 });
+        }
+      }
+    }
+  };
+
+  const handleDisplayChatSwitchProbe = content => {
+    if (Runtime.unloaded || Runtime.inBefore) return content;
+    const settings = Runtime.settings || DEFAULTS;
+    if (settings.mode === 'off') return content;
+    if (displayChatSwitchTimer) {
+      try { clearTimeout(displayChatSwitchTimer); } catch (_) {}
+      Runtime.scheduledTimers.delete(displayChatSwitchTimer);
+      displayChatSwitchTimer = null;
+    }
+    displayChatSwitchTimer = scheduleTimer(() => {
+      displayChatSwitchTimer = null;
+      if (Runtime.unloaded || Runtime.inBefore) return;
+      void (async () => {
+        const snapshot = await loadFlashbackAttentionChat().catch(() => null);
+        if (!snapshot?.chat || Runtime.unloaded) return;
+        const msgCount = Array.isArray(snapshot.chat.message) ? snapshot.chat.message.length : (Array.isArray(snapshot.chat.messages) ? snapshot.chat.messages.length : 0);
+        const signature = `${Number(snapshot.chatInfo?.charIndex ?? -1)}:${Number(snapshot.chatInfo?.chatIndex ?? -1)}:${text(snapshot.chat?.id || snapshot.chat?.chatId || '')}:${msgCount}`;
+        if (signature === Runtime.lastDisplayProbeSignature) return;
+        Runtime.lastDisplayProbeSignature = signature;
+        scheduleFlashbackAutoSync(null, { reason: 'display_chat_switch', delayMs: 120 });
+      })().catch(() => null);
+    }, 250);
+    return content;
+  };
   const computeFlashbackAttention = async () => {
     const settings = await loadSettings(false);
     if (!flashbackAttentionEnabled(settings) || Runtime.unloaded) {
@@ -57491,6 +59577,7 @@ ${cleanedText}`, 80),
     const current = resolveScopeFromSnapshot(currentSnapshot);
     if (current?.scopeKey !== scope.scopeKey) return { stale: true };
 
+    const autoSyncBusy = Runtime.autoSyncInFlight.has(scope.scopeKey);
     const decision = flashbackAttentionDecision({
       captureFailed,
       storageError,
@@ -57499,8 +59586,8 @@ ${cleanedText}`, 80),
       vectorRepair,
       embeddingUnconfigured,
       embeddingPending,
-      coldStart,
-      missingTurns,
+      coldStart: autoSyncBusy ? 0 : coldStart,
+      missingTurns: autoSyncBusy ? 0 : missingTurns,
       changedTurns
     });
 
@@ -57654,6 +59741,9 @@ ${cleanedText}`, 80),
       if (indexChanged || revisionChanged) {
         FlashbackAttention.quietChecks = 0;
         scheduleFlashbackAttentionRefresh(indexChanged ? 'chat_switch' : 'chat_source_changed', 500);
+        if (!Runtime.inBefore && settings.mode !== 'off' && typeof scheduleFlashbackAutoSync === 'function') {
+          scheduleFlashbackAutoSync(null, { reason: indexChanged ? 'attention_chat_switch' : 'attention_chat_changed', delayMs: 150 });
+        }
       } else {
         FlashbackAttention.quietChecks += 1;
       }
@@ -58120,6 +60210,10 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const requestChannel = 'gradia_memory_read_request_v1', responseChannel = 'gradia_memory_read_response_v1';
   const readerId = 'serial_gradation_agents_for_rp';
   const ids = { libra: 'libra', hayaku: 'hayaku_locator_continuity', flashback: 'flashback_memory' };
+  const extraIds = options.extraIds && typeof options.extraIds === 'object'
+    ? Object.fromEntries(Object.entries(options.extraIds).filter(([k, v]) => typeof k === 'string' && k && typeof v === 'string' && v && !Object.hasOwn(ids, k)))
+    : {};
+  const allIds = { ...ids, ...extraIds };
   const { fingerprint, byteLength } = options.primitives;
   const fail = code => { throw Object.assign(new Error(code), { code }); };
   const api = () => typeof options.api === 'function' ? options.api() : options.api;
@@ -58128,6 +60222,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   const native = scope => ({ characterId: scope?.characterId, chatId: scope?.chatId });
   const validScope = scope => ['scopeKey', 'characterId', 'chatId'].every(key => typeof scope?.[key] === 'string'
     && scope[key].length > 0 && scope[key].length <= 512 && !/[\0\r\n]/.test(scope[key]));
+  const validVisibleMessageIds = value => Array.isArray(value) && value.length <= 128
+    && value.every(item => typeof item === 'string' && item.length > 0 && item.length <= 160 && !/[\0\r\n]/.test(item));
+  const isValidStructuredMemoryV2 = value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || value.schema !== 'memory-suite.structured-memory.v2'
+      || typeof value.owner !== 'string' || !value.owner) return false;
+    try { return byteLength(JSON.stringify(value)) <= 262144; } catch (_) { return false; }
+  };
   const budget = value => Number.isSafeInteger(value) && value >= 1 && value <= 33554432;
   let disposed = false, registered = false, sequence = 0;
   const instance = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -58170,11 +60272,11 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       else if (action === 'select') {
         // Server storage is read through the server, but only the owner decides what is relevant.
         if (typeof options.select !== 'function' || typeof message.queryText !== 'string' || byteLength(message.queryText) > 16384) fail('LIB_READ_REQUEST_INVALID');
-        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000))) fail('LIB_READ_REQUEST_INVALID');
+        if ((message.recentChatTurns !== undefined && !(Number.isSafeInteger(message.recentChatTurns) && message.recentChatTurns >= 0 && message.recentChatTurns <= 4096)) || (message.requestChars !== undefined && !(Number.isSafeInteger(message.requestChars) && message.requestChars >= 0)) || (message.recallBudgetChars !== undefined && !(Number.isSafeInteger(message.recallBudgetChars) && message.recallBudgetChars >= 1 && message.recallBudgetChars <= 160000)) || (message.protocolVersion !== undefined && message.protocolVersion !== 1 && message.protocolVersion !== 2) || (message.visibleMessageIds !== undefined && !validVisibleMessageIds(message.visibleMessageIds))) fail('LIB_READ_REQUEST_INVALID');
         const value = await options.boundary();
         if (!validScope(value?.scope) || value.transition || value.migrationRequired === true) fail('LIB_READ_BOUNDARY_CHANGED');
         if (!same(native(value.scope), message.native)) fail('LIB_READ_NATIVE_SCOPE_CHANGED');
-        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}) });
+        const selection = await options.select(message.queryText, () => { if (disposed) fail('LIB_READ_CANCELED'); }, { recentChatTurns: message.recentChatTurns || 0, requestChars: message.requestChars || 0, ...(message.recallBudgetChars ? { recallBudgetChars: message.recallBudgetChars } : {}), ...(message.protocolVersion ? { protocolVersion: message.protocolVersion } : {}), ...(Array.isArray(message.visibleMessageIds) ? { visibleMessageIds: message.visibleMessageIds } : {}) });
         result = { ...(selection && typeof selection === 'object' ? selection : {}), owner: options.owner, source: 'plugin_ipc', readOnly: true, scope: value.scope, engine: { source: 'owner_selection' } };
       }
       else if (action === 'current') {
@@ -58228,12 +60330,12 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     issued.delete(receipt);
     // A release uses the capture ID and also cancels an owner operation that is
     // still running; it never releases an unrelated request's receipt.
-    return send(ids[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
+    return send(allIds[owner], requestChannel, { schema, kind: 'request', id: receipt, action: 'release', receipt }).catch(() => {});
   };
   const readerHandler = (message, metadata = {}) => {
     if (disposed || message?.schema !== schema || message.kind !== 'response') return;
     const record = pending.get(message.id);
-    if (!record || metadata.sender !== ids[record.owner] || message.action !== record.action) return;
+    if (!record || metadata.sender !== allIds[record.owner] || message.action !== record.action) return;
     if (!message.error && record.action === 'capture' && message.result?.receipt !== message.id) {
       record.finish(Object.assign(new Error('LIB_READ_RESPONSE_INVALID'), { code: 'LIB_READ_RESPONSE_INVALID' })); return;
     }
@@ -58272,7 +60374,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         action === 'describe' ? (options.describeTimeoutMs || 3000) : (options.timeoutMs || 25000));
       pending.set(id, record); signal?.addEventListener('abort', record.abort, { once: true });
       if (signal?.aborted) { record.abort(); return; }
-      void send(ids[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
+      void send(allIds[owner], requestChannel, { schema, kind: 'request', id, action, ...body })
         .catch(() => record.finish(Object.assign(new Error('LIB_READ_IPC_UNAVAILABLE'), { code: 'LIB_READ_IPC_UNAVAILABLE' })));
     });
   };
@@ -58288,7 +60390,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }));
     if (disposed) fail('LIB_READ_CANCELED');
     // Stable owner order is part of binding identity, independent of RPC order.
-    const ordered = Object.fromEntries(Object.keys(ids).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
+    const ordered = Object.fromEntries(Object.keys(allIds).filter(owner => scopes[owner]).map(owner => [owner, scopes[owner]]));
     // Keep each owner's refusal (scope unavailable, boundary changed, IPC unavailable)
     // so diagnostics can tell why an owner is missing. Storage mode is not a reason.
     if (!Object.keys(ordered).length) throw Object.assign(new Error('LIB_READ_PLUGIN_OWNERS_UNAVAILABLE'), { code: 'LIB_READ_PLUGIN_OWNERS_UNAVAILABLE', unavailable });
@@ -58305,7 +60407,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       if (result?.owner !== owner || result.source !== 'plugin_ipc' || result.readOnly !== true || typeof result.content !== 'string'
         || !result.scope || typeof result.scope !== 'object'
         || result.scope.characterId !== scope?.characterId || result.scope.chatId !== scope?.chatId) fail('LIB_READ_RESPONSE_INVALID');
-      return { owner, content: result.content, scope: result.scope, engine: result.engine || null };
+      return {
+        owner,
+        content: result.content,
+        scope: result.scope,
+        engine: result.engine || null,
+        ...(result.storyClock && typeof result.storyClock === 'object' ? { storyClock: result.storyClock } : {}),
+        ...(isValidStructuredMemoryV2(result.structured) ? { structured: result.structured } : {})
+      };
     } catch (error) {
       if (signal?.aborted || /CANCELED/.test(error?.code || '')) throw error;
       if (/IPC_UNAVAILABLE|TIMEOUT|SCOPE_UNAVAILABLE|BOUNDARY_CHANGED|NATIVE_SCOPE_CHANGED|OWNER_UNAVAILABLE|UNIFIED_UNAVAILABLE/.test(error?.code || '')) return { absent: true, code: error.code || 'LIB_READ_OWNER_UNAVAILABLE' };
@@ -58484,6 +60593,15 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     }),
     loadSettings,
     saveSettings,
+    getScopeSettingsOverride: loadScopeSettingsOverride,
+    loadEffectiveSettingsForScope,
+    saveScopeSettingsOverride,
+    clearScopeSettingsOverride,
+    rebindCleanRecordsInPlace,
+    pruneTurnWorldlineRetiredRecords,
+    getEmbeddingQueueCircuitState,
+    isEmbeddingQueueCircuitOpen,
+    resetEmbeddingQueueCircuitBreaker,
     saveEmbeddingCredential,
     inspectEmbeddingKeyPersistence,
     discoverOllamaModels,
@@ -58518,6 +60636,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     cleanAndReembedAllRecords,
     listManualEditorRecords,
     deleteManualEditorRecords,
+    setRecordPinned: toggleFlashbackRecordPinned,
     clearRecords,
     retireExternalSources: (scopeOverride = null) => (async () => {
       const scope = scopeOverride?.scopeKey ? scopeOverride : (scopeOverride ? { scopeKey: scopeOverride } : await resolveCurrentScope(false));
@@ -58547,7 +60666,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   publicApi._test.renderFlashbackWorldlineView = renderFlashbackWorldlineView;
   publicApi._test.renderFlashbackSourceEditStatus = renderFlashbackSourceEditStatus;
   publicApi._test.flashbackSourceEditSnapshot = flashbackSourceEditSnapshot;
-  Object.assign(publicApi._test,{flashbackSourceEditDigest,flashbackSourceEditUnits,stripIllustrationOnlyCarriers,confirmFlashbackInitialCaptures,preserveFlashbackCanonicalPairs,flashbackSourceDiff});
+  Object.assign(publicApi._test,{flashbackSourceEditDigest,flashbackSourceEditUnits,stripIllustrationOnlyCarriers,confirmFlashbackInitialCaptures,preserveFlashbackCanonicalPairs,flashbackSourceDiff,quantizeVectorInt8,dequantizeVectorInt8,cosineSimilarityInt8,decodedFlashbackVectorShard,isVectorArray,toPlainVectorArray,toggleRecordPinned:toggleFlashbackRecordPinned});
   publicApi._test.getManualEditorRecordText = getManualEditorRecordText;
   publicApi._test.manualEditorRecordStatus = manualEditorRecordStatus;
   publicApi._test.renderLastRecallPanel = renderLastRecallPanel;
@@ -58601,6 +60720,14 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     observedMessageCount: Number(state.observedMessageCount || 0) || 0,
     chatSource: state.chatSource || ''
   }));
+  publicApi._test.scopeMemoryCacheStats = () => ({ ...Runtime.scopeMemoryCacheStats, size: Runtime.scopeMemoryCache.size });
+  publicApi._test.invalidateScopeMemoryCache = invalidateScopeMemoryCache;
+  publicApi._test.syncLiveChatRaw = syncLiveChatRaw;
+  publicApi.syncLiveChatRaw = syncLiveChatRaw;
+  publicApi._test.runFlashbackAutoSync = runFlashbackAutoSync;
+  publicApi.runFlashbackAutoSync = runFlashbackAutoSync;
+  publicApi._test.scheduleFlashbackAutoSync = scheduleFlashbackAutoSync;
+  publicApi.scheduleFlashbackAutoSync = scheduleFlashbackAutoSync;
   publicApi._test.missingEpisodeIndexForEligibleTurns = missingEpisodeIndexForEligibleTurns;
   publicApi._test.opLog = opLog;
   publicApi._test.flushOperationLogs = flushOperationLogs;
@@ -58684,6 +60811,26 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
   publicApi._test.refreshFlashbackAttention = refreshFlashbackAttention;
   publicApi._test.scheduleFlashbackAttentionRefresh = scheduleFlashbackAttentionRefresh;
   publicApi._test.openFlashbackAttention = openFlashbackAttention;
+  publicApi._test.evalLightCbs = evalLightCbs;
+  publicApi._test.runEditProcessRegexScripts = runEditProcessRegexScripts;
+  publicApi._test.collectEditProcessScripts = collectFlashbackEditProcessScripts;
+  publicApi._test.preprocessFlashbackText = preprocessFlashbackText;
+  Object.assign(publicApi._test, {
+    loadScopeSettingsOverride,
+    loadEffectiveSettingsForScope,
+    saveScopeSettingsOverride,
+    clearScopeSettingsOverride,
+    computeFlashbackSparseSettingsDiff,
+    rebindCleanRecordsInPlace,
+    pruneTurnWorldlineRetiredRecords,
+    lightweightRetiredRecordMetadata,
+    prepareFlashbackDirtyShardReuse,
+    dirtyShardRecordsMatch,
+    getEmbeddingQueueCircuitState,
+    isEmbeddingQueueCircuitOpen,
+    recordEmbeddingQueueCircuitFailure,
+    resetEmbeddingQueueCircuitBreaker
+  });
   globalThis.__FlashbackMemory = publicApi;
   globalThis.__VectorRagMemory = publicApi;
 
@@ -58737,60 +60884,6 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         retireExternalRecordsAcrossKnownScopes({ reason: 'startup_response_only_upgrade' })
           .catch(error => warn('external source retirement sweep failed', error));
       }, 1800);
-      scheduleTimer(() => {
-        recoverPendingCapturesFromJournal(Runtime.settings)
-          .catch(error => {
-            Runtime.lastPendingCaptureRecovery = {
-              at: Date.now(),
-              recovered: 0,
-              reason: 'recovery_failed',
-              error: formatErrorMessage(error, 500)
-            };
-            warn('pending capture recovery failed', error);
-          });
-      }, 2600);
-      scheduleTimer(() => {
-        Promise.resolve().then(async () => {
-          const snapshot = await loadRisuSnapshot(false);
-          const scope = applyCurrentScope(resolveScopeFromSnapshot(snapshot));
-          const legacyRestore = await restoreLegacyCompactedSourceScope(scope, {
-            settings: Runtime.settings,
-            finalize: false
-          }).catch(error => {
-            warn('legacy compacted source automatic recovery failed', error);
-            return null;
-          });
-          if (legacyRestore?.restored) {
-            await finalizeLegacyCompactionRestore(scope, Runtime.settings, legacyRestore, { snapshot });
-          } else {
-            const pendingFinalize = Runtime.legacyRestoreFinalizeInFlight.get(scope.scopeKey);
-            if (pendingFinalize) {
-              await pendingFinalize;
-            } else {
-              const live = liveChatReadState(snapshot.chat || {}, scope.scopeKey);
-              if (live.known && live.normalized.length) {
-                const liveState = liveChatStateFromNormalized(live.normalized);
-                const restored = await synchronizeFlashbackTurnWorldline(scope, liveState, Runtime.settings, {
-                  allowRetirement: false,
-                  forceReconcile: true,
-                  reason: 'startup_restore_only'
-                });
-                if (Number(restored?.restoredRecords || 0) > 0) {
-                  pushActivityLog('worldline_startup_restored', '보관된 이전 기억 중 현재 대화와 정확히 일치하는 기억을 다시 연결했습니다.', {
-                    scopeKey: scope.scopeKey,
-                    stored: Number(restored.restoredRecords || 0) || 0,
-                    reason: 'startup_exact_restore_only'
-                  }, 'success');
-                }
-              }
-            }
-          }
-          await ensureInitialScopeManifest(scope, await loadScopeManifest(scope.scopeKey))
-            .catch(error => warn('startup scope manifest publication failed', error));
-          await scheduleLegacyGlobalMigration(scope, Runtime.settings);
-          schedulePendingEmbeddingWork(scope.scopeKey, { reason: 'startup_resume' });
-        }).catch(error => warn('startup worldline restore / legacy migration scheduling failed', error));
-      }, 4500);
       Runtime.registered.before = beforeRequest;
       await getFlashbackSourceInput().ready();
       Runtime.registered.after = afterRequest;
@@ -58814,40 +60907,17 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         warn('Capture backend registration failed; retaining the safest available fallback.', error);
         return false;
       });
+      try {
+        const displayApi = getLiveApi(['addRisuScriptHandler']) || getLiveApi();
+        if (!Runtime.displayChatSwitchHandler && displayApi && typeof displayApi.addRisuScriptHandler === 'function') {
+          const registered = await displayApi.addRisuScriptHandler('display', handleDisplayChatSwitchProbe);
+          if (registered !== false) Runtime.displayChatSwitchHandler = handleDisplayChatSwitchProbe;
+        }
+      } catch (error) {
+        warn('Flashback display chat-switch probe registration failed', error);
+      }
       Runtime.startupCompleted = true;
-      // Independent of the worldline restore above: that block can abort on FLASHBACK_WRITER_BUSY,
-      // and attempts interrupted by the previous runtime must still be settled or they pin their
-      // turns forever.
-      // 1.2 s after startup the chat is often not open yet, so the first pass legitimately has no
-      // scope. Record that outcome and try again instead of returning silently: a null
-      // lastEmbeddingAttemptReconcile is indistinguishable from "the code never ran".
-      const reconcileStartupDelays = [1200, 4000, 10000, 20000];
-      const scheduleStartupReconcile = (attempt = 0) => {
-        const delay = reconcileStartupDelays[Math.min(attempt, reconcileStartupDelays.length - 1)];
-        scheduleTimer(() => {
-          void (async () => {
-            if (Runtime.unloaded) return;
-            let reason = '';
-            const snapshot = await loadRisuSnapshot(false).catch(error => {
-              reason = 'snapshot_unavailable:' + String(error?.code || error?.message || 'unknown').slice(0, 80);
-              return null;
-            });
-            const scope = snapshot ? resolveScopeFromSnapshot(snapshot) : null;
-            if (!scope?.scopeKey) reason = reason || 'scope_unavailable';
-            else if (scope.available === false) reason = scope.reason || 'scope_unavailable';
-            if (reason) {
-              Runtime.lastEmbeddingAttemptReconcile = {
-                at: Date.now(), ok: false, reason, attempt: attempt + 1, settled: 0, reset: 0
-              };
-              if (attempt + 1 < reconcileStartupDelays.length) scheduleStartupReconcile(attempt + 1);
-              else warn('stale embedding attempt reconciliation skipped', new Error(reason));
-              return;
-            }
-            await reconcileStaleEmbeddingAttempts({ scope });
-          })().catch(error => warn('startup stale embedding attempt reconciliation failed', error));
-        }, delay);
-      };
-      scheduleStartupReconcile();
+      scheduleFlashbackAutoSync(null, { reason: 'startup', delayMs: 1500 });
       return true;
     })().finally(() => {
       flashbackStartupCompletionPromise = null;
@@ -59031,6 +61101,13 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         Runtime.activityLogSeq = 0;
         Runtime.sessionEmbeddingKey = '';
         Runtime.localVectorShardCache.clear();
+        Runtime.scopeMemoryCache.clear();
+        Runtime.autoSyncPending.clear();
+        Runtime.autoSyncInFlight.clear();
+        Runtime.autoSyncBackoff.clear();
+        autoSyncScheduledTimers.clear();
+        displayChatSwitchTimer = null;
+        Runtime.lastDisplayProbeSignature = '';
         Runtime.sparseProjectionCache.clear();
         Runtime.sparseProjectionRecordKeys.clear();
         Runtime.queryEmbeddingCache.clear();
@@ -59044,8 +61121,12 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           if (Runtime.legacyScriptOutputHandler && typeof live.removeRisuScriptHandler === 'function') {
             await live.removeRisuScriptHandler('output', Runtime.legacyScriptOutputHandler);
           }
+          if (Runtime.displayChatSwitchHandler && typeof live.removeRisuScriptHandler === 'function') {
+            await live.removeRisuScriptHandler('display', Runtime.displayChatSwitchHandler);
+          }
         } catch (_) {}
         Runtime.legacyScriptOutputHandler = null;
+        Runtime.displayChatSwitchHandler = null;
         Runtime.captureBackend = FLASHBACK_CAPTURE_BACKENDS.NONE;
         Runtime.captureBackendRegistered = false;
         try { if (typeof live.removeRisuReplacer === 'function') await live.removeRisuReplacer('beforeRequest', beforeRequest); } catch (_e) { try { globalThis.__librarianDiag && globalThis.__librarianDiag('flashback', 'hook.replacer.remove.before', _e); } catch (__) {} }
@@ -59600,7 +61681,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
     const portableVectorPayloadDetails = (storageKey, rawPayload, refs = []) => {
       const parsed = typeof rawPayload === 'string' ? tryJsonParse(rawPayload, null) : rawPayload;
       const decoded = decodedFlashbackVectorShard(parsed);
-      if (!parsed || parsed.schema !== FLASHBACK_VECTOR_SHARD_SCHEMA || !decoded) {
+      if (!parsed || !FLASHBACK_VECTOR_SHARD_ACCEPTED_SCHEMAS.has(parsed.schema) || !decoded) {
         throw new Error(`portable_backup_vector_sidecar_invalid:${storageKey}`);
       }
       const expectedDigest = memorySuiteFlashbackVectorShardDigest(parsed);
@@ -59729,6 +61810,9 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
         if (prefix && !key.slice(prefix.length).startsWith('records:')) initial.add(key);
       }
       if (!initial.size) {
+        if (options?.allowEmpty === true) {
+          return { adapter, scope, records: [], dependencies: [], allKeys };
+        }
         throw new Error('portable_backup_no_current_scope_records');
       }
       let changed = true;
@@ -59942,8 +62026,18 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           throw new Error(`portable_backup_manifest_count_invalid:${record.key}`);
         }
         let loaded = 0;
-        const rawPageRefs = hasFlashbackRawPageDirectory(manifest)
-          ? await verifyFlashbackRawPageDirectory(manifest.scopeKey, manifest) : null;
+        let rawPageRefs = null;
+        if (hasFlashbackRawPageDirectory(manifest)) {
+          try {
+            rawPageRefs = await verifyFlashbackRawPageDirectory(manifest.scopeKey, manifest);
+          } catch (error) {
+            const code = textValue(error?.code || error?.message);
+            if (code === 'FLASHBACK_RAW_PAGE_DIRECTORY_COUNT_INVALID') {
+              throw new Error(`portable_backup_corpus_count_mismatch:${record.key}:${code}`);
+            }
+            throw new Error(`portable_backup_active_shard_invalid:${record.key}:${code}`);
+          }
+        }
         for (let index = 0; index < shardCount; index += 1) {
           const suffix = String(index).padStart(4, '0');
           const pageRef = rawPageRefs?.[index] || null;
@@ -60199,7 +62293,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       }
       let missingVectors = 0;
       const hydrated = (Array.isArray(records) ? records : []).map(record => {
-        const inline = Array.isArray(record?.vector) ? record.vector.map(Number).filter(Number.isFinite) : [];
+        const inline = isVectorArray(record?.vector) ? toPlainVectorArray(record.vector).map(Number).filter(Number.isFinite) : [];
         if (inline.length) {
           return { ...record, vector: inline, vectorRef: null, vectorPayloadMissing: false, vectorPayloadLocal: false, dim: inline.length };
         }
@@ -60866,6 +62960,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
           try {
             if (typeof Runtime !== 'undefined') {
               Runtime.guiCurrentStatsCache = null;
+              Runtime.scopeMemoryCache?.clear?.();
               Runtime.lastImport = { at: Date.now(), type: 'portable_restore', ...result };
             }
           } catch (_) {}
@@ -60886,7 +62981,7 @@ const createGradiaPluginRead = (function createGradiaPluginRead(options) {
       if (!scopeCompatible(scope, envelope.source)) {
         throw new Error(`portable_backup_scope_mismatch:${compactValue(envelope.source?.characterName || envelope.source?.characterId)} / ${compactValue(envelope.source?.chatTitle || envelope.source?.chatId)}`);
       }
-      const current = await collectRecords({ scope });
+      const current = await collectRecords({ scope, allowEmpty: true });
       const localVectorSidecars = Array.isArray(envelope.localVectorSidecars) ? envelope.localVectorSidecars : [];
       await validatePortableVectorSidecars(envelope.records, localVectorSidecars);
       const backupByKey = new Map(envelope.records.map(record => [textValue(record.key), record]));

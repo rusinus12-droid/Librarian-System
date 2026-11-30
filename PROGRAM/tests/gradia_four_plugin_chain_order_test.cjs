@@ -107,6 +107,8 @@ test('four-plugin chain integration: Order A (Memory plugins -> GRADIA) and Orde
     receiptVersion: 1, provider: 'openai', model: 'text-embedding-3-small',
     profileId: 'openai:text-embedding-3-small:3', dimensions: 3, sourceHash: fbRow.sourceHash
   };
+  fbRow.inheritedSessionHistory = true;
+  fbRow.permanentSessionHistory = true;
   await flashback.api._test.saveAllRecords([fbRow], cfg, nativeScope);
 
   const f = await writer.fixture(t, { unified: false, bus, chat, character });
@@ -167,7 +169,10 @@ test('four-plugin chain integration: Order A (Memory plugins -> GRADIA) and Orde
   // ==========================================
   {
     f.prompts.length = 0;
-    const inputB = JSON.parse(JSON.stringify(rawBaseMessages));
+    const orderBPrompt = '은빛 열쇠의 행방과 서재 상황을 다시 정리해 알려줘.';
+    chat.message[chat.message.length - 1] = { role: 'user', chatId: 'chain-current-user-b', data: orderBPrompt };
+    hayakuChat.message[hayakuChat.message.length - 1] = { role: 'user', chatId: 'chain-current-user-b', data: orderBPrompt };
+    const inputB = chat.message.map(row => ({ role: row.role, content: row.data, chatId: row.chatId, messageId: row.chatId }));
 
     // 1. GRADIA runs beforeRequest first
     const afterGradiaB = await f.host.hooks.beforeRequest(inputB, 'model');

@@ -10,7 +10,7 @@ const walk=node=>!node||typeof node!=='object'?[]:[node,...(node.children||[]).f
 const boot=(code,env,expr)=>vm.runInNewContext(code+'\n;('+expr+');',{console,Promise,Map,Set,Date,Number,Object,queueMicrotask,structuredClone,...env});
 const diagnostics=part(source,'  const operationalScopeKey =','  const operationalHealthCard =');
 const jobs=part(source,'  const loadCanonicalJobsPage =','  const executionReceiptStatusCopy');
-const replay=part(source,'  const runStateReplayMaintenance =','  const buildStateTrackingAvailabilityPanel =');
+const replay=part(source,'  const runStateReplayMaintenance =','  const setSharedCustomPromptDomain =');
 const receipts=part(source,'  const executionReceiptCacheKey =','  const deleteFailedExecutionRun =');
 const dom={guiAsObject:obj,guiAsArray:arr,text,guiEl:el,libraStatusBadge:(value,tone)=>el('badge',{text:value,tone}),guiLazyDetails:(attrs,summary,body)=>el('details',attrs,[summary,...body()]),fieldNode:(label,field)=>el('field',{text:label},[field]),selectNode:(value,options,onChange)=>el('select',{value,options,onChange}),guiSetStatus:()=>{},queueGuiNavigationRender:()=>{},libraFormatTime:x=>String(x),guiSnapshotLimits:()=>({})};
 // The State panel now renders its selects with the production optionNodes helper; load it verbatim.
@@ -23,7 +23,7 @@ function fixture({failure='',unbound=false}={}){
  const context=()=>({scope:{scopeKey:contextScope},chat:{}});
  const core={BATCH_SIZE:5,state:{snapshot:{scope:{scopeKey:unbound?'':contextScope}}},
  resolveContext:async()=>{calls++;if(!healthy&&failure==='context')throw Error('context unavailable');return context();},
- loadPendingBoundaryStore:async scope=>{assert.equal(scope.scopeKey,contextScope);if(!healthy&&failure==='pending')throw Error('pending unavailable');return {entries:[]};},
+ getAutoSyncState:async ({context:c})=>{assert.equal(c.scope.scopeKey,contextScope);if(!healthy&&failure==='autoSync')throw Error('autoSync unavailable');return {inFlightScopes:[],lastAutoSync:{scopeKey:c.scope.scopeKey,ok:true}};},
  getWorldManagerRuntimeMeta:async ({context:c})=>{assert.equal(c.scope.scopeKey,contextScope);return {worldline:{activeWorldlineId:'main'}};},
  loadStateWorldlineMeta:async()=>({activeWorldlineId:'main',worldlines:{main:{},alternate:{}}}),
  listCanonicalJobs:async({page,context:c})=>{assert.equal(c.scope.scopeKey,contextScope);if(!healthy&&failure==='jobs')throw Error('job unavailable');return {scopeKey:c.scope.scopeKey,page,pageSize:24,total:80,jobs:[]};}
@@ -40,11 +40,11 @@ function fixture({failure='',unbound=false}={}){
   f.heal();await f.api.refresh({force:true});assert.equal(f.Gui.operationalDiagnostics.status,'ready');assert.equal(f.Gui.operationalDiagnosticsRetryAt,0);
  });
  await check('diagnostic partial failure preserves independent successes, not empty success',async()=>{
-  const f=fixture({failure:'pending'});await f.api.refresh();assert.equal(f.Gui.operationalDiagnostics.status,'partial');assert.equal(f.Gui.operationalDiagnostics.fieldStatus.pendingBoundary,'error');assert.equal(f.Gui.operationalDiagnostics.pendingBoundary,null);assert.equal(f.Gui.operationalDiagnostics.fieldStatus.worldManager,'ready');
+  const f=fixture({failure:'autoSync'});await f.api.refresh();assert.equal(f.Gui.operationalDiagnostics.status,'partial');assert.equal(f.Gui.operationalDiagnostics.fieldStatus.autoSync,'error');assert.equal(f.Gui.operationalDiagnostics.autoSync,null);assert.equal(f.Gui.operationalDiagnostics.fieldStatus.worldManager,'ready');
   for(let i=0;i<10;i++)f.api.ensure();await f.flush();assert.equal(f.stats().calls,2);
  });
  await check('diagnostic same-scope stale field retained and labelled stale',async()=>{
-  const f=fixture({failure:'pending'});f.Gui.operationalDiagnostics={scopeKey:'s',pendingBoundary:{entries:[{startTurn:1,expectedEndTurn:5}]}};await f.api.refresh();assert.equal(f.Gui.operationalDiagnostics.fieldStatus.pendingBoundary,'stale');assert.equal(f.Gui.operationalDiagnostics.pendingBoundary.entries.length,1);
+  const f=fixture({failure:'autoSync'});f.Gui.operationalDiagnostics={scopeKey:'s',autoSync:{inFlightScopes:[],lastAutoSync:{at:123}}};await f.api.refresh();assert.equal(f.Gui.operationalDiagnostics.fieldStatus.autoSync,'stale');assert.equal(f.Gui.operationalDiagnostics.autoSync.lastAutoSync.at,123);
  });
  for(const action of ['switch','hide'])await check(`diagnostics discard ${action} in-flight response`,async()=>{
   const f=fixture();let release;f.core.listCanonicalJobs=async()=>new Promise(r=>release=r);const work=f.api.refresh();await drain();assert(release);

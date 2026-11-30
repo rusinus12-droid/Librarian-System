@@ -126,11 +126,19 @@ function createGradiaModelContextBudget({ digest }) {
     for (const slot of slots) slot.container[slot.key] = '';
     const framing = estimateTextTokens(JSON.stringify(body)) + 32 + messages.length * 12;
     for (let i = 0; i < slots.length; i++) slots[i].container[slots[i].key] = texts[i];
-    return { body, user:users.at(-1), output, serializedBytes,
+    return { body, user:users.at(-1), users, output, serializedBytes,
       framing, inputTokens:texts.reduce((sum,value)=>sum+estimateTextTokens(value),framing) };
   }
   function replaceEvidence(serialized, format, modelId, oldBlock, newBlock) {
     const parsed = parse(serialized,format,modelId,MAX_PAYLOAD_BYTES);
+    if (parsed.users.length >= 2) {
+      const prefixSlot = parsed.users[0];
+      if ((oldBlock && prefixSlot.container[prefixSlot.key] === oldBlock)
+        || (!oldBlock && prefixSlot.container[prefixSlot.key] === '')) {
+        prefixSlot.container[prefixSlot.key] = newBlock || '';
+        return JSON.stringify(parsed.body);
+      }
+    }
     const slot = parsed.user, suffix = oldBlock ? '\n\n'+oldBlock : '';
     if (suffix && !slot.container[slot.key].endsWith(suffix)) stop('payload_binding_changed');
     const base = suffix ? slot.container[slot.key].slice(0,-suffix.length) : slot.container[slot.key];

@@ -5,7 +5,7 @@ const path = require('node:path');
 
 const DEFAULT_URL = 'http://127.0.0.1:47630';
 const DEFAULT_DATA_DIR = path.resolve(__dirname, '..', '..', 'DATA');
-const { planOfflineRestore, restoreBackupOffline, dataInstanceIdForToken } = require('./server.cjs');
+const { planOfflineRestore, restoreBackupOffline, dataInstanceIdForToken, isDataDirLocked } = require('./server.cjs');
 const { readDataInstanceIdentity, contract: physicalDataIdentityContract } = require('./core/data-instance-identity.cjs');
 const COMMAND_TIMEOUT_MS = Object.freeze({
   status: 3000,
@@ -51,6 +51,23 @@ function resolveConfiguredUrl(dataDir) {
   return DEFAULT_URL;
 }
 
+function validateAdminUrl(rawUrl) {
+  const normalized = String(rawUrl || '').trim().replace(/\/+$/, '');
+  let parsed;
+  try { parsed = new URL(normalized); } catch (_) {
+    throw new Error(`Librarian System admin URL is invalid: ${normalized}`);
+  }
+  const hostname = String(parsed.hostname || '').toLowerCase();
+  const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(hostname);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw Object.assign(
+      new Error(`Librarian System admin URL must use loopback http:// or https://: ${normalized}`),
+      { code: 'MEMORY_SUITE_ADMIN_INSECURE_URL' }
+    );
+  }
+  return normalized;
+}
+
 function parse(argv = process.argv.slice(2)) {
   const result = { command: String(argv[0] || 'status'), args: [], url: '', dataDir: DEFAULT_DATA_DIR, yes: false, timeoutMs: 0 };
   let explicitUrl = false;
@@ -69,6 +86,7 @@ function parse(argv = process.argv.slice(2)) {
     else result.args.push(String(argv[i] || ''));
   }
   if (!explicitUrl) result.url = resolveConfiguredUrl(result.dataDir);
+  result.url = validateAdminUrl(result.url);
   return result;
 }
 
@@ -105,7 +123,7 @@ async function connection(baseUrl, dataDir, timeoutMs = 3000) {
   try { token = fs.readFileSync(tokenPath, 'utf8').trim(); }
   catch (_) { throw new Error(`Librarian System admin token is unavailable: ${tokenPath}`); }
   if (token.length < 32) throw new Error(`Librarian System admin token is invalid: ${tokenPath}`);
-  const url = String(baseUrl || DEFAULT_URL).replace(/\/+$/, '');
+  const url = validateAdminUrl(String(baseUrl || DEFAULT_URL).replace(/\/+$/, ''));
   const health = await jsonFetch(`${url}/health`, {}, Math.min(10000, Math.max(100, Number(timeoutMs) || 3000)));
   const expectedDataInstanceId = health?.dataIdentityContract===physicalDataIdentityContract
     ? readDataInstanceIdentity(dataDir).dataInstanceId : dataInstanceIdForToken(token);
@@ -143,6 +161,13 @@ async function main() {
     const backupId = parsed.args[0];
     if (!backupId) throw new Error('restore-offline requires a backup id.');
     if (!parsed.yes) throw new Error('restore-offline is destructive. Re-run with --yes after reviewing restore-plan.');
+    const lock = isDataDirLocked(parsed.dataDir);
+    if (lock.locked) {
+      throw Object.assign(
+        new Error(`MEMORY_SUITE_SERVER_RUNNING_STOP_BEFORE_OFFLINE_RESTORE:pid=${lock.pid}`),
+        { code: 'MEMORY_SUITE_SERVER_RUNNING_STOP_BEFORE_OFFLINE_RESTORE', pid: lock.pid }
+      );
+    }
     const target = String(parsed.args[1] || 'all').toLowerCase();
     const namespaces = target === 'all' ? ['flashback', 'hayaku', 'libra', 'lia', 'retrace'] : target.split(',').map(value => value.trim()).filter(Boolean);
     const backupDir = path.join(parsed.dataDir, 'backups');

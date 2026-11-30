@@ -68,29 +68,30 @@ assert.match(libra, /getChatFromIndex/);
 assert.match(libra, /captureSource \|\| ''\) === 'risu_chat_output'[\s\S]*?refreshBoundOutputContext\(capturedContext\)/,
   'LIBRA refreshes the exact originating chat before scheduled boundary analysis so post-output IGP drift is included');
 
-// HAYAKU: official output revisions have the highest packet capture priority.
-// The exact-identity finalized binding monitor runs after durable capture, so
-// a completed response becomes active without requiring another user request.
+// HAYAKU: official output revisions have the highest packet capture priority and
+// reconcile via pull-first sync + bounded AutoSync; legacy polling monitors are retired.
 assert.match(hayaku, /captureSource === 'risu_chat_output' \? 4/);
 const hayakuCapture = between(hayaku, 'const processRisuChatOutputEvent = async (eventValue,observation={}) => {', 'const install = async');
 assert.match(hayakuCapture, /chatOutputTurnRevisions\.get\(logicalKey\)/);
-assert.match(hayakuCapture, /persistCapturedPackets\(pending, candidate\.packets, 'risu_chat_output'/);
-assert.match(hayakuCapture, /scheduleFinalizedBindingMonitor\(pending,[\s\S]*?packetGroupComplete:/);
+assert.match(hayakuCapture, /persistCapturedPackets\(pending, effectivePackets, 'risu_chat_output'/);
+assert.match(hayakuCapture, /syncLiveChatHayaku\(/);
+assert.match(hayakuCapture, /runHayakuAutoSync\(/);
 assert.doesNotMatch(hayakuCapture, /deferToBeforeRequest:\s*true/);
-assert.match(hayaku, /Memory\.captureBackend !== HAYAKU_CAPTURE_BACKENDS\.CHAT_OUTPUT_V3\) scheduleFinalizedCaptureMonitor/,
-  'HAYAKU long finalization polling is fallback-only');
+assert.match(hayaku, /const scheduleFinalizedCaptureMonitor = _pending => false;/,
+  'HAYAKU legacy capture polling monitor is retired');
+assert.match(hayaku, /const scheduleFinalizedBindingMonitor = \(_pending, _capture = \{\}\) => false;/,
+  'HAYAKU legacy binding polling monitor is retired');
 
-// Flashback: each committed output revision is durable hash-first/provisional,
-// never remotely embedded while it may still be superseded. The next live-chat
-// reconciliation finalizes the latest revision and only then upgrades vectors.
+// Flashback: Pull-First live chat sync persists committed output immediately as
+// liveConfirmed without provisional polling timers; background auto-sync handles embeddings.
 const flashbackCapture = between(flashback, 'const processRisuChatOutputEvent = async eventValue => {', 'const processLegacyScriptOutputCapture = content =>');
 assert.match(flashbackCapture, /chatOutputTurnRevisions\.get\(turnKey\)/);
-assert.match(flashbackCapture, /provisional:\s*true,\s*captureSource:\s*'risu_chat_output'/);
-assert.match(flashbackCapture, /remoteEmbeddingQueued:\s*false/);
+assert.match(flashbackCapture, /syncLiveChatRaw\([\s\S]*?captureSource:\s*'risu_chat_output'/);
+assert.match(flashbackCapture, /provisional:\s*false,\s*liveConfirmed:\s*true,\s*remoteEmbeddingQueued:\s*false/);
 const flashbackSave = between(flashback, 'const saveFinalizedChatCapture = async', 'const finalizedCaptureReconciliation = (');
 // 2026-10-31: provisional captures are embedded early (still excluded from recall
 // until confirmed); hosts without live confirmation otherwise never embedded them.
-assert.match(flashbackSave, /remoteUpgradeQueued = schedulePendingEmbeddingWork\(scope\.scopeKey, \{ reason: provisional \? 'provisional_capture' : 'finalized_capture' \}\)/,
+assert.match(flashbackSave, /remoteUpgradeQueued = schedulePendingEmbeddingWork\(scope\.scopeKey, \{ reason: provisional \? 'provisional_capture' : 'finalized_capture', scope \}\)/,
   'provisional and finalized captures both queue embedding work');
 const flashbackAfter = between(flashback, 'const afterRequest = async', 'const registerRequestHooksOnce = async');
 assert.match(flashbackAfter, /if \(Runtime\.captureBackend !== FLASHBACK_CAPTURE_BACKENDS\.AFTER_REQUEST_RECONCILE\)[\s\S]*?return content;/,
@@ -106,7 +107,7 @@ assert.doesNotMatch(lia,/LIVE_SYNC_POLL_MS|liveSyncTimer/);
 assert.match(libra, /removeRisuChatListener/);
 assert.match(hayaku, /removeRisuChatListener/);
 assert.match(flashback, /removeRisuChatListener/);
-assert.match(lia, /removeRisuChatListener/);
-assert.match(lia, /removeRisuScriptHandler/);
+assert.match(lia, /removeRisuReplacer/);
+assert.doesNotMatch(lia, /addRisuScriptHandler/);
 
 process.stdout.write('output_listener_capture_contract_test: PASS\n');

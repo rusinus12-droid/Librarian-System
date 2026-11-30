@@ -646,6 +646,33 @@
         "retrace"
       ]
     },
+    "parseRisuChat": {
+      "name": "parseRisuChat",
+      "kind": "method",
+      "requiredArgs": 1,
+      "optionalArgs": 1,
+      "parameters": [
+        {
+          "name": "text",
+          "optional": false,
+          "type": "string"
+        },
+        {
+          "name": "options",
+          "optional": true,
+          "type": "{ messageIndex?: number; role?: string; processRegex?: boolean; runVar?: boolean; rmVar?: boolean; tokenizeAccurate?: boolean; cbsConditions?: { firstmsg?: boolean; chatRole?: string; }; }"
+        }
+      ],
+      "returnType": "Promise<string>",
+      "returnsPromise": true,
+      "deprecated": false,
+      "declaredInDts": true,
+      "implementedInV3": true,
+      "owners": [
+        "gradia",
+        "libra"
+      ]
+    },
     "pluginStorage": {
       "name": "pluginStorage",
       "kind": "namespace",

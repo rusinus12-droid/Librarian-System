@@ -459,11 +459,19 @@ test('Track 6: Shared Recall Budget v2 SDK, gradia_plugin_read recallBudgetChars
       triggerWithReserve: true
     }
   });
-  const cutterStateObj = { contextCutterStates: new Map() };
+  const cutterStateObj = {
+    contextCutterStates: new Map(),
+    contextCutterActiveCut: new Map(),
+    contextCutterCutWritten: new Map(),
+    contextCutterCutMode: 'literal'
+  };
   const cutterCtx = vm.createContext({
     UNIFIED_CLASSIC_HEADER: '[LIBRA MEMORY]',
     UNIFIED_CLASSIC_FOOTER: '[/LIBRA MEMORY]',
     RECALL_MAX_DYNAMIC_CHARS: 9000,
+    LIBRA_CUT_VAR: 'libra_cut',
+    getLiveApi: () => null,
+    rawChatMessages: chat => (Array.isArray(chat?.message) ? chat.message : []),
     memorySuiteRecallBudget: () => cutterBudget,
     memorySuiteRecallBudgetContextPolicy: sdkCtx.SDK.memorySuiteRecallBudgetContextPolicy,
     clamp: (val, lo, hi, def) => {

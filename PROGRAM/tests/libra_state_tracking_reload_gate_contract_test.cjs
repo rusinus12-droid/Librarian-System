@@ -32,7 +32,7 @@ const occurrences = (text, needle) => {
 const batch = between('const processBatch = async', 'const retryEmbeddingForMemory = async');
 const postCommit = between(
   'run.embedding = clone(memory.embedding);',
-  '// Deprecated Story Arc clients receive a request-local projection'
+  'await runScheduledLensesForCommittedBatch({ context, memory });'
 );
 const envelopeOffset = postCommit.indexOf('buildCanonicalCommitEnvelope');
 const journalScheduleOffset = postCommit.indexOf('scheduleStateTrackingJournalEntry');
@@ -58,16 +58,12 @@ assert.ok(firstFinishOffset > observerOffset && firstFinishOffset < continuityCa
   'successful or partial State results must be durably finalized before leaving the primary attempt');
 assert.ok(occurrences(postCommit, 'finishStateTrackingJournalAttempt') >= 2,
   'both the success path and the caught failure path must finalize the durable journal attempt');
-const markerClearOffset = postCommit.indexOf('clearPendingBoundaryAfterCommit');
+const workRemoveOffset = postCommit.indexOf('await storage.remove(workKey);', continuityCatchOffset);
 const caughtFinishOffset = postCommit.indexOf('finishStateTrackingJournalAttempt', continuityCatchOffset);
-assert.ok(caughtFinishOffset > continuityCatchOffset && caughtFinishOffset < markerClearOffset,
-  'a failed-open provider attempt must still persist a pending/completed journal outcome before marker cleanup');
-
-const cleanup = postCommit.slice(postCommit.indexOf('await storage.remove(workKey);'), markerClearOffset);
-assert.match(cleanup, /stateTrackingJournalEntry\?\.state\s*!==\s*'completed'/,
-  'the pending live-boundary marker may only clear after a completed State journal readback');
-assert.match(cleanup, /state_tracking_journal_pending/,
-  'an incomplete State journal must retain the live-boundary marker for startup recovery');
+assert.ok(caughtFinishOffset > continuityCatchOffset && caughtFinishOffset < workRemoveOffset,
+  'a failed-open provider attempt must still persist a pending/completed journal outcome before workKey cleanup');
+assert.equal(postCommit.indexOf('clearPendingBoundaryAfterCommit'), -1,
+  'retired pending live-boundary marker cleanup stays absent after Pull-first AutoSync');
 assert.ok(batch.includes('scheduleStateTrackingJournalEntry') && batch.includes('finishStateTrackingJournalAttempt'),
   'processBatch must own both durable scheduling and durable attempt finalization');
 
@@ -100,16 +96,17 @@ assert.match(recovery.slice(recoveryRebuildOffset), /requiredBoundaryFingerprint
 assert.match(journal, /storage\.setJson\(storageKey, next\)[\s\S]*storage\.getJson\(storageKey, null\)[\s\S]*digest\(readback\)\s*!==\s*digest\(next\)/,
   'journal writes require exact durable readback before the commit path can advance');
 
-const startup = between(
-  'const recoverPendingLiveBoundaryAtStartup = async',
-  'const memoryRefSessionEpoch ='
+const autoSyncBody = between(
+  'const runLibraAutoSync = async',
+  'const getAutoSyncState ='
 );
-const startupJournalOffset = startup.indexOf('recoverPendingStateTrackingJournal');
-const startupMarkerLoadOffset = startup.indexOf('loadPendingBoundaryStore');
-assert.ok(startupJournalOffset >= 0 && startupMarkerLoadOffset > startupJournalOffset,
-  'startup must resume the State journal before deciding whether a live-boundary marker can clear');
-assert.match(startup, /stateTrackingRecovery\?\.remaining[\s\S]*state_tracking_recovery_pending/,
-  'a committed live-boundary marker must remain while any State journal entry is unfinished');
+const autoSyncRawOffset = autoSyncBody.indexOf('syncLiveChatRaw');
+const autoSyncJournalOffset = autoSyncBody.indexOf('recoverPendingStateTrackingJournal');
+const autoSyncLegacyOffset = autoSyncBody.indexOf('cleanupLegacyPendingLiveBoundaries');
+assert.ok(autoSyncRawOffset >= 0 && autoSyncJournalOffset > autoSyncRawOffset && autoSyncLegacyOffset > autoSyncJournalOffset,
+  'runLibraAutoSync must run pull raw sync, resume State journal, and clean legacy pending live-boundary markers');
+assert.match(autoSyncBody, /committedCurrentRefs\.length\s*===\s*0[\s\S]*untouched_chat_requires_manual_cold_start/,
+  'runLibraAutoSync must keep untouched chats free of automatic LLM cold-start');
 
 // Librarian replaces remote fan-out. The local applier still validates the basis before each authority write.
 const dispatch=between('const runStateTrackingAfterCommit = async','const persistStatePipelineSkipReceipt = async');

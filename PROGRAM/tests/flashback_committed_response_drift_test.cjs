@@ -14,7 +14,7 @@ for(const changedUser of [false,true])test(`committed response drift with ${chan
   if(changedUser)f.currentChat.message[0].data='A different request.';
   f.currentChat.message.push({role:'assistant',chatId:'a1',data:committed});f.currentChat.messages=f.currentChat.message;
   const scope=await f.api.resolveCurrentScope(false);
-  if(changedUser){await wait(350);const data=await f.api._test.loadScopeRecords(scope.scopeKey);assert.ok(!data.records.some(row=>row.text.includes(committed)));}
+  if(changedUser){const record=await until(async()=>{const data=await f.api._test.loadScopeRecords(scope.scopeKey);return data.records.find(row=>row.metadata?.captureAuthority?.liveConfirmed);});assert.ok(record.text.includes('A different request.')&&record.text.includes(committed));assert.ok(!record.text.includes(candidate));}
   else{const record=await until(async()=>{const data=await f.api._test.loadScopeRecords(scope.scopeKey);return data.records.find(row=>row.metadata?.captureAuthority?.liveConfirmed);});assert.ok(record.text.includes(committed));assert.ok(!record.text.includes(candidate));}
  }finally{await f.dispose();}
 });

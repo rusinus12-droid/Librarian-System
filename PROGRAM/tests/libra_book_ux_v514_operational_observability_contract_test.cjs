@@ -20,11 +20,9 @@ assert.match(recall, /catalogBlockRouting/);
 assert.match(recall, /Memory Lane/);
 assert.match(recall, /confidence/);
 
-const operational = between('const operationalScopeKey =', 'const buildStateTrackingAvailabilityPanel =');
-for (const token of ['사서 시스템 상태','출력 감지','5턴 경계 복구','Memory Lane','State Replay','채팅 복사 연속성','장기 채팅 캐시','Compute Plane','Canonical Jobs']) assert.match(operational, new RegExp(token));
-for (const token of ['getCaptureBackendState','loadPendingBoundaryStore','getWorldManagerRuntimeMeta','loadStateWorldlineMeta','listCanonicalJobs','recoverPendingLiveBoundaryAtStartup','rebuildCurrentStateForWorldline','setStateWorldline','rollbackStateWorldline']) assert.match(operational, new RegExp(token));
-assert.match(operational, /schedule: false/);
-assert.match(operational, /저장이 완료된 5턴 경계/);
+const operational = between('const operationalScopeKey =', 'const setSharedCustomPromptDomain =');
+for (const token of ['사서 시스템 상태','출력 감지','자동 최신화 · 원문 동기화','Memory Lane','State Replay','채팅 복사 연속성','장기 채팅 캐시','Compute Plane','Canonical Jobs']) assert.match(operational, new RegExp(token));
+for (const token of ['getCaptureBackendState','getAutoSyncState','getWorldManagerRuntimeMeta','loadStateWorldlineMeta','listCanonicalJobs','runLibraAutoSync','rebuildCurrentStateForWorldline','setStateWorldline','rollbackStateWorldline']) assert.match(operational, new RegExp(token));
 
 const logs = between('const deleteFailedExecutionRun =', 'const buildGeneralSettingsPanel =');
 assert.match(logs, /deleteFailedRun/);
@@ -79,11 +77,12 @@ assert.match(embedding, /clearQueryCache/);
 assert.match(embedding, /runAutomaticLegacyVectorMigration/);
 
 assert.match(source, /operationalHealth:\s*\{/);
-assert.match(source, /pendingBoundaryRecovery/);
+assert.match(source, /autoSync/);
 assert.match(source, /pairRevisionCache/);
 // The legacy recall catalog (and its background upgrade) was retired by the unified memory engine
 // (9c03c35); its long-running background work is now the memory-graph corpus build.
 assert.doesNotMatch(source, /recallCatalogUpgradeInFlight/, 'retired recall-catalog upgrade stays absent');
 const health = between('    operationalHealth: {', '    warnings: Runtime.warnings.slice(-20),');
-assert.match(health, /memoryGraphBuildActive: LibraMemoryCore\.state\.memoryGraphCorpus\?\.inspect\(\)\.activeBuild === true/, 'operational health reports the unified corpus build in flight');
+assert.match(health, /autoSync: safeClone\(LibraMemoryCore\.getAutoSyncState\?\.\(\) \|\| null\)/, 'operational health reports pull-first autoSync status');
+assert.match(health, /scopeMemoryCache: safeClone\(/, 'operational health reports scope memory cache stats');
 process.stdout.write('libra_book_ux_v514_operational_observability_contract_test: PASS\n');

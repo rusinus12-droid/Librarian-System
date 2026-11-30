@@ -5,7 +5,7 @@ const factory=require('./libra_gradia_unified_read.cjs');
 const begin='  /* LIBRA GRADIA UNIFIED READ START */',end='  /* LIBRA GRADIA UNIFIED READ END */';
 const block=begin+'\n  const createLibraGradiaUnifiedRead = ('+factory.toString()+');\n'+end;
 let changed=false;
-for(const name of ['LIBRA.js','GRADIA.js']){
+for(const name of ['LIBRA.js']){
  const p=path.join(root,'plugins',name),before=fs.readFileSync(p,'utf8');
  const start=before.indexOf(begin),last=before.indexOf(end);
  let after;

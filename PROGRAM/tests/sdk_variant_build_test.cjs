@@ -18,11 +18,16 @@ test('default SDK sync preserves the six current plugin bodies and WM receipt',(
 module.exports={runTool};
 
 const {STORAGE_VARIANTS,extractStorageSdk}=require('../tools/lib/sdk_variants.cjs');
-for(const name of ['RETRACE.js','GRADIA.js'])test('preserved consumer changes fail closed: '+name,()=>{
+for(const name of ['RETRACE.js'])test('preserved consumer changes fail closed: '+name,()=>{
  const source=fs.readFileSync(path.join(root,'plugins',name),'utf8'),sdk=extractStorageSdk(source,name);
  const replacements={['plugins/'+name]:source.replace(sdk,sdk.replace('STORAGE SDK v1.8.24','STORAGE SDK v1.8.25'))};
  assert.equal(runTool('check_sdk_sync.cjs',replacements).exit,1);
  assert.throws(()=>runTool('sync_embedded_sdk.cjs',replacements),error=>/preserved_storage_sdk_changed/.test(error.message)&&error.proposedWrites.length===0);
+});
+test('GRADIA embeds no storage SDK (plugin-ipc-only)',()=>{
+ const source=fs.readFileSync(path.join(root,'plugins','GRADIA.js'),'utf8');
+ assert.equal(extractStorageSdk(source,'GRADIA.js'),'');
+ assert.equal(runTool('check_sdk_sync.cjs',{['plugins/GRADIA.js']:source+'\n/* LIBRARIAN SYSTEM STORAGE SDK v1.8.24'}).exit,1);
 });
 test('duplicate storage SDK blocks and unregistered variants are refused',()=>{
  const name='LIBRA.js',source=fs.readFileSync(path.join(root,'plugins',name),'utf8');
