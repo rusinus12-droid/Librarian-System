@@ -56,17 +56,15 @@ const runTurn = async ({ otherAx, afterRequestAutoRepair }) => {
     const l = pending.lineage;
     h.setLlmResponder(async () => ({ type: 'success', result: envelopeFor(assistantText, l) }));
     const response = await h.callAfterRequest(assistantText, 'model');
-    const calls = h.llmCalls.length;
+    rows.push(assistant('ox-a1', response));
+    h.setMessages(rows);
+    await h.hayaku._test.processRisuChatOutputEvent({ char: h.character, chat: h.chat, characterIndex: 0, chatIndex: 0, messageIndex: 1 }, { awaitSync: true });
     let captured = null;
-    if (response !== assistantText) {
-      rows.push(assistant('ox-a1', response));
-      h.setMessages(rows);
-      await h.hayaku._test.processRisuChatOutputEvent({ char: h.character, chat: h.chat, characterIndex: 0, chatIndex: 0, messageIndex: 1 });
-      for (const started = Date.now(); !captured && Date.now() - started < 15000; await new Promise(resolve => setTimeout(resolve, 50))) {
-        captured = Array.from((await h.hayaku.ledger.inspect({ includeRecords: true })).records || [])
-          .find(record => record.recordState === 'active' && Number(record.targetPairIndex) === 1) || null;
-      }
+    for (const started = Date.now(); !captured && Date.now() - started < 15000; await new Promise(resolve => setTimeout(resolve, 40))) {
+      captured = Array.from((await h.hayaku.ledger.inspect({ includeRecords: true })).records || [])
+        .find(record => record.recordState === 'active' && record.analysisState !== 'pending' && Number(record.targetPairIndex) === 1) || null;
     }
+    const calls = h.llmCalls.length;
     return {
       injectedText: injected.map(bodyOf).join('\n'), before, pending: { ...pending }, response, calls, captured,
       origin: captured ? h.hayaku._test.viewerRecordOrigin(captured) : null,
@@ -96,15 +94,15 @@ const runTurn = async ({ otherAx, afterRequestAutoRepair }) => {
   assert.equal(offNoRepair.calls, 0, 'OFF: disabling afterRequest repair still makes no call');
   assert.equal(offNoRepair.response, 'Alice turned the brass valve and steam began flowing through the blue pipe.');
 
-  // ON: no writing prompt; otherAX writes the canonical packet even with afterRequest repair off.
+  // ON: no writing prompt; afterRequest stays non-blocking (no HTML comment mutation) and background AutoSync writes the canonical packet to ledger.
   const on = await runTurn({ otherAx: true, afterRequestAutoRepair: false });
   assert.doesNotMatch(on.injectedText, /HAYAKU_STATE_PACKET_START|HAYAKU_STATE_PACKET_END/, 'ON: no packet-writing prompt reaches the response model');
   assert.equal(on.before.packetWriteMode, 'otherax_canonical');
   assert.equal(on.before.packetWritePromptInjected, false);
   assert.equal(on.pending.otherAxCanonicalPacket, true);
-  assert.equal(on.calls, 1, 'ON: Other Ax writes the packet once');
-  assert.match(on.response, /HAYAKU_STATE_PACKET_START/, 'ON: the Other Ax packet is attached to the response');
-  assert.ok(on.captured, 'ON: the otherAX packet is captured');
+  assert.equal(on.calls, 1, 'ON: background AutoSync calls auxiliary LLM once');
+  assert.equal(on.response, 'Alice turned the brass valve and steam began flowing through the blue pipe.', 'ON: afterRequest returns immediately without mutating response text');
+  assert.ok(on.captured, 'ON: the otherAX packet is captured in ledger');
   assert.equal(on.captured.packetType || 'current_snapshot', 'current_snapshot', 'ON: stored as the turn packet, not a recovery packet');
   assert.equal(on.captured.packetAuthor, 'otherax_canonical', 'ON: authorship records otherAX');
   assert.notEqual(on.captured.packetAuthor, 'after_request_repair');

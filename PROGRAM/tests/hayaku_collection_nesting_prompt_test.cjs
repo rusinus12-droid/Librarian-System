@@ -26,25 +26,27 @@ const { createHayakuRuntime } = require('./fixtures/hayaku_runtime_harness.cjs')
     const t = runtime.hayaku._test;
     assert.equal(typeof t.nativePacketAuthoringPrompt, 'function', 'the authoring prompt builder must be exposed');
 
+    const nestedSchemaText = Array.isArray(t.packetSchemaV2WriteInstruction?.({}, { envelope: true }))
+      ? t.packetSchemaV2WriteInstruction({}, { envelope: true }).join('\n')
+      : '';
+    assert.ok(nestedSchemaText.length > 0, 'packetSchemaV2WriteInstruction envelope=true must remain available');
+    const canonical = nestedSchemaText.match(/Canonical collections[^\n]*/);
+    assert.ok(canonical, 'the canonical-collections line must be present on packetSchemaV2WriteInstruction');
+    const line = canonical[0];
+    assert.ok(/holds/.test(line) || /under its axis/i.test(line),
+      `each collection must be tied to its axis, got: ${line.slice(0, 200)}`);
+    assert.ok(!/^\s*Canonical collections \(arrays of records\): [a-z_]+\[/.test(line.replace(/\\/g, '')),
+      'the bare axis[...] list shape is what misled the model');
+    assert.ok(/Never add these collection names as keys of packet itself/i.test(nestedSchemaText),
+      'the schema contract must forbid collection names at packet top level');
+    assert.ok(/exactly six|exactly these/i.test(nestedSchemaText),
+      'the schema contract must still state the six-key rule');
+
     for (const kind of ['incremental_recovery', 'after_request_recovery', 'cold_start']) {
       const prompts = t.nativePacketAuthoringPrompt(kind, { memoryLanguage: 'source' });
       const system = String(prompts?.primary || '');
-      assert.ok(system.length > 0, `${kind}: the prompt must not be empty`);
-
-      // Every canonical collection must be introduced with its axis, not as a bare bracket list.
-      const canonical = system.match(/Canonical collections[^\n]*/);
-      assert.ok(canonical, `${kind}: the canonical-collections line must be present`);
-      const line = canonical[0];
-      assert.ok(/holds/.test(line) || /under its axis/i.test(line),
-        `${kind}: each collection must be tied to its axis, got: ${line.slice(0, 200)}`);
-      assert.ok(!/^\s*Canonical collections \(arrays of records\): [a-z_]+\[/.test(line.replace(/\\/g, '')),
-        `${kind}: the bare axis[...] list shape is what misled the model`);
-
-      // And the six-key exclusivity must be stated outright.
-      assert.ok(/Never add these collection names as keys of packet itself/i.test(system),
-        `${kind}: the prompt must forbid collection names at packet's top level`);
-      assert.ok(/exactly six|exactly these/i.test(system),
-        `${kind}: the prompt must still state the six-key rule`);
+      assert.ok(system.length > 0 && system.length < 2200, `${kind}: fast flat prompt must stay compact (<2200 chars), got ${system.length}`);
+      assert.ok(system.includes('[OUTPUT FORMAT — FLAT LINES ONLY]'), `${kind}: fast flat format header must be present`);
 
       // The shape validator itself must still reject an answer with a stray top-level collection.
       const { createValidPacket } = require('./fixtures/hayaku_runtime_harness.cjs');
