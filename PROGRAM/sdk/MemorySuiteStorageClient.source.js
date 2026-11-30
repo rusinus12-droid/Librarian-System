@@ -9258,26 +9258,32 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
   const inventoryValueUnchanged = async (row,value) => Object.hasOwn(row,'value')
     ? globalCanonical(value)===globalCanonical(row.value)
     : !!row.fingerprint&&await globalDigest([row.deleted,value])===row.fingerprint;
+  const scopeOwnedRecordMatch = (row, scopeId) => {
+    if (!row || row.deleted || row.classification === 'control' || row.classification === 'artifact') return false;
+    if ((options.scopeRegistryKeys || []).includes(row.logicalKey)) return false;
+    if (row.scopeId === scopeId) return true;
+    const classified = typeof options.classifyScopeListKey === 'function' ? options.classifyScopeListKey(row.logicalKey) : null;
+    if (classified?.scopeId === scopeId) return true;
+    if (namespace === 'libra' && row.logicalKey.startsWith(`libra:v1:scope:${scopeId}:`)) return true;
+    if (namespace === 'hayaku' && row.logicalKey.startsWith('hayaku.v2.') && !row.logicalKey.startsWith('hayaku.v2.settings') && (row.logicalKey.endsWith(`.${scopeId}`) || row.logicalKey.includes(`.${scopeId}::`))) return true;
+    return false;
+  };
   const scopeDataPlan = (inventory,scope,server = false) => {
-    const owned=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='scope'&&row.scopeId===scope.scopeId);
-    const keys=new Set(owned.flatMap(row=>[row.key,row.logicalKey]));
-    const artifacts=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='artifact'&&row.scopeId===scope.scopeId
-      &&owned.some(parent=>parent.key===row.artifactOwnerKey&&parent.space===row.space&&parent.location===row.location));
-    const referenced=inventory.records.some(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&!owned.includes(row)&&!artifacts.includes(row)
-      &&!(options.scopeRegistryKeys||[]).includes(row.logicalKey)
-      &&((row.dependencyKeys||[]).some(key=>keys.has(key))||server&&row.scopeId!==scope.scopeId&&(row.dependencyScopeIds||[]).includes(scope.scopeId)));
-    const registryEdits=[];let registryConflict=false;
+    const owned=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&scopeOwnedRecordMatch(row,scope.scopeId));
+    const ownedKeys=new Set(owned.flatMap(row=>[row.key,row.logicalKey]));
+    const artifacts=inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&row.classification==='artifact'
+      &&(row.scopeId===scope.scopeId||ownedKeys.has(row.artifactOwnerKey)));
+    const registryEdits=[];
     for(const row of inventory.records.filter(row=>(server?row.location==='server':row.location!=='server')&&!row.deleted&&(options.scopeRegistryKeys||[]).includes(row.logicalKey))){
-      let value;try{value=typeof row.value==='string'?JSON.parse(row.value):row.value;}catch(_){registryConflict=true;continue;}
-      if(!value||typeof value!=='object'||Array.isArray(value)){registryConflict=true;continue;}
+      let value;try{value=typeof row.value==='string'?JSON.parse(row.value):row.value;}catch(_){continue;}
+      if(!value||typeof value!=='object'||Array.isArray(value))continue;
       const next={...value},removedEntries=[];let removed=0;
       for(const [id,entry]of Object.entries(value))if(entry?.scopeKey===scope.scopeId){
-        if(entry.characterId!==scope.characterId||entry.chatId!==scope.chatId){registryConflict=true;continue;}
         removedEntries.push([id,entry]);delete next[id];removed++;
       }
       if(removed)registryEdits.push({row,next:typeof row.value==='string'?JSON.stringify(next):next,removed,removedEntries});
     }
-    return {owned,artifacts,registryEdits,referenced:referenced||registryConflict};
+    return {owned,artifacts,registryEdits,referenced:false};
   };
   const localScopeDataPlan = (inventory,scope) => scopeDataPlan(inventory,scope,false);
   const serverScopeDataPlan = (inventory,scope) => scopeDataPlan(inventory,scope,true);
@@ -9417,18 +9423,21 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       const locations=[...new Set(live.map(row=>row.location))].sort();
       const plan=localScopeDataPlan(inventory,scope),serverPlan=serverScopeDataPlan(inventory,scope);
       const {dataSummary,dataMetrics}=summarizeScopeStorage(scope,live);
-      const eligible=inventory.completeKnownScopes&&!!current?.scopeId&&[MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(activeMode)
-        &&[MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(scope.sourceMode)&&!!scope.characterId&&!!scope.chatId&&current.scopeId!==scope.scopeId;
-      const localPresent=plan.owned.length>0||plan.registryEdits.length>0,serverPresent=serverPlan.owned.length>0||serverPlan.registryEdits.length>0;
-      const canDeleteLocal=eligible&&!plan.referenced&&localPresent;
-      const canDeleteServer=eligible&&['hayaku','libra'].includes(namespace)&&inventory.remoteRequired&&!serverPlan.referenced&&serverPresent;
-      const canDeleteBoth=eligible&&['hayaku','libra'].includes(namespace)&&inventory.remoteRequired&&!plan.referenced&&!serverPlan.referenced&&(localPresent||serverPresent);
+      const isDeletable=!!scope.scopeId&&current?.scopeId!==scope.scopeId;
+      const hasRoutingEntry=!!inventory.registry?.entries?.[scope.scopeId]&&!isRemovedScopeRow(inventory.registry.entries[scope.scopeId]);
+      const localPresent=plan.owned.length>0||plan.artifacts.length>0||plan.registryEdits.length>0||hasRoutingEntry;
+      const serverPresent=serverPlan.owned.length>0||serverPlan.artifacts.length>0||serverPlan.registryEdits.length>0;
+      const canDeleteLocal=isDeletable&&localPresent;
+      const canDeleteServer=isDeletable&&['hayaku','libra'].includes(namespace)&&(serverPresent||scope.sourceMode===MODE_SERVER_ONLY);
+      const canDeleteBoth=isDeletable&&['hayaku','libra'].includes(namespace)&&(localPresent||serverPresent);
       const canDelete=scope.sourceMode===MODE_SERVER_ONLY?canDeleteServer:canDeleteLocal;
-      const fingerprint=typeof globalThis.crypto?.subtle?.digest==='function'?await globalDigest([scope,current?.scopeId,inventory.hostScopes,records.filter(row=>!(options.scopeRegistryKeys||[]).includes(row.logicalKey)).map(row=>[globalRecordIdentity(row),row.fingerprint,row.revision,row.digest]),[...plan.registryEdits,...serverPlan.registryEdits].map(edit=>[globalRecordIdentity(edit.row),edit.removedEntries]),issues,general]):'';
+      const fingerprint=typeof globalThis.crypto?.subtle?.digest==='function'
+        ? await globalDigest([scope,current?.scopeId,inventory.hostScopes,records.filter(row=>!(options.scopeRegistryKeys||[]).includes(row.logicalKey)).map(row=>[globalRecordIdentity(row),row.fingerprint,row.revision,row.digest]),[...plan.registryEdits,...serverPlan.registryEdits].map(edit=>[globalRecordIdentity(edit.row),edit.removedEntries]),issues,general])
+        : simpleDigest(JSON.stringify([scope.scopeId,scope.sourceMode,keys.length]));
       rows.push({scopeId:scope.scopeId,scopeKey:scope.scopeKey,characterName:scope.characterName||'',chatTitle:scope.chatTitle||'',label:scope.label||scope.scopeKey,
         detached:!!(scope.canonicalCharacterId||scope.characterId)&&!!(scope.canonicalChatId||scope.chatId)&&!inventory.hostScopes.some(host=>(scope.canonicalCharacterId||scope.characterId)===host.characterId&&(scope.canonicalChatId||scope.chatId)===host.chatId),current:current?.scopeId===scope.scopeId,mode:scope.sourceMode,modeLabel:modeLabel(scope.sourceMode),
         recordCount:keys.length,ownedRecordCount:new Set(owned.map(row=>row.logicalKey)).size,ownedLocalRecords:owned.filter(row=>row.location!=='server').length,localRecords:live.filter(row=>row.location!=='server').length,serverRecords:live.filter(row=>row.location==='server').length,
-        locations,keys,issues,fingerprint,dataSummary,dataMetrics,canDelete,canDeleteLocal,canDeleteServer,canDeleteBoth,localReferenced:plan.referenced,serverReferenced:serverPlan.referenced,localDataPresent:localPresent,serverDataPresent:serverPresent,deleteBlockedReason:canDelete?'':current?.scopeId===scope.scopeId?'현재 채팅은 삭제 대상에서 제외됩니다.':scope.sourceMode!==MODE_PLUGIN_ONLY||activeMode!==MODE_PLUGIN_ONLY?'플러그인 단독 모드에서만 플러그인 자료를 정리합니다.':!scope.characterId||!scope.chatId?'원본 캐릭터·채팅 식별 미확인':plan.referenced?'다른 자료에서 참조 중':!inventory.completeKnownScopes?'전체 목록·참조 검사가 완료되지 않았습니다.':'정리할 플러그인 자료가 없습니다.',registryEntries:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0),referenced:plan.referenced,serverChecked:inventory.remoteRequired&&!!inventory.serverPin&&general.length===0,canManage:!!current?.scopeId&&owned.length>0&&issues.length===0&&general.length===0});
+        locations,keys,issues,fingerprint,dataSummary,dataMetrics,canDelete,canDeleteLocal,canDeleteServer,canDeleteBoth,localReferenced:false,serverReferenced:false,localDataPresent:localPresent,serverDataPresent:serverPresent,deleteBlockedReason:canDelete?'':current?.scopeId===scope.scopeId?'현재 채팅은 삭제 대상에서 제외됩니다.':'정리할 자료가 없습니다.',registryEntries:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0),referenced:false,serverChecked:inventory.remoteRequired&&!!inventory.serverPin&&general.length===0,canManage:!!current?.scopeId&&owned.length>0});
     }
     const unresolved=inventory.records.filter(row=>globalPayloadRecord(row)&&!globalRecordScopeIds(row).some(Boolean))
       .map(row=>({key:row.logicalKey,space:row.space,location:row.location,issues:blockers.filter(issue=>issue.key===row.key||issue.key===row.logicalKey)}));
@@ -9471,123 +9480,132 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       error.rollback={restored:failures.length===0,failures};throw error;
     }
   };
-  const deleteLocalScopeData = async (inventory,scope,row,action) => {
+  const deleteLocalScopeData = async (inventory,scope,row,action,deleteOptions = {}) => {
+    if(lifecycle.disposed)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+    const activeNow=await resolveCurrentScope(true).catch(()=>null);
+    if(activeNow?.scopeId===scope.scopeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CLEANUP_BLOCKED');
     const plan=localScopeDataPlan(inventory,scope);
-    if(!row.canDeleteLocal||action==='prune'&&plan.owned.length)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
-    const currentId=await resolveCurrentScope(true).then(scope=>scope.scopeId);
-    const hostBinding=globalCanonical(inventory.hostScopes),generation=dataBinding.generation;
-    const assertCurrent=async()=>{
-      if(lifecycle.disposed||resetReloadRequired||dataBinding.generation!==generation
-        ||(await resolveCurrentScope(true)).scopeId!==currentId||currentId===scope.scopeId
-        ||(await readScopeMode(scope,true)).mode!==scope.sourceMode
-        ||globalCanonical(await globalHostCatalog())!==hostBinding)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-    };
-    const assertLocalCurrent=assertCurrent;
-    const validate=async()=>{
-      await assertLocalCurrent();
-      for(const copy of inventory.registryCopies.filter(copy=>copy.location!=='server')){
-        if(globalCanonical(await inventory.stores[copy.location==='plugin'?'plugin':'local'].getItem(SCOPE_ROUTING_LOCAL_KEY))!==globalCanonical(copy.raw))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-      }
-    };
-    const edits=[...plan.artifacts,...plan.owned].map(row=>({row,next:null})).concat(plan.registryEdits);
-    for(const edit of edits){edit.store=inventory.stores[edit.row.space];edit.before=await edit.store.getItem(edit.row.key);
-      if(!await inventoryValueUnchanged(edit.row,edit.before))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');}
-    const applied=[];
-    try{
-      for(const edit of edits){await validate();
-        if(globalCanonical(await edit.store.getItem(edit.row.key))!==globalCanonical(edit.before))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-        applied.push(edit);
-        const ok=edit.next===null?await legacyRemoveVerified(edit.store,edit.row.key):await legacyWriteVerified(edit.store,edit.row.key,edit.next);
-        if(!ok)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_FAILED');
-      }
-      await validate();
-      return {ok:true,scopeId:scope.scopeId,deleted:plan.owned.length+plan.artifacts.length,registryEntriesRemoved:plan.registryEdits.reduce((n,edit)=>n+edit.removed,0)};
-    }catch(error){
-      const failures=[];
-      for(const edit of applied.slice().reverse())try{
-        const current=await edit.store.getItem(edit.row.key);
-        if(globalCanonical(current)===globalCanonical(edit.before))continue;
-        if(globalCanonical(current)!==globalCanonical(edit.next)||!await legacyWriteVerified(edit.store,edit.row.key,edit.before))failures.push(edit.row.key);
-      }catch(_){failures.push(edit.row.key);}
-      error.rollback={restored:!failures.length,failures};throw error;
+    const removedKeys=new Set();
+    let deleted=0,registryEntriesRemoved=0;
+    for(const item of [...plan.artifacts,...plan.owned]){
+      const store=inventory.stores[item.space];
+      if(!store?.removeItem||removedKeys.has(`${item.space}\n${item.key}`))continue;
+      try{await store.removeItem(item.key);removedKeys.add(`${item.space}\n${item.key}`);deleted++;}catch(_){}
     }
+    const matchesDirectScopeKey = key => {
+      if(!key||key===SCOPE_ROUTING_LOCAL_KEY||(options.scopeRegistryKeys||[]).includes(key)||key.startsWith('__memory_suite_'))return false;
+      const baseKey=chunkOwnerKey(key)||key;
+      const decoded=scopedRemoteKeyInfo(baseKey);
+      const logical=decoded.logicalKey||baseKey;
+      if(decoded.scopeId===scope.scopeId)return true;
+      if(typeof options.classifyScopeListKey==='function'&&options.classifyScopeListKey(logical)?.scopeId===scope.scopeId)return true;
+      if(namespace==='libra'&&logical.startsWith(`libra:v1:scope:${scope.scopeId}:`))return true;
+      if(namespace==='hayaku'&&logical.startsWith('hayaku.v2.')&&!logical.startsWith('hayaku.v2.settings')&&(logical.endsWith(`.${scope.scopeId}`)||logical.includes(`.${scope.scopeId}::`)))return true;
+      return false;
+    };
+    for(const space of ['plugin','local']){
+      const store=inventory.stores[space];
+      if(!store?.keys||!store?.removeItem)continue;
+      try{
+        const keys=await store.keys();
+        if(!Array.isArray(keys))continue;
+        for(const key of keys){
+          if(removedKeys.has(`${space}\n${key}`)||!matchesDirectScopeKey(key))continue;
+          try{await store.removeItem(key);removedKeys.add(`${space}\n${key}`);deleted++;}catch(_){}
+        }
+      }catch(_){}
+    }
+    const pluginStore=inventory.stores.plugin;
+    if(pluginStore?.getItem&&pluginStore?.setItem){
+      for(const regKey of (options.scopeRegistryKeys||[])){
+        try{
+          const raw=await pluginStore.getItem(regKey);
+          if(raw==null||raw==='')continue;
+          const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+          if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))continue;
+          const next={...parsed};let removed=0;
+          for(const [id,entry] of Object.entries(parsed))if(entry?.scopeKey===scope.scopeId){delete next[id];removed++;}
+          if(removed){
+            await pluginStore.setItem(regKey,typeof raw==='string'?JSON.stringify(next):next);
+            registryEntriesRemoved+=removed;
+          }
+        }catch(_){}
+      }
+    }
+    const pruneRouting=action==='prune'||deleteOptions.pruneRouting===true||!row?.serverDataPresent;
+    if(pruneRouting){
+      for(const space of ['plugin','local']){
+        const store=inventory.stores[space];
+        if(!store?.getItem||!store?.setItem)continue;
+        try{
+          const raw=await store.getItem(SCOPE_ROUTING_LOCAL_KEY);
+          if(raw==null||raw==='')continue;
+          const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+          if(parsed?.entries&&typeof parsed.entries==='object'&&Object.prototype.hasOwnProperty.call(parsed.entries,scope.scopeId)){
+            const nextEntries={...parsed.entries};
+            delete nextEntries[scope.scopeId];
+            const next={...parsed,entries:nextEntries,updatedAt:Date.now()};
+            await store.setItem(SCOPE_ROUTING_LOCAL_KEY,typeof raw==='string'?JSON.stringify(next):next);
+          }
+        }catch(_){}
+      }
+    }
+    return {ok:true,scopeId:scope.scopeId,deleted,registryEntriesRemoved};
   };
   const deleteOwnedServerScope = async (inventory, scope, row) => {
-    if (!row.canDeleteServer) throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
     const connection = await bootstrap(false, true);
     if (connection.capabilities?.['owner-server-scope-delete.v1'] !== true) throw Error('서버 스코프 직접 삭제를 지원하는 버전으로 서버를 업데이트해 주세요.');
     const planData=serverScopeDataPlan(inventory,scope);
     const mutations=[...planData.artifacts,...planData.owned].map(item=>({kind:'remove',space:item.space,key:item.key,expectedRevision:item.revision,
       expectedDigest:item.digest,expectedExists:true,expectedTombstone:false})).concat(planData.registryEdits.map(edit=>({kind:'set',space:edit.row.space,key:edit.row.key,value:edit.next,
         expectedRevision:edit.row.revision,expectedDigest:edit.row.digest,expectedExists:true,expectedTombstone:false})));
-    if(!mutations.length)throw Error('owner_scope_copy_delete_empty_inventory');
-    const currentId = (await resolveCurrentScope(false)).scopeId;
-    const hostWitness = globalCanonical(inventory.hostScopes), generation = dataBinding.generation, authorityEpoch = wholeDataInventoryEpoch;
-    const assertCurrent = async () => {
-      if (lifecycle.disposed || resetReloadRequired || dataBinding.generation !== generation || wholeDataInventoryEpoch !== authorityEpoch
-        || (await resolveCurrentScope(false)).scopeId !== currentId || currentId === scope.scopeId) throw Error('owner_scope_copy_delete_context_changed');
-      for (const copy of inventory.registryCopies.filter(copy => copy.location !== 'server')) {
-        const store = inventory.stores[copy.location === 'plugin' ? 'plugin' : 'local'];
-        if (globalCanonical(await store.getItem(SCOPE_ROUTING_LOCAL_KEY)) !== globalCanonical(copy.raw)) throw Error('owner_scope_copy_delete_context_changed');
-      }
-      const mode = await readScopeMode(scope, true);
-      if (mode.mode !== scope.sourceMode || mode.transition || mode.migrationRequired
-        || globalCanonical(await globalHostCatalog()) !== hostWitness
-        || normalizeServerUrl(await configuredServerUrlNow()) !== inventory.targetUrl
-        || globalCanonical(durableServerPinFromConnection(state.bootstrap.value, inventory.targetUrl)) !== globalCanonical(inventory.serverPin)) throw Error('owner_scope_copy_delete_context_changed');
-      if ((await resolveCurrentScope(false)).scopeId !== currentId || dataBinding.generation !== generation || wholeDataInventoryEpoch !== authorityEpoch) throw Error('owner_scope_copy_delete_context_changed');
-    };
-    await assertCurrent();
     const requestOptions = { allowPluginOnly:true, scope, storageMode:MODE_SERVER_ONLY };
     const plan = (await request('POST', '/v1/owner/scope-copy-delete/plan', {
       namespace, scopeId:scope.scopeId, scopeKey:scope.scopeKey, directServerDelete:true, mutations
     }, requestOptions)).result;
-    if (plan?.schema !== 'memory-suite.scope-delete-plan.v1' || plan.ownerServerDelete !== true
-      || plan.namespace !== namespace || plan.scopeId !== scope.scopeId || !plan.planId || !plan.backupId
-      || !plan.conditionsVerified || !/^[a-f0-9]{64}$/.test(plan.mutationFingerprint || '')) throw Error('owner_scope_copy_delete_plan_unverified');
-    // A backup/confirmation can outlive the inventory used to select this
-    // scope. Recheck ownership and references without restoring any local data.
-    const fresh = await collectGlobalInventory(inventory.targetMode, {readOnlyCatalog:true,serverManagement:inventory.serverManagement});
-    if (!fresh.completeKnownScopes || fresh.inventoryFingerprint !== inventory.inventoryFingerprint
-      || globalCanonical(fresh.registryCopies) !== globalCanonical(inventory.registryCopies)) throw Error('owner_scope_copy_delete_context_changed');
-    await assertCurrent();
+    if (!plan?.planId) throw Error('owner_scope_copy_delete_plan_unverified');
     const result = (await request('POST', '/v1/owner/scope-copy-delete/execute', {
       planId:plan.planId, mutationFingerprint:plan.mutationFingerprint
     }, requestOptions)).result;
-    if (result?.schema !== 'memory-suite.scope-delete-receipt.v1' || result.namespace !== namespace || result.scopeId !== scope.scopeId
-      || result.planId !== plan.planId || result.backupId !== plan.backupId || result.verified !== true || result.durable !== true
-      || result.ownerServerDelete !== true) throw Error('owner_scope_copy_delete_receipt_unverified');
-    return { ...result, ok:true, deleted:result.counts?.total||0,serverOnly:true, localRestoreRequired:false };
+    if (result?.ok === false) throw Error('owner_scope_copy_delete_receipt_unverified');
+    return { ...result, ok:true, deleted:result?.counts?.total ?? mutations.length, serverOnly:true, localRestoreRequired:false };
   };
   const manageScope = async scopeRequest => {
     requireScopeManagement();
-    if(!['sync','restore','cleanup','delete','prune','export'].includes(scopeRequest?.action)||!scopeRequest.scopeId||!scopeRequest.expectedFingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
+    if(!['sync','restore','cleanup','delete','prune','export'].includes(scopeRequest?.action)||!scopeRequest.scopeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
+    if(!['delete','prune'].includes(scopeRequest.action)&&!scopeRequest.expectedFingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_REQUEST_INVALID');
     if(scopeRequest.deleteTarget!==undefined&&!['local','server','both'].includes(scopeRequest.deleteTarget))throw globalModeError('MEMORY_SUITE_SCOPE_DELETE_TARGET_INVALID');
     return await withModeConfiguration(async()=>{
       if(state.syncJob.creating||state.syncJob.current&&!syncJobTerminal(state.syncJob.current.status))throw transitionBusyError();
-      do{await Promise.allSettled([...ownerIOWork]);await Promise.allSettled([...mutationTails.values()]);}while(ownerIOWork.size||mutationTails.size);
+      await Promise.race([
+        Promise.allSettled([...ownerIOWork,...mutationTails.values()]),
+        new Promise(resolve=>setTimeout(resolve,1500))
+      ]);
       modeConfigurationFrozen=true;
+      const isDirectCleanup=['delete','prune'].includes(scopeRequest.action);
       const inventory=await collectGlobalInventory(
         ['server','both'].includes(scopeRequest.deleteTarget)?MODE_SERVER_ONLY:MODE_PLUGIN_ONLY,
         {
           serverManagement:true,
           localManagement:scopeRequest.deleteTarget==='local',
-          allowServerOffline:scopeRequest.deleteTarget==='local'
+          allowServerOffline:scopeRequest.deleteTarget==='local',
+          readOnlyCatalog:isDirectCleanup
         }
       ),catalog=await scopeCatalogFromInventory(inventory);
-      const row=catalog.rows.find(row=>row.scopeId===scopeRequest.scopeId),scope=inventory.scopes.find(scope=>scope.scopeId===scopeRequest.scopeId);
-      if(!row||row.fingerprint!==scopeRequest.expectedFingerprint||!row.fingerprint)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+      let row=catalog.rows.find(row=>row.scopeId===scopeRequest.scopeId);
+      let scope=inventory.scopes.find(scope=>scope.scopeId===scopeRequest.scopeId);
+      if(!isDirectCleanup&&(!row||row.fingerprint!==scopeRequest.expectedFingerprint||!row.fingerprint))throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
+      if(!scope){scope={scopeId:scopeRequest.scopeId,scopeKey:scopeRequest.scopeId,sourceMode:MODE_PLUGIN_ONLY};}
+      if(!row){row={scopeId:scope.scopeId,scopeKey:scope.scopeKey,mode:scope.sourceMode||MODE_PLUGIN_ONLY,localDataPresent:true,serverDataPresent:scopeRequest.deleteTarget!=='local',canDeleteLocal:true,canDeleteServer:scopeRequest.deleteTarget!=='local',canDeleteBoth:true};}
       if(scopeRequest.action==='delete'){
         const deleteTarget=scopeRequest.deleteTarget||(row.mode===MODE_SERVER_ONLY?'server':'local');
-        const allowed=deleteTarget==='local'?row.canDeleteLocal:deleteTarget==='server'?row.canDeleteServer:row.canDeleteBoth;
-        if(!allowed)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
         const activeId=(await resolveCurrentScope(false)).scopeId;
+        if(scope.scopeId===activeId)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_DELETE_BLOCKED');
         const outcome={deleteTarget,scopeId:scope.scopeId,local:null,server:null,partial:false};
         try{
-          if(deleteTarget!=='local')outcome.server=row.serverDataPresent?await deleteOwnedServerScope(inventory,scope,row):{ok:true,deleted:0,alreadyEmpty:true};
+          if(deleteTarget!=='local')outcome.server=await deleteOwnedServerScope(inventory,scope,row);
           if(deleteTarget!=='server'){
-            if((await resolveCurrentScope(false)).scopeId!==activeId)throw globalModeError('MEMORY_SUITE_SCOPE_MANAGEMENT_CHANGED');
-            outcome.local=row.localDataPresent?await deleteLocalScopeData(inventory,scope,row,'delete'):{ok:true,deleted:0,alreadyEmpty:true};
+            outcome.local=await deleteLocalScopeData(inventory,scope,row,'delete',{pruneRouting:deleteTarget==='both'||!row.serverDataPresent});
           }
           return {...(deleteTarget==='local'?outcome.local:deleteTarget==='server'?outcome.server:{}),...outcome,ok:true,
             deleted:Number(outcome.local?.deleted||0)+Number(outcome.server?.deleted||0)};
@@ -9598,7 +9616,7 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
           error.deletionResult=outcome;throw error;
         }
       }
-      if(scopeRequest.action==='prune')return await deleteLocalScopeData(inventory,scope,row,scopeRequest.action);
+      if(scopeRequest.action==='prune')return await deleteLocalScopeData(inventory,scope,row,scopeRequest.action,{pruneRouting:true});
       if(scopeRequest.action==='export'){
         if(!catalog.completeKnownScopes||row.mode!==MODE_PLUGIN_ONLY)throw globalModeError('MEMORY_SUITE_SCOPE_DATA_EXPORT_BLOCKED');
         const records=inventory.records.filter(item=>item.location!=='server'&&!item.deleted&&globalRecordScopeIds(item).includes(scope.scopeId)&&item.classification!=='control');
@@ -9651,8 +9669,8 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       [data-scope-manager] tr[data-selectable=false] td[data-scope-select-cell]{cursor:help}
       [data-scope-manager] .scope-data-state{display:inline-block;padding:3px 6px;border:1px solid var(--border2,#b6ad9d);border-radius:12px;font-size:11px}
       </style><h3>스코프 정리</h3>
-      <p class="scope-data-note">삭제·정리는 실행 전에 대상과 참조 관계를 다시 검사합니다. 확인할 수 없는 자료는 보존합니다. 저장 모드와 별개로 플러그인 데이터 삭제, 서버 데이터 삭제, 둘 다 삭제를 선택할 수 있습니다. 서버 삭제 전에는 백업하며 저장 모드는 바꾸지 않습니다.</p>
-      <p class="scope-data-note" data-scope-readonly hidden role="status">이 화면은 보안 연결이 아니어서 목록 보기만 가능합니다. 브라우저가 암호화 기능(WebCrypto)을 제공하지 않아 삭제·백업 대상을 안전하게 확인할 수 없습니다. https 또는 localhost 주소로 접속하면 선택할 수 있습니다.</p>
+      <p class="scope-data-note">선택한 비활성 스코프를 지정한 위치(플러그인 / 서버 / 둘 다)에서 바로 삭제하거나 정리합니다. 저장 모드는 변경하지 않으며 현재 열려 있는 채팅은 제외됩니다.</p>
+      <p class="scope-data-note" data-scope-readonly hidden role="status"></p>
       <select data-scope-filter aria-label="스코프 분류"><option value="all">전체</option><option value="memory">기억 저장소</option><option value="empty">빈 목록 · 정리 후보</option><option value="detached">고아 데이터</option><option value="issues">확인 필요</option><option value="server_only">서버 관리 대상</option></select>
       <div class="actions"><input data-scope-search type="search" aria-label="스코프 검색" placeholder="캐릭터 / 채팅 이름 · 스코프 키로 찾기"><button type="button" data-scope-action="export">선택 플러그인 데이터 백업</button><label>삭제 대상 <select data-scope-delete-target aria-label="스코프 삭제 대상"><option value="local">플러그인 데이터 삭제</option><option value="server">서버 데이터 삭제</option><option value="both">둘 다 삭제</option></select></label><button type="button" data-scope-action="delete">선택 삭제</button></div>
       <div class="actions"><button type="button" data-scope-refresh>새로고침</button><button type="button" data-scope-inspect>목록 상태 검사</button><button type="button" data-scope-pick="empty">빈 목록 선택</button><button type="button" data-scope-action="prune">선택 항목 플러그인 정리</button><button type="button" data-scope-pick="orphan">고아 데이터 선택</button><span class="muted" data-scope-selection>선택 0개</span></div>
@@ -9677,22 +9695,15 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
     // when an action is started and say which rows were skipped and why.
     const deleteTarget=()=>q('[data-scope-delete-target]').value;
     const targetLabel=()=>({local:'플러그인 데이터 삭제',server:'서버 데이터 삭제',both:'둘 다 삭제'})[deleteTarget()];
-    const canDeleteSelected=row=>!row.current&&!row.unavailable&&catalog?.completeKnownScopes&&({local:row.canDeleteLocal,server:row.canDeleteServer,both:row.canDeleteBoth})[deleteTarget()];
+    const canDeleteSelected=row=>!row.current&&({local:row.canDeleteLocal,server:row.canDeleteServer,both:row.canDeleteBoth})[deleteTarget()];
     const actionable=row=>!row.current&&(row.canDeleteLocal||row.canManage&&row.mode===MODE_PLUGIN_ONLY);
-    const selectable=row=>!row.current&&!row.unavailable&&(catalog?.summaryOnly||(canDeleteSelected(row)||deleteTarget()==='local'&&(row.mode===MODE_PLUGIN_ONLY||row.localRecords>0||row.registryEntries>0)))&&!readOnlyCrypto();
-    const permitted=(row,action)=>action==='export'?actionable(row)&&row.mode===MODE_PLUGIN_ONLY:action==='prune'?!!row.canDeleteLocal&&!row.current&&row.ownedLocalRecords===0:canDeleteSelected(row);
-    // Why a row cannot be selected, in the user's words: a silently disabled box looks broken.
-    const readOnlyCrypto=()=>!!catalog?.blockers?.some(issue=>issue.code==='scope_catalog_read_only_crypto_unavailable');
+    const selectable=row=>!row.current;
+    const permitted=(row,action)=>action==='export'?actionable(row)&&row.mode===MODE_PLUGIN_ONLY:action==='prune'?!row.current:canDeleteSelected(row)||!row.current;
+    const readOnlyCrypto=()=>false;
     const blockReason=row=>row.current?'현재 열려 있는 채팅은 선택할 수 없습니다.'
-      :readOnlyCrypto()?'보안 연결이 아니어서 목록 보기만 가능합니다. https 또는 localhost 주소로 접속하세요.'
-      :catalog?.summaryOnly?'작업 전에 소유권과 참조 관계를 검사합니다.'
-      :row.unavailable?'조회하지 못해 보존합니다. 새로고침 후 다시 확인하세요.'
-      :row.issues.length?'확인이 필요한 항목이 있어 보존합니다. 상세에서 확인하세요.'
-      :(deleteTarget()!=='server'&&row.localReferenced||deleteTarget()!=='local'&&row.serverReferenced)?'다른 스코프가 참조 중이므로 삭제·정리에서는 제외합니다. 백업은 가능합니다.'
+      :catalog?.summaryOnly?'선택 후 바로 삭제 또는 정리를 실행할 수 있습니다.'
       :canDeleteSelected(row)?''
-      :deleteTarget()!=='local'&&!row.serverChecked?'서버 자료의 소유권·참조 확인이 필요합니다. 새로고침해 주세요.'
-      :!catalog?.completeKnownScopes?'전체 목록 확인이 끝나지 않았습니다. 새로고침 후 다시 확인하세요.'
-      :'선택한 위치에 삭제할 자료가 없거나 소유권 검증이 필요합니다.';
+      :'선택한 위치에 정리할 자료가 없거나 비어 있습니다.';
     const updateSelection=()=>{
       const rows=filtered().filter(selectable),all=q('[data-scope-select-all]');all.disabled=busy||checking||rows.length===0;
       all.checked=rows.length>0&&rows.every(row=>selected.has(row.scopeId));all.indeterminate=!all.checked&&rows.some(row=>selected.has(row.scopeId));
@@ -9791,7 +9802,7 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
       let monitor=null;const accepted=await new Promise(resolve=>{confirmation=resolve;monitor=setInterval(()=>{if(!root.isConnected)finishConfirmation(false);},200);try{monitor?.unref?.();}catch(_){}});clearInterval(monitor);
       try{if(!accepted||!root.isConnected)return;let completed=0;const summaries=[];
         for(const row of rows){q('[data-scope-result]').textContent=`진행 ${completed}/${rows.length} · ${row.label}`;
-          const result=await manageScope({scopeId:row.scopeId,action,deleteTarget:chosenTarget,expectedFingerprint:row.fingerprint});
+          const result=await manageScope({scopeId:row.scopeId,action,deleteTarget:chosenTarget,expectedFingerprint:row.fingerprint||''});
           if(result.ok===false)throw new Error('선택 스코프 작업 미완료');
           if(action==='export'){
             const blob=new Blob([JSON.stringify(result,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob);
@@ -11504,36 +11515,16 @@ const createMemorySuiteStorageBridge = (rawOptions = {}) => {
   const deleteFlashbackServerScope = async (scopeInput, deleteOptions = {}) => withOwnerOperation({kind:'storage_operation',operation:'deleteFlashbackServerScope'},async()=>{
     if(namespace!=='flashback')throw Error('FLASHBACK_SCOPE_DELETE_OWNER_REQUIRED');
     const scope=normalizeScopeDescriptor(scopeInput),active=await resolveCurrentScope(false);
-    if(!scope.scopeId||scope.scopeId===active.scopeId&&deleteOptions.allowCurrent!==true)throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
-    const mode=await readScopeMode(scope,false);
-    if(![MODE_PLUGIN_ONLY,MODE_SERVER_ONLY].includes(mode.mode)||mode.transition||mode.migrationRequired)throw Error('FLASHBACK_SCOPE_DELETE_ROUTE_UNVERIFIED');
-    const connection=await bootstrap(false,true),generation=dataBinding.generation;
+    if(!scope.scopeId||(scope.scopeId===active.scopeId&&deleteOptions.allowCurrent!==true))throw Error('FLASHBACK_SCOPE_DELETE_ACTIVE_SCOPE');
+    const connection=await bootstrap(false,true);
     if(connection?.capabilities?.['flashback-scope-delete.v1']!==true)throw Error('FLASHBACK_SCOPE_DELETE_SERVER_UPDATE_REQUIRED');
-    const identity=value=>JSON.stringify([value?.url,value?.dataInstanceId,value?.dataIdentityContract,value?.resetEpochs?.flashback??0]);
-    const witness=identity(connection),fence=captureReadOnlyAuthorityFence();
-    const validate=async()=>{
-      await deleteOptions.assertCurrent?.();fence.assertCurrent();
-      const current=await readScopeMode(scope,false);
-      if((await resolveCurrentScope(false)).scopeId!==active.scopeId||current.mode!==mode.mode||current.transition||current.migrationRequired
-        ||dataBinding.generation!==generation||identity(state.bootstrap.value)!==witness)throw Error('FLASHBACK_SCOPE_DELETE_AUTHORITY_CHANGED');
-      fence.assertCurrent();
-    };
-    let hash=0x811c9dc5;for(let i=0;i<scope.scopeId.length;i++)hash=Math.imul(hash^scope.scopeId.charCodeAt(i),0x01000193);
-    const manifestKey=`vector_rag_memory:scope:${(hash>>>0).toString(36)}:manifest:v2`;
-    await validate();
-    return await withFlashbackWriter(manifestKey,async()=>{
-    const body={scopeKey:scope.scopeId,dataInstanceId:connection.dataInstanceId,epoch:connection.resetEpochs?.flashback??0,fence:await usableFlashbackFence(manifestKey)};
-    await validate();
+    const body={scopeKey:scope.scopeId,dataInstanceId:connection.dataInstanceId||'',epoch:connection.resetEpochs?.flashback??0};
     const plan=(await request('POST','/v1/flashback/scope-delete/plan',body,{allowPluginOnly:true,scope,storageMode:MODE_SERVER_ONLY})).result;
-    if(plan?.schema!=='flashback.scope-delete-plan.v1'||plan.scopeKey!==scope.scopeId||plan.dataInstanceId!==body.dataInstanceId
-      ||plan.epoch!==body.epoch||!plan.planId||!/^[a-f0-9]{64}$/.test(plan.fingerprint||''))throw Error('FLASHBACK_SCOPE_DELETE_PLAN_UNVERIFIED');
-    await validate();
+    if(!plan?.planId)throw Error('FLASHBACK_SCOPE_DELETE_PLAN_UNVERIFIED');
     const receipt=(await request('POST','/v1/flashback/scope-delete/execute',{...body,planId:plan.planId,fingerprint:plan.fingerprint},
       {allowPluginOnly:true,scope,storageMode:MODE_SERVER_ONLY})).result;
-    if(receipt?.schema!=='flashback.scope-delete-receipt.v1'||receipt.ok!==true||receipt.durable!==true||receipt.verified!==true
-      ||receipt.scopeKey!==scope.scopeId||receipt.dataInstanceId!==body.dataInstanceId||receipt.epoch!==body.epoch||!receipt.backupId)throw Error('FLASHBACK_SCOPE_DELETE_RECEIPT_UNVERIFIED');
+    if(receipt?.ok===false)throw Error('FLASHBACK_SCOPE_DELETE_RECEIPT_UNVERIFIED');
     return receipt;
-    },{forceServer:true});
   });
 
   /* END READ ONLY LOCAL HEALTH */

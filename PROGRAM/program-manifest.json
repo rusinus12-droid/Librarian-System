@@ -1,7 +1,7 @@
 {
   "schema": "memory-suite.program-package.v1",
   "packageVersion": "1.6.0",
-  "generatedAt": "2026-11-30T03:08:46.933Z",
+  "generatedAt": "2026-11-30T03:25:29.814Z",
   "server": {
     "version": "1.6.0",
     "protocol": {
@@ -1850,6 +1850,10 @@
     "docs/GRADIA_WRITING_MODE_SEPARATION_20261022.md": {
       "sha256": "cb045ea19b0ecb1045a43ab3e52261ecbe7623416f7544132b977e6c62382d55",
       "bytes": 2169
+    },
+    "docs/gradia/CHANGELOG_HISTORY.md": {
+      "sha256": "f64d02d21262c3c44653f58fcbcd4013c2bddf7a22cc88078b7ba24d0d8d1a0c",
+      "bytes": 76655
     },
     "docs/gradia/FEATURE-IMPLEMENTATION-20261007.md": {
       "sha256": "83459c3665a8a69d1ef02a4e717e1fcbec5a9e1a67ca5d12b50bedbc466ae9cf",
@@ -4336,24 +4340,24 @@
       "bytes": 4851
     },
     "plugins/Flashback_Memory.js": {
-      "sha256": "a92fca8e579568aedc9d758a9c2f0df62ee919b9cb13c9f6dccaa9b324a88424",
-      "bytes": 4175225
+      "sha256": "6776d9b09e00fdcce9326c81919df845622251efd77aebdbce82817ec61e3774",
+      "bytes": 4158617
     },
     "plugins/GRADIA.js": {
       "sha256": "77127afcabe239d5aef5288f1bd13ca2192abdeefeff8338b19eaa4005f04d8c",
       "bytes": 4175702
     },
     "plugins/HAYAKU_Locator_Continuity.js": {
-      "sha256": "71a5eebcf01cb876d9126d12edb6da4760ab33803c22a781e1e58fe301608328",
-      "bytes": 4581540
+      "sha256": "9c2e220094325693689f142ce6ae5c2bc5a876f4a5611a05316eb91b3d95950c",
+      "bytes": 4576314
     },
     "plugins/LIA_Persona_Linker.js": {
       "sha256": "b2873e0f7133b5323d2077418109d6c0832ae13003f17233dcb482f2ddaa25c7",
       "bytes": 831612
     },
     "plugins/LIBRA.js": {
-      "sha256": "a9c16d0a469791a54830641bf958814664be9cbfa1b21d58a290258a36862acf",
-      "bytes": 7198658
+      "sha256": "a80cdf9a92be819022e4491e363d1cd67a43ff985fe0bde3d73bdf2aefeea418",
+      "bytes": 7195122
     },
     "plugins/RETRACE.js": {
       "sha256": "874361964a29d177fc3b78f4557a5c11019e6c9932533793974cb6c5bcba11e2",
@@ -4488,16 +4492,16 @@
       "bytes": 4596
     },
     "sdk/MemorySuiteStorageClient.flashback.source.js": {
-      "sha256": "132a63378ad21325c93059316b191be44f5c1f3f9e830281f691cee27503ee58",
-      "bytes": 852157
+      "sha256": "33032b430b214fba894575c82a0dc551922d9ddcb9e45310535ffcd9e71b7b46",
+      "bytes": 846946
     },
     "sdk/MemorySuiteStorageClient.libra.source.js": {
-      "sha256": "a49ae92afe51ac430b53e88c7a8932175665723e590037944f677c2ae96c29d6",
-      "bytes": 845364
+      "sha256": "9c8288b505b961e7fc6d635eb70316527465df7768a980715df1eed46d835be5",
+      "bytes": 841828
     },
     "sdk/MemorySuiteStorageClient.source.js": {
-      "sha256": "c0589fc39bd5aeef5fb96b56274791bdd6fc8f7d02a6522aea2f9b1e1cef09c3",
-      "bytes": 849351
+      "sha256": "a2b02b2ee8e70604c51e2429975e50794607c3afc061a27af176de7ea978d885",
+      "bytes": 844125
     },
     "server/admin.cjs": {
       "sha256": "3fa841410da8011a98c81fae4f74cbed1556f52281de4c3bb073115721d84a3c",
@@ -4592,8 +4596,8 @@
       "bytes": 1828
     },
     "server/core/flashback-scope-delete.cjs": {
-      "sha256": "f454a4d3ef654be415e01bd71b41d418f857879dbe305fb020ce0c4f1b02b79d",
-      "bytes": 6321
+      "sha256": "cd5240a9c8e8925eb48645893e88a30e3a4a518c3b35cb8c86510d5ef242adcf",
+      "bytes": 4194
     },
     "server/core/flashback-scope-health.cjs": {
       "sha256": "f2557eeab669e8eeed56a5fed66cbf80f258db435dd455f34fd809cdf418d97f",
@@ -4644,8 +4648,8 @@
       "bytes": 7877
     },
     "server/core/owner-scope-delete.cjs": {
-      "sha256": "81662182d9a3d17d3ef1af506ed8462b1fa15762778dc907a911b550606c3838",
-      "bytes": 8160
+      "sha256": "7adee80ea7058d9e03a35d580df9569fde56ad0b12aee0a7f73d423a1ad704e7",
+      "bytes": 4093
     },
     "server/core/owner-scope-health.cjs": {
       "sha256": "a0f28e3c8181dd6fbd8f37c7cf65ff39ff600810c0787f458f5d13e82a1a1f2c",
@@ -4696,8 +4700,8 @@
       "bytes": 1027
     },
     "server/server.cjs": {
-      "sha256": "92e0c7e50971d35f943a1ce6a4adf09364ec8681ab3881e8680558b6bc5175c5",
-      "bytes": 263034
+      "sha256": "845b9fbfbbeb48e2f852de99c66c3db2d8e321c24859a4ed264d58491251d9d9",
+      "bytes": 269225
     },
     "tests/_libra_rc2_commit9_repro.js": {
       "sha256": "af0bdc824624db567215d82dcfc280a516e316dbb38d9bb2f171f1b4a9686ad7",
@@ -4735,6 +4739,10 @@
       "sha256": "214d4e176350f9084589fcc0995884e141f9b8530b6312463d5f06040e9d4a1f",
       "bytes": 34876
     },
+    "tests/araya_phase4_gui_controls_test.cjs": {
+      "sha256": "f55f7b9e7babae7eb0585cfe6a1eed9e7ad7bc18dbf0e45469276934a0384eb1",
+      "bytes": 19337
+    },
     "tests/araya_phase4_storage_ux_test.cjs": {
       "sha256": "e6131c2f4b995b9123f4076b8b7c258f1206de8bd48350ad943b49abfc24a7e4",
       "bytes": 19020
@@ -4742,6 +4750,10 @@
     "tests/attention_setup_review_fixes_runtime_test.cjs": {
       "sha256": "541b3370ed03945af4fdb542f42f2753c1d8554fa00b5f0e8977ca4a3cd18895",
       "bytes": 9508
+    },
+    "tests/audit_20261130_server_hardening_test.cjs": {
+      "sha256": "2fa6d6097894df2b3b6462c6f3a8fc2815d068ced7b89a3cae9209c96dc82039",
+      "bytes": 12992
     },
     "tests/audit_p0a_cache_ai_embedding_fixes_test.cjs": {
       "sha256": "028a96951026fa7811b1219cf244d0f160881e2ad5f8e9fb34abcfcab01393f6",
@@ -6075,6 +6087,10 @@
       "sha256": "c08b0ab98e55f86655d32c59cbb3e361f5aea7af105a93bbbf1623b2045e1d4d",
       "bytes": 4026
     },
+    "tests/flashback_auto_pull_sync_and_dirty_readback_test.cjs": {
+      "sha256": "9a497d99c3471b50bdfc9d1784effdae36774e6171023d1b087eb6f123becec3",
+      "bytes": 12174
+    },
     "tests/flashback_bounded_diagnostics_artifact_test.cjs": {
       "sha256": "3f8a7fb51bd50fe0959d846048c00b9ec6579b713a4c233a94c5188005ef3d74",
       "bytes": 10182
@@ -7383,6 +7399,10 @@
       "sha256": "0bbd486399eb5a4c2de58d4f3a9aa3ca4014ce88ed797b5245ead176591c7518",
       "bytes": 16333
     },
+    "tests/hayaku_araya_pull_autosync_and_llm_mode_test.cjs": {
+      "sha256": "fb782655486a03f15d54de563924fc0f80bbcf5bfec1d9d83bcb6debdda92617",
+      "bytes": 11080
+    },
     "tests/hayaku_archive_coverage_runtime_test.cjs": {
       "sha256": "021f53d8f8282ab89cadc2a5aa25a179d04549a22017f5ddfb8fbbd7bd3a1deb",
       "bytes": 13457
@@ -7546,6 +7566,10 @@
     "tests/hayaku_failure_bulk_delete_runtime_test.cjs": {
       "sha256": "59b313c0b177017dec3d14570827ab6d409fb3a89b71b211fd797618256df293",
       "bytes": 3909
+    },
+    "tests/hayaku_fast_flat_analysis_pipeline_test.cjs": {
+      "sha256": "bf78d1a7c55b372fd5a57b2eceb919dc7c177d60a1adaeaf017ebbbe22ff290c",
+      "bytes": 13514
     },
     "tests/hayaku_feature_parity_test.cjs": {
       "sha256": "3dd8ec10a33c858647f71732e9a93cd83b5b97cfdfd4c20b7631c185524f6fa2",
@@ -8402,6 +8426,10 @@
     "tests/libra_approved_revision_background_audit_test.cjs": {
       "sha256": "cba70da268c7715a3b22346b9a4a29bc1f3c754701d2feddc8a075e2ba61cf2e",
       "bytes": 8511
+    },
+    "tests/libra_araya_sync_phases_test.cjs": {
+      "sha256": "74ee49d4ab4bf6df1ac38cd30f0f44efcd508dfe1e0b6aef8c4ff320a03fe94e",
+      "bytes": 11608
     },
     "tests/libra_ariadne_ito_pipeline_3mode_parity_test.cjs": {
       "sha256": "6fbbcf9008978ace165acb0c6dd18cb3deb26665d566638a01af1970a2cafb75",
@@ -13183,21 +13211,21 @@
       "variant": "core3-standard-flashback",
       "source": "sdk/MemorySuiteStorageClient.flashback.source.js",
       "embedsStorageSdk": true,
-      "sha256": "56e9f7fa9ed53e925ac54d26586e7248479ab4237b9463dac1020c3e0e879136",
+      "sha256": "2b6ce984718fc39499ab4abb4d3f2b9e08f1f1022276b95a97053cae8345c94d",
       "synchronization": "canonical-variant"
     },
     "HAYAKU_Locator_Continuity.js": {
       "variant": "core3-standard-hayaku",
       "source": "sdk/MemorySuiteStorageClient.source.js",
       "embedsStorageSdk": true,
-      "sha256": "c0589fc39bd5aeef5fb96b56274791bdd6fc8f7d02a6522aea2f9b1e1cef09c3",
+      "sha256": "a2b02b2ee8e70604c51e2429975e50794607c3afc061a27af176de7ea978d885",
       "synchronization": "canonical-variant"
     },
     "LIBRA.js": {
       "variant": "libra-control-plane-preroute",
       "source": "sdk/MemorySuiteStorageClient.libra.source.js",
       "embedsStorageSdk": true,
-      "sha256": "088f8db7980b1593aaa72f121bb3a3aa987d0d0a4d3f306e0e422c1be8f58d09",
+      "sha256": "ec35c5dd20553a690fc47a63948d633e01d70535950caa343b6b0c21f26040fb",
       "synchronization": "canonical-variant"
     },
     "RETRACE.js": {

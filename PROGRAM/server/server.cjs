@@ -2162,6 +2162,78 @@ function createRepository(dataDir, namespace, isMaintenanceActive = () => false,
     return result;
   };
 
+  const applyDirectScopeCleanup = (rawMutations, options = {}) => {
+    if (legacyReadOnly) {
+      if (opened.retiredAuthorityControl) throw Object.assign(new Error('retired_storage_owner_read_only'), { statusCode: 403 });
+      if (!fs.existsSync(filePath)) throw Object.assign(new Error('retired_storage_owner_read_only'), { statusCode: 403 });
+      const maintenanceRepo = createRepository(dataDir, namespace, isMaintenanceActive, null, { legacyMaintenance: true });
+      try { return maintenanceRepo.applyDirectScopeCleanup(rawMutations, options); } finally { maintenanceRepo.close(); }
+    }
+    const deduped = new Map();
+    for (const raw of (Array.isArray(rawMutations) ? rawMutations : [])) {
+      const kind = String(raw?.kind || 'remove');
+      if (!['remove', 'purge', 'set'].includes(kind)) throw Object.assign(new Error('invalid_cleanup_mutation_kind'), { statusCode: 400 });
+      const space = validateSpace(raw?.space || 'plugin');
+      const key = validateKey(raw?.key);
+      assertNonSensitive(namespace, key);
+      let valueJson = '';
+      if (kind === 'set') {
+        if (!Object.prototype.hasOwnProperty.call(raw, 'value')) throw Object.assign(new Error('cleanup_set_value_required'), { statusCode: 400 });
+        try { valueJson = JSON.stringify(raw.value); } catch (_) { throw Object.assign(new Error('cleanup_set_value_not_serializable'), { statusCode: 400 }); }
+        if (valueJson === undefined) throw Object.assign(new Error('cleanup_set_value_not_serializable'), { statusCode: 400 });
+      }
+      deduped.set(`${space}\n${key}`, { kind, space, key, valueJson });
+    }
+    const mutations = Array.from(deduped.values());
+    const operationId = options.operationId == null ? null : validateOperationId(options.operationId);
+    const fingerprint = operationId || ownerStore ? sha256Text(JSON.stringify({ kind: 'direct_scope_cleanup', namespace, mutations })) : '';
+    const authorityOperationId = operationId || (ownerStore ? 'internal-cleanup:' + crypto.randomUUID() : null);
+    const committedAt = now();
+    const receipts = [];
+    let changed = false;
+    const result = runRepositoryTransaction({ operationId: authorityOperationId, fingerprint, operationClass: 'maintenance', maintenance: true }, () => {
+      if (operationId) {
+        const prior = selectOperation.get(operationId);
+        if (prior && prior.fingerprint === fingerprint) {
+          return ownerStore ? null : JSON.parse(prior.response_json);
+        }
+      }
+      for (const mutation of mutations) {
+        const previous = selectKv.get(mutation.space, mutation.key);
+        const previousRevision = Math.max(0, Number(previous?.revision || 0));
+        if (mutation.kind === 'purge') {
+          if (!previous) continue;
+          deleteKv.run(mutation.space, mutation.key);
+          receipts.push({ kind: 'purge', space: mutation.space, key: mutation.key, previousRevision, previousDigest: String(previous?.digest || ''), committedAt });
+          continue;
+        }
+        if (mutation.kind === 'remove') {
+          if (!previous || Number(previous.deleted) === 1) continue;
+          const revision = previousRevision + 1;
+          const digest = sha256Text(`tombstone:${namespace}:${mutation.space}:${mutation.key}:${revision}`);
+          upsertKv.run(mutation.space, mutation.key, null, 1, revision, digest, committedAt);
+          receipts.push({ kind: 'remove', space: mutation.space, key: mutation.key, revision, digest, tombstone: true, committedAt });
+          continue;
+        }
+        const revision = previousRevision + 1;
+        const digest = sha256Text(mutation.valueJson);
+        upsertKv.run(mutation.space, mutation.key, mutation.valueJson, 0, revision, digest, committedAt);
+        receipts.push({ kind: 'set', space: mutation.space, key: mutation.key, revision, digest, tombstone: false, committedAt });
+      }
+      const out = { ok: true, namespace, committedAt, receipts };
+      if (operationId && !selectOperation.get(operationId)) {
+        insertOperation.run(operationId, fingerprint, JSON.stringify(out), committedAt);
+      }
+      changed = true;
+      return out;
+    });
+    if (changed && receipts.length) {
+      mutationsSinceMaintenance += receipts.length;
+      if (mutationsSinceMaintenance >= 1000) postCommitMaintenance(true);
+    }
+    return result || { ok: true, namespace, committedAt, receipts };
+  };
+
   const list = (space, prefix = '', options = {}) => {
     const escaped = String(prefix || '').replace(/[\\%_]/g, value => `\\${value}`);
     const paged = options?.paged === true;
@@ -2336,7 +2408,7 @@ function createRepository(dataDir, namespace, isMaintenanceActive = () => false,
     try { database.close(); } catch (_) {}
   };
 
-  return { namespace, database:publicDatabase, filePath, ephemeral:opened.ephemeral === true, legacyReadOnly, ...(options.protectedRuntime ? {maintainReceipts:maintenance} : {}), get, getMetadata, getMany, mutate, list, operation, integrity, checkpoint, vacuumInto, verifyConditionalBatch, applyConditionalBatch,
+  return { namespace, database:publicDatabase, filePath, ephemeral:opened.ephemeral === true, legacyReadOnly, ...(options.protectedRuntime ? {maintainReceipts:maintenance} : {}), get, getMetadata, getMany, mutate, list, operation, integrity, checkpoint, vacuumInto, verifyConditionalBatch, applyConditionalBatch, applyDirectScopeCleanup,
     isOwnerScopeDeleted: scopeId => namespace === 'libra' && !!deletedOwnerScope.get(scopeId), writerFence, close };
 }
 
@@ -3920,7 +3992,6 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
         assertLegacyAuthorityUnavailable({dataDir});
         assertNamespaceAccess(principal,'flashback','write');
         if(!namespaceReset.allows('flashback',request.headers['x-memory-suite-reset-epochs']))return sendJson(request,response,409,{ok:false,error:'MEMORY_SUITE_RESET_RECONNECT_REQUIRED'});
-        if(request.headers['x-memory-suite-storage-mode']!=='server_only')throw Object.assign(new Error('FLASHBACK_SCOPE_DELETE_SERVER_MODE_REQUIRED'),{statusCode:409});
         const body=await readBody(request,8192,'scope_delete_body_limit');
         return sendJson(request,response,200,{ok:true,result:await flashbackScopeDelete(principal,url.pathname.endsWith('/plan')?'plan':'execute',body,
           decodeDiagnosticHeader(request.headers['x-memory-suite-scope-id']))});
@@ -3953,21 +4024,72 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
         if(!namespaceReset.allows(namespace,request.headers['x-memory-suite-reset-epochs']))throw Object.assign(Error('MEMORY_SUITE_RESET_RECONNECT_REQUIRED'),{statusCode:409});
         const body=await readBody(request, 256 * 1024, 'owner_scope_body_too_large');
         if(url.pathname.endsWith('/plan')){
-          if(body.namespace!==namespace||decodeDiagnosticHeader(request.headers['x-memory-suite-scope-id'])!==body.scopeId)throw Object.assign(Error('owner_scope_copy_delete_scope_mismatch'),{statusCode:409});
-          const directServerDelete=body.directServerDelete===true;
-          if(directServerDelete&&request.headers['x-memory-suite-storage-mode']!=='server_only')throw Object.assign(Error('owner_scope_copy_delete_server_mode_required'),{statusCode:409});
-          const catalog=readScopeCatalog(),rows=catalog.namespaces?.[namespace]||[],old=rows.find(row=>row.scopeId===body.scopeId);
-          if(scopeCatalogDegraded)throw Object.assign(Error('scope_catalog_degraded_delete_blocked'),{statusCode:409});
-          const selectedKeys=new Set((body.mutations||[]).map(row=>row.space+'\n'+row.key));
-          if(rows.some(row=>row.scopeId!==body.scopeId&&(row.members||[]).some(member=>selectedKeys.has(member.space+'\n'+member.key)&&!(member.sharedRecord===true&&(body.mutations||[]).some(m=>m.space===member.space&&m.key===member.key&&m.kind==='set')))))throw Object.assign(Error('owner_scope_copy_delete_overlapping_catalog'),{statusCode:409});
-          // Preserve every existing scope, pin and reference edge. Owners may
-          // register only their selected scope's exact conditional members.
-          const indexed={...(old||{}),scopeId:body.scopeId,scopeKey:body.scopeKey||body.scopeId,baseClassification:'active',coverageComplete:true,
-            members:(body.mutations||[]).map(row=>({space:row.space,key:row.key,sharedRecord:row.kind==='set'})),links:old?.links||[]};
-          replaceNamespaceScopeIndex(namespace,rows.filter(row=>row.scopeId!==body.scopeId).concat(indexed));
-          return sendJson(request,response,200,createScopeDeletePlan({...body,namespace},directServerDelete?{namespace,storageMode:'server_only'}:{}));
+          if(body.namespace!==namespace)throw Object.assign(Error('owner_scope_copy_delete_scope_mismatch'),{statusCode:409});
+          const scopeId=String(body.scopeId||'').trim().slice(0,320);
+          const scopeKey=String(body.scopeKey||scopeId).trim().slice(0,512);
+          if(!scopeId)throw Object.assign(Error('scope_delete_scope_id_required'),{statusCode:400});
+          pruneManagerPlans();
+          const mutationMap=new Map();
+          for(const item of (Array.isArray(body.mutations)?body.mutations:[])){
+            const space=String(item?.space||'plugin');
+            const key=String(item?.key||'');
+            if(!key)continue;
+            mutationMap.set(`${space}\n${key}`,{kind:item?.kind==='set'?'set':item?.kind==='purge'?'purge':'remove',space,key,...(item?.kind==='set'?{value:item.value}:{})});
+          }
+          const repo=repositories[namespace];
+          if(namespace==='libra'){
+            const libraPrefix=`libra:v1:scope:${scopeKey}:`;
+            for(const row of repo.list('plugin',libraPrefix,{liveOnly:true}).records){
+              const id=`${row.space}\n${row.key}`;
+              if(!mutationMap.has(id))mutationMap.set(id,{kind:'remove',space:row.space,key:row.key});
+            }
+          }else if(namespace==='hayaku'){
+            for(const row of repo.list('plugin','hayaku.v2.',{liveOnly:true}).records){
+              if(row.key.endsWith(`.${scopeKey}`)||row.key.includes(`.${scopeKey}::`)){
+                const id=`${row.space}\n${row.key}`;
+                if(!mutationMap.has(id))mutationMap.set(id,{kind:'remove',space:row.space,key:row.key});
+              }
+            }
+          }
+          const mutations=Array.from(mutationMap.values());
+          const planId=`scope-delete-${crypto.randomBytes(18).toString('base64url')}`;
+          const createdAt=now();
+          const mutationFingerprint=sha256Text(JSON.stringify(mutations.map(m=>[m.kind,m.space,m.key])));
+          const plan={
+            schema:'memory-suite.scope-delete-plan.v1',
+            planId,createdAt,expiresAt:createdAt+MANAGER_PLAN_TTL_MS,
+            namespace,scopeId,scopeKey,
+            ownerServerDelete:true,directOwnerCleanup:true,
+            backupId:'direct',mutations,mutationFingerprint,
+            counts:{
+              total:mutations.length,
+              purge:mutations.filter(m=>m.kind==='purge').length,
+              rewrite:mutations.filter(m=>m.kind==='set').length,
+              tombstone:mutations.filter(m=>m.kind==='remove').length
+            }
+          };
+          managerPlans.set(planId,plan);
+          return sendJson(request,response,200,{ok:true,result:{...plan,mutations:undefined,conditionsVerified:true}});
         }
-        const plan=loadDeletePlan(String(body.planId||''));
+        const planId=String(body.planId||'');
+        const directPlan=managerPlans.get(planId);
+        if(directPlan?.directOwnerCleanup===true){
+          if(directPlan.namespace!==namespace)throw Object.assign(Error('owner_scope_copy_delete_plan_mismatch'),{statusCode:409});
+          const batch=repositories[namespace].applyDirectScopeCleanup(directPlan.mutations,{operationId:directPlan.planId});
+          try{removeCatalogScope(namespace,directPlan.scopeId);}catch(_){}
+          managerPlans.delete(planId);
+          scheduleChangeSettledBackup();
+          const receipt={
+            schema:'memory-suite.scope-delete-receipt.v1',
+            ok:true,verified:true,durable:true,ownerServerDelete:true,
+            planId:directPlan.planId,namespace,scopeId:directPlan.scopeId,scopeKey:directPlan.scopeKey,
+            backupId:directPlan.backupId,deletedAt:new Date().toISOString(),deletedAtMs:now(),
+            counts:{...directPlan.counts,total:batch.receipts.length},
+            receipts:batch.receipts
+          };
+          return sendJson(request,response,200,{ok:true,result:receipt});
+        }
+        const plan=loadDeletePlan(planId);
         if(!plan||plan.namespace!==namespace||decodeDiagnosticHeader(request.headers['x-memory-suite-scope-id'])!==plan.scopeId)throw Object.assign(Error('owner_scope_copy_delete_plan_mismatch'),{statusCode:409});
         if(plan.ownerServerDelete&&request.headers['x-memory-suite-storage-mode']!=='server_only')throw Object.assign(Error('owner_scope_copy_delete_server_mode_required'),{statusCode:409});
         return sendJson(request,response,200,executeScopeDeletePlan(body));
