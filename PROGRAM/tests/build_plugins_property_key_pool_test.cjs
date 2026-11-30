@@ -117,4 +117,11 @@ for(const [name,first,expression] of [['computed reflection key',"'toString'",'f
     `(function(){function f(o){return ${repeated('canonicalArtifactDigest')};}${chain}globalThis.result=${expression};})();`,
     (r,before,after)=>assert.equal(after.result,before.result));
 }
+test('Function.prototype.toString.call protects target source while allowing sibling pooling',
+  `(function(){function keep(o){return ${repeated('canonicalArtifactDigest')};}function poolable(o){return ${repeated('sourceIdentityRevision')};}globalThis.result=[Function.prototype.toString.call(keep),poolable({sourceIdentityRevision:2}),keep({canonicalArtifactDigest:3})];})();`,
+  (r,before,after)=>{
+    assert.ok(!r.skipped, 'Function.prototype.toString must not skip key pooling');
+    assert.ok(r.aliases>0, 'sibling function should still benefit from key pooling');
+    assert.deepEqual(plain(after.result),plain(before.result));
+  });
 console.log(JSON.stringify({test:'build_plugins_property_key_pool',passed:results.length,results}));
