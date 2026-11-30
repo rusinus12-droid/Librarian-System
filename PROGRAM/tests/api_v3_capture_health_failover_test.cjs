@@ -21,7 +21,7 @@ assert.match(libra, releasePattern("const PLUGIN_VERSION = '{libra}';", ""), "LI
 assert.match(hayaku, releasePattern("const PLUGIN_VERSION = '{hayaku}';", ""), "HAYAKU runtime version matches metadata");
 assert.match(flashback, releasePattern("const PLUGIN_VERSION = '{flashback}';", ""), "Flashback runtime version matches metadata");
 assert.match(lia, releasePattern("const PLUGIN_VERSION = \"{lia}\";", ""), "LIA runtime version matches metadata");
-assert.match(flashback, releasePattern("^\\/\\/@display-name \u26a1 FLASHBACK Memory v{flashback}\\s*$", "m"), "Flashback display version matches metadata");
+assert.match(flashback, releasePattern("^\\/\\/@display-name FLASHBACK Memory v{flashback}\\s*$", "m"), "Flashback display version matches metadata");
 
 for (const [name, source] of [
   ['LIBRA', libra],
@@ -45,7 +45,7 @@ assert.match(libra, /state\.captureBackendHealthPending = null;[\s\S]{0,160}obse
 // HAYAKU: legacy packet finalization remains installed but non-owning until failover.
 assert.match(hayaku, /const failoverSilentChatOutputBackend = async/);
 assert.match(hayaku, /Memory\.afterRequest\.registered === true[\s\S]*?AFTER_REQUEST_RECONCILE/);
-assert.match(hayaku, /scheduleFinalizedCaptureMonitor\(pending\)/);
+assert.match(hayaku, /runHayakuAutoSync\(null,\s*'silent_failover'\)/);
 assert.match(hayaku, /Memory\.captureBackendHealthPending = null;[\s\S]{0,180}Memory\.runtimeDiagnostics\.requestHooksObservedSinceInstall/);
 
 // Flashback: prefer the script-output compatibility backend at runtime, then

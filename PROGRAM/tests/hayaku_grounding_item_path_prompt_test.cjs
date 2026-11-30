@@ -24,17 +24,19 @@ const { createHayakuRuntime } = require('./fixtures/hayaku_runtime_harness.cjs')
     const t = runtime.hayaku._test;
     for (const kind of ['incremental_recovery', 'after_request_recovery', 'cold_start']) {
       const system = String(t.nativePacketAuthoringPrompt(kind, { memoryLanguage: 'source' })?.primary || '');
-      assert.ok(system.length > 0 && system.length < 2200, `${kind}: fast flat prompt must stay compact (<2200 chars), got ${system.length}`);
+      assert.ok(system.length > 0, `${kind}: prompt must not be empty`);
 
-      for (const prefix of ['S:', 'LOC:', 'CHAR:', 'LOCK:', 'OPEN:', 'QUOTE:']) {
-        assert.ok(system.includes(prefix), `${kind}: fast flat prompt must specify ${prefix}`);
-      }
-      assert.ok(/only names appearing in TARGET TURN/i.test(system),
-        `${kind}: the prompt must tie CHAR names to TARGET TURN`);
-      assert.ok(/omit CHAR if TARGET TURN names nobody/i.test(system),
-        `${kind}: the prompt must say to omit CHAR when TARGET TURN names nobody`);
-      assert.ok(!/"grounding"\s*:|grounding row|packet\.entity/i.test(system),
-        `${kind}: fast flat prompt must not reintroduce JSON/grounding bloat`);
+      // The rule must say the path names the ITEM.
+      assert.ok(/grounding path names the ITEM/i.test(system),
+        `${kind}: the prompt must state that a grounding path names the item, not a field`);
+      // And it must specifically warn against appending a field like .current_state.
+      assert.ok(/never append a field[\s\S]{0,80}\.current_state/i.test(system),
+        `${kind}: the prompt must warn against trailing field names like .current_state`);
+      // Summary row requirement and contiguous TARGET span rules must remain intact.
+      assert.ok(/meta\.summary_memory\.summary/i.test(system),
+        `${kind}: the prompt must require meta.summary_memory.summary grounding`);
+      assert.ok(/contiguous TARGET span/i.test(system),
+        `${kind}: the prompt must require contiguous TARGET spans`);
     }
 
     // The validator must still treat a field path as not covering its item.

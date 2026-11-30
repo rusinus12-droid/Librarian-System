@@ -1,7 +1,7 @@
 {
   "schema": "memory-suite.program-package.v1",
   "packageVersion": "1.6.0",
-  "generatedAt": "2026-11-30T03:25:29.814Z",
+  "generatedAt": "2026-11-30T09:39:53.605Z",
   "server": {
     "version": "1.6.0",
     "protocol": {
@@ -1488,8 +1488,8 @@
       "bytes": 158
     },
     "contracts/risuai/api-surface.json": {
-      "sha256": "22170b13f910d06ed2e5417cd6d0f99338fa1666e947257b226c53add3ddc146",
-      "bytes": 82517
+      "sha256": "23e3e18601267f6619b1d2cad0468278c490f1eb362c509b32c08b3e281189b3",
+      "bytes": 83288
     },
     "contracts/risuai/ipc-contract.json": {
       "sha256": "f875bff25264b1ef8270823b00afc28e53492255a9b949cdae7e1996e06af358",
@@ -4340,16 +4340,16 @@
       "bytes": 4851
     },
     "plugins/Flashback_Memory.js": {
-      "sha256": "6776d9b09e00fdcce9326c81919df845622251efd77aebdbce82817ec61e3774",
-      "bytes": 4158617
+      "sha256": "f5e361164bc8c8750ed95de93f15e04becbd60a4c837c96180930d6f0792a3ec",
+      "bytes": 4162336
     },
     "plugins/GRADIA.js": {
       "sha256": "77127afcabe239d5aef5288f1bd13ca2192abdeefeff8338b19eaa4005f04d8c",
       "bytes": 4175702
     },
     "plugins/HAYAKU_Locator_Continuity.js": {
-      "sha256": "9c2e220094325693689f142ce6ae5c2bc5a876f4a5611a05316eb91b3d95950c",
-      "bytes": 4576314
+      "sha256": "6844a5ae008d45b83d9a1c1c40c278756f0b2c07ff75def80e03b3b47e8ba30c",
+      "bytes": 4600231
     },
     "plugins/LIA_Persona_Linker.js": {
       "sha256": "b2873e0f7133b5323d2077418109d6c0832ae13003f17233dcb482f2ddaa25c7",
@@ -4716,8 +4716,8 @@
       "bytes": 2046
     },
     "tests/api_v3_capture_health_failover_test.cjs": {
-      "sha256": "6764091453007fa3796276e81b704776c1be4c13896420fcb64abad4b4f5d57a",
-      "bytes": 4945
+      "sha256": "e2995791c795fc6f525dbb0ff837823388108af7ba173bdd1c42e03f1115df48",
+      "bytes": 4942
     },
     "tests/api_v3_low_risk_adoption_test.cjs": {
       "sha256": "323786d047292ffae0ec28532474c8b2019a1b0e927e99e1551868625d271bab",
@@ -5232,8 +5232,8 @@
       "bytes": 9112
     },
     "tests/capture_backend_compatibility_contract_test.cjs": {
-      "sha256": "a565e0024f53bdab92b4d01f55c1f6ca278757665fa22faec0f2278da336b355",
-      "bytes": 4873
+      "sha256": "75c7982a7e4ac2bc45f7bdb7bfb0351299a2694271d399e2d9bcbe17971d1909",
+      "bytes": 4748
     },
     "tests/chat_output_listener_sequential_dispatch_contract_test.cjs": {
       "sha256": "7b525b63dc5bc5c566ec5ddd7134816daab523c37c8e85663745398a4605d5fa",
@@ -6824,8 +6824,8 @@
       "bytes": 25036
     },
     "tests/gradia_four_plugin_chain_order_test.cjs": {
-      "sha256": "8719ffac0c36604c3e1699ec5f5f52bef5de73f74625b505e9b3d70f96918ef7",
-      "bytes": 11049
+      "sha256": "1af7dc261f2a64c0adec30ebae3d720e825cb421d03ae7fbb03e2c48db4e1837",
+      "bytes": 11533
     },
     "tests/gradia_free_contract_test.cjs": {
       "sha256": "54b0bd6d84d45eb23a4c5338dc68aa364d649f4ca13e0fd33812ae32f0f044fe",
@@ -7460,8 +7460,8 @@
       "bytes": 4772
     },
     "tests/hayaku_collection_nesting_prompt_test.cjs": {
-      "sha256": "22467672f342b8bf34e6bed5de9ecb4a524268092236b2f59425470bd71891f5",
-      "bytes": 4876
+      "sha256": "ec6a347a01125fea97ff8046942dbfa191a211273495279bd30dc274b1b290c7",
+      "bytes": 5710
     },
     "tests/hayaku_common_admission_runtime_test.cjs": {
       "sha256": "afcdf5ee484f6ba1663eaab690218d44a800dd2597cd98ea1d53e0a660d75dff",
@@ -7568,8 +7568,8 @@
       "bytes": 3909
     },
     "tests/hayaku_fast_flat_analysis_pipeline_test.cjs": {
-      "sha256": "bf78d1a7c55b372fd5a57b2eceb919dc7c177d60a1adaeaf017ebbbe22ff290c",
-      "bytes": 13514
+      "sha256": "0f1e6649dc317ee216f2dec8bdba9a53a757c767973855a1d3f1b584d0b3130d",
+      "bytes": 13942
     },
     "tests/hayaku_feature_parity_test.cjs": {
       "sha256": "3dd8ec10a33c858647f71732e9a93cd83b5b97cfdfd4c20b7631c185524f6fa2",
@@ -7592,12 +7592,12 @@
       "bytes": 9317
     },
     "tests/hayaku_grounding_item_path_prompt_test.cjs": {
-      "sha256": "fcdd7acbbe9584a2874327398bac9be6ed9bc3768f4020e2bbf32cc51a3f4b45",
-      "bytes": 4678
+      "sha256": "ad77e8e9b8efe0dd9a2f9ea0e80ae9e4c76bb943ea21074d111156e308575568",
+      "bytes": 4795
     },
     "tests/hayaku_gui_packet_v343_runtime_test.cjs": {
-      "sha256": "3a1d5ea180c4bbf2be483213c6d458a4a70fdc2ccacfa9628ac704c62fb90348",
-      "bytes": 19625
+      "sha256": "883e7213f3d2204c01883292f00c9c0b22a3940d2453fae31a75c5d02fda9249",
+      "bytes": 19975
     },
     "tests/hayaku_gui_record_origin_test.cjs": {
       "sha256": "781812049d5090fbe09c70c49db3f2cc299ee0181a0ad4cedd258a4881b8ffab",
@@ -7922,6 +7922,10 @@
     "tests/hayaku_recovery_vault_shards_runtime_test.cjs": {
       "sha256": "37ea6aa1837cd45b938c2e753778efd5ccfc566666047a7cde585d1a8ef2e9b1",
       "bytes": 3975
+    },
+    "tests/hayaku_recovery_worldline_binding_and_schema_test.cjs": {
+      "sha256": "61b41c482366019414c145e4c8c2dd306d9c9664905da6cfa70eb2f1fd5e25fc",
+      "bytes": 20407
     },
     "tests/hayaku_registered_search_frontier_runtime_test.cjs": {
       "sha256": "4f034c8b2c8579ebae960f3aac25e15cb1948ca153f261c8c12645294e0fc28b",
@@ -10916,8 +10920,8 @@
       "bytes": 9363
     },
     "tests/output_listener_capture_contract_test.cjs": {
-      "sha256": "47ff5f165f278677d92e7f0e5fc324d1c080db3eabc8f7ef03b8e90186c57605",
-      "bytes": 7722
+      "sha256": "9fcccaa70601c5321a03f7c629664f6500f761887a30866ddd364bcc34f266e8",
+      "bytes": 7776
     },
     "tests/owner_discovery_fast_path_contract_test.cjs": {
       "sha256": "cd01f11d20852a8e30d37cfe53778df9466fafdbced2b0f3d6228bd07d75e055",
@@ -11555,6 +11559,10 @@
       "sha256": "f8f0f11e7803c310f579511341d4ef5cb9a1e387f6e98194f13bc36964421b59",
       "bytes": 2231
     },
+    "tests/scope_cleanup_direct_delete_test.cjs": {
+      "sha256": "a7fcda48e1e0d120c4f82d7d0f466ef6edfdcf6faf2f8d928b68d6bba127f4ba",
+      "bytes": 18780
+    },
     "tests/scope_delete_job_runtime_test.cjs": {
       "sha256": "a9fab4e881352af20699d2f40b6e1d9142901a7440dc7d484c0af67ff06c66b3",
       "bytes": 5052
@@ -12180,8 +12188,8 @@
       "bytes": 15386
     },
     "tests/suite_six_tracks_regression_test.cjs": {
-      "sha256": "94b2e1e80e7159c1eabb53f1b35bc0bc624e6a0b5bf3c5926445383e94eb48f6",
-      "bytes": 59897
+      "sha256": "fcef0335afce7ac741253259ba3bff8a8f7b111babae4f416de60a544407bc25",
+      "bytes": 60160
     },
     "tests/sync_read_context_composition_test.cjs": {
       "sha256": "605f0e91fcd56ffa5e2a7d187653eaf6a8be7c7fdd71d28203722232087b0bbc",

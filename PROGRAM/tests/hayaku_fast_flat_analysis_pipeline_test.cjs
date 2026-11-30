@@ -12,16 +12,18 @@ const user = (id, data) => ({ role: 'user', chatId: id, id, data, time: Date.now
 const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time: Date.now() });
 
 (async () => {
-  // 1. Prompt compactness, wire context truncation, and no REQUIRED META.LINEAGE bloat
+  // 1. Canonical JSON authoring contract restored + compactNativeWireContext helper & lineage preservation
   {
     const runtime = await createHayakuRuntime({ messages: [] });
     try {
       const t = runtime.hayaku._test;
       for (const kind of ['cold_start', 'incremental_recovery', 'after_request_recovery']) {
         const prompt = t.nativePacketAuthoringPrompt(kind, { memoryLanguage: 'ko' });
-        assert.ok(prompt.primary.length < 2200, `${kind} prompt < 2200 chars (got ${prompt.primary.length})`);
-        assert.match(prompt.primary, /OUTPUT FORMAT — FLAT LINES ONLY/);
-        assert.doesNotMatch(prompt.primary, /"grounding"\s*:/);
+        assert.match(prompt.primary, /\[HAYAKU CANONICAL PACKET AUTHORING CONTRACT\]/);
+        assert.match(prompt.primary, /hayaku\.native_repair_output\.v1/);
+        assert.match(prompt.primary, /meta\.summary_memory\.recallAliases/);
+        assert.match(prompt.primary, /meta\.summary_memory\.canonicalAnchors/);
+        assert.doesNotMatch(prompt.primary, /OUTPUT FORMAT — FLAT LINES ONLY/);
       }
 
       const longPrior = [
@@ -36,10 +38,11 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
       const userPrompt = t.nativeAnalysisUserPrompt({
         kind: 'completed_turn',
         text: '[Turn 3]\n아리스가 금고를 열었다.',
+        nativeOutputSchema: 'hayaku.native_repair_output.v1',
         requiredLineage: { logical_turn_id: 'lt-1', request_nonce: 'rn-1' }
       }, longPrior);
-      assert.ok(!userPrompt.includes('REQUIRED META.LINEAGE'), 'wire user prompt omits manual lineage copy');
-      assert.ok(userPrompt.includes('Output ONLY the flat packet lines now, starting directly with S:.'));
+      assert.ok(userPrompt.includes('[REQUIRED META.LINEAGE — copy exactly]'), 'user prompt preserves required lineage');
+      assert.ok(userPrompt.includes('hayaku.native_repair_output.v1 envelope now'), 'user prompt requests canonical JSON envelope');
     } finally {
       await runtime.dispose();
     }
@@ -151,14 +154,15 @@ const assistant = (id, data) => ({ role: 'assistant', chatId: id, id, data, time
       rows.push(assistant('ff-a1', response));
       h.setMessages(rows);
       await h.hayaku._test.processRisuChatOutputEvent({ char: h.character, chat: h.chat, characterIndex: 0, chatIndex: 0, messageIndex: 1 }, { awaitSync: true });
-      assert.ok(capturedMessages && capturedMessages[0].content.length < 2200, 'wire system prompt stayed < 2200 chars');
+      assert.ok(capturedMessages && /\[HAYAKU CANONICAL PACKET AUTHORING CONTRACT\]/.test(capturedMessages[0].content), 'system prompt uses canonical authoring contract');
       let captured = null;
       for (const started = Date.now(); !captured && Date.now() - started < 10000; await new Promise(r => setTimeout(r, 40))) {
         captured = Array.from((await h.hayaku.ledger.inspect({ includeRecords: true })).records || [])
           .find(r => r.recordState === 'active' && r.analysisState !== 'pending' && Number(r.targetPairIndex) === 1) || null;
       }
-      assert.ok(captured, 'V2 packet converted from fast flat output is durably captured');
+      assert.ok(captured, 'V2 packet converted from fast flat fallback output is durably captured');
       assert.equal(captured.packetAuthor, 'otherax_canonical');
+      assert.ok(captured.ownerTurnNodeId, 'captured record is bound to active worldline node');
     } finally {
       await h.dispose();
     }

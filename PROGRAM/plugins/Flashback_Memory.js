@@ -32866,7 +32866,34 @@ const MemorySuiteSnapshotCache = (() => {
     const observedMessageCount = Math.max(0, Number(rawObservedLive.count || 0) || 0);
     const manifestResponseTurns = Math.max(0, Number(preManifest.responseTurnCount || 0) || 0);
     const manifestChatMessages = Math.max(0, Number(preManifest.chatMessageCount || 0) || 0);
+    const rangeForTurns = values => {
+      const turns = (Array.isArray(values) ? values : []).map(Number).filter(value => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
+      return turns.length ? { min: turns[0], max: turns[turns.length - 1], count: turns.length } : null;
+    };
+    const recordSyncWorldlineReconciliation = (details = {}) => {
+      Runtime.lastWorldlineReconciliation = {
+        at: Date.now(),
+        scopeKey: scope.scopeKey,
+        reason: text(details.reason || ''),
+        changed: details.changed === true,
+        allowRetirement,
+        observedPairCount: Number(details.observedPairCount ?? observedPairCount ?? 0) || 0,
+        activeNodes: Number(details.activeNodes || 0) || 0,
+        quarantinedNodes: Number(details.quarantinedNodes || 0) || 0,
+        detachedBranches: Number(details.detachedBranches || 0) || 0,
+        orphanedNodes: Number(details.orphanedNodes || 0) || 0,
+        retiredRecords: Number(details.retiredRecords || 0) || 0,
+        newlyRetiredRecords: Number(details.newlyRetiredRecords || 0) || 0,
+        newlyRetiredTurnRange: rangeForTurns(details.newlyRetiredTurns),
+        quarantinedRecords: Number(details.quarantinedRecords || 0) || 0,
+        quarantinedTurnRange: rangeForTurns(details.quarantinedTurns),
+        restoredRecords: Number(details.restoredRecords || 0) || 0,
+        restoredTurnGroups: Number(details.restoredTurnGroups || 0) || 0,
+        generationTargetProtected: details.generationTargetProtected === true
+      };
+    };
     if (allowRetirement && observedPairCount === 0 && observedMessageCount === 0 && (manifestResponseTurns > 0 || manifestChatMessages > 1)) {
+      recordSyncWorldlineReconciliation({ reason: 'worldline_empty_snapshot_guard', changed: false, observedPairCount });
       return {
         ok: true,
         changed: false,
@@ -32885,6 +32912,7 @@ const MemorySuiteSnapshotCache = (() => {
     );
 
     if (!allowRetirement && rawEligiblePairs.length === 0 && options.force !== true) {
+      recordSyncWorldlineReconciliation({ reason: 'up_to_date', changed: false, observedPairCount: 0 });
       return {
         ok: true,
         changed: false,
@@ -32927,6 +32955,7 @@ const MemorySuiteSnapshotCache = (() => {
         if (turn > 0) storedActivePairKeys.add(turn);
       }
       if (!hasProvisional && rawEligiblePairs.every(pair => storedActivePairKeys.has(Number(pair.pairIndex || 0)))) {
+        recordSyncWorldlineReconciliation({ reason: 'up_to_date', changed: false, observedPairCount: rawEligiblePairs.length, activeNodes: rawEligiblePairs.length });
         return {
           ok: true,
           changed: false,
@@ -33256,6 +33285,17 @@ const MemorySuiteSnapshotCache = (() => {
         || (newlyRetired.length > 0 || retiredLifecycleChanges > 0 || restoredKeys.size > 0);
 
       if (!recordsChanged && !worldlineMetadataChanged) {
+        recordSyncWorldlineReconciliation({
+          reason: 'up_to_date',
+          changed: false,
+          observedPairCount: eligiblePairs.length,
+          activeNodes: nextWorldline.nodes.filter(n => n.status === 'active').length,
+          quarantinedNodes: nextWorldline.nodes.filter(n => n.status === 'quarantined').length,
+          detachedBranches: nextWorldline.nodes.filter(n => n.status === 'detached_branch').length,
+          orphanedNodes: nextWorldline.nodes.filter(n => n.status === 'orphaned').length,
+          retiredRecords: nextWorldline.retiredRecords.length,
+          generationTargetProtected: !!protectedTarget
+        });
         return {
           ok: true,
           changed: false,
@@ -33346,6 +33386,23 @@ const MemorySuiteSnapshotCache = (() => {
         };
       }
       invalidateRecallCache({ preserveScopeCache: recordsChanged });
+      recordSyncWorldlineReconciliation({
+        reason: 'worldline_records_reconciled',
+        changed: true,
+        observedPairCount: eligiblePairs.length,
+        activeNodes: savedWorldline.nodes.filter(n => n.status === 'active').length,
+        quarantinedNodes: savedWorldline.nodes.filter(n => n.status === 'quarantined').length,
+        detachedBranches: savedWorldline.nodes.filter(n => n.status === 'detached_branch').length,
+        orphanedNodes: savedWorldline.nodes.filter(n => n.status === 'orphaned').length,
+        retiredRecords: savedWorldline.retiredRecords.length,
+        newlyRetiredRecords: newlyRetired.length,
+        newlyRetiredTurns: [...new Set(newlyRetired.map(r => finiteTurnIndex(r)).filter(Boolean))],
+        quarantinedRecords: quarantinedResponses.length,
+        quarantinedTurns: [...new Set(quarantinedResponses.map(r => finiteTurnIndex(r)).filter(Boolean))],
+        restoredRecords: retiredGroups.filter(g => restoredKeys.has(g.key)).reduce((sum, g) => sum + g.records.length, 0),
+        restoredTurnGroups: restoredKeys.size,
+        generationTargetProtected: !!protectedTarget
+      });
       if (options.scheduleAutoSync === true && typeof scheduleFlashbackAutoSync === 'function') {
         scheduleFlashbackAutoSync(scope.scopeKey, { reason: `${options.reason || 'pull_sync'}_saved`, skipRawSync: true, delayMs: 250 });
       }
