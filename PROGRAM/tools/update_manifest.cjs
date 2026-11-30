@@ -71,7 +71,8 @@ const pluginVersions = Object.freeze(Object.fromEntries(Object.entries(pluginSou
 ])));
 const storageSdkVersion = extractVersion(readSource('sdk/MemorySuiteStorageClient.source.js'), /^\/\* LIBRARIAN SYSTEM STORAGE SDK v(\d+\.\d+\.\d+)/m, 'storage-sdk');
 const libraStorageSdkVersion = extractVersion(readSource('sdk/MemorySuiteStorageClient.libra.source.js'), /^\/\* LIBRARIAN SYSTEM STORAGE SDK v(\d+\.\d+\.\d+)/m, 'libra-storage-sdk');
-if (storageSdkVersion !== libraStorageSdkVersion) throw new Error('manifest_storage_sdk_variant_version_mismatch');
+const flashbackStorageSdkVersion = extractVersion(readSource('sdk/MemorySuiteStorageClient.flashback.source.js'), /^\/\* LIBRARIAN SYSTEM STORAGE SDK v(\d+\.\d+\.\d+)/m, 'flashback-storage-sdk');
+if (storageSdkVersion !== libraStorageSdkVersion || storageSdkVersion !== flashbackStorageSdkVersion) throw new Error('manifest_storage_sdk_variant_version_mismatch');
 const computeSdkVersion = extractVersion(readSource('sdk/MemorySuiteComputeClient.source.js'), /^\/\* LIBRARIAN SYSTEM COMPUTE SDK v(\d+\.\d+\.\d+)/m, 'compute-sdk');
 const canonicalDeclarations = new Map();
 const resolveComputePilot = (owner, operationName, fingerprintName, { optional = false, retired = false } = {}) => {
@@ -1102,7 +1103,7 @@ manifest.dataContract.flashbackQueryEmbeddingLifetime = {
   physicalPendingRequestRetainedUntilSettled: true
 };
 manifest.dataContract.retraceHayakuNativeOwnerDeference = {
-  "version": "1.9.65",
+  "version": pluginVersions.retrace,
   "nativeCapabilityNegotiation": false,
   "repairOwner": "hayaku",
   "analysisRecoveryUiRemoved": true,
@@ -1150,7 +1151,7 @@ manifest.dataContract.retraceHayakuNativeOwnerDeference = {
   ]
 };
 manifest.dataContract.retraceDynamicOwnerStorageGate = {
-  version: '1.9.65',
+  version: pluginVersions.retrace,
   participationAware: true,
   missingPeersDoNotBlock: true,
   installedUnverifiablePeersBlock: true,
