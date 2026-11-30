@@ -14,7 +14,7 @@ const gradiaReadSession = require('./core/gradia-libra-read-session.cjs');
 const gradiaOwnerReadSessions = Object.freeze({libra:gradiaReadSession,
   hayaku:require('./core/gradia-hayaku-read-session.cjs'),flashback:require('./core/gradia-flashback-read-session.cjs')});
 const { exportBackupArchive, importBackupArchive } = require('./portable/backup_archive.cjs');
-const { planMigrationMetadataInstall, applyMigrationMetadataPlan, installMigrationMetadata, verifyAuxiliary, rollbackMigrationMetadata } = require('./core/migration_metadata.cjs');
+const { planMigrationMetadataInstall, applyMigrationMetadataPlan, verifyAuxiliary, rollbackMigrationMetadata } = require('./core/migration_metadata.cjs');
 const { ensureDataInstanceIdentity, readDataInstanceIdentity } = require('./core/data-instance-identity.cjs');
 const authorityContracts = require('./authority/contracts.cjs');
 const { assertAuthorityStore } = require('./authority/control-store.cjs');
@@ -639,6 +639,124 @@ function pathIsInside(parentPath, childPath) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
+function rejectSymlink(targetPath, errorCode = 'symlink_not_allowed') {
+  try {
+    if (fs.lstatSync(targetPath).isSymbolicLink()) {
+      throw Object.assign(new Error(`${errorCode}:${path.basename(targetPath)}`), { statusCode: 422, code: errorCode });
+    }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+}
+
+function resolveBackupMemberPath(backupPath, relFile) {
+  const raw = String(relFile || '').trim();
+  if (!raw || raw.includes('\0') || path.isAbsolute(raw)) {
+    throw Object.assign(new Error('backup_member_path_invalid'), { statusCode: 422 });
+  }
+  const base = path.resolve(String(backupPath || ''));
+  const resolved = path.resolve(base, raw);
+  if (!pathIsInside(base, resolved) || resolved === base) {
+    throw Object.assign(new Error('backup_member_path_escape'), { statusCode: 422 });
+  }
+  rejectSymlink(resolved, 'backup_member_symlink_forbidden');
+  return resolved;
+}
+
+function isValidLoopbackHostHeader(request) {
+  const rawHostHeader = String(request?.headers?.host || '').trim();
+  if (!rawHostHeader) return true;
+  let parsedHost = '';
+  try { parsedHost = new URL(`http://${rawHostHeader}`).hostname.toLowerCase(); } catch (_) {}
+  return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsedHost);
+}
+
+function createAuthRateLimiter(nowFn = now) {
+  const failuresByIp = new Map();
+  const isRateLimited = request => {
+    const ip = String(request?.socket?.remoteAddress || 'unknown');
+    const row = failuresByIp.get(ip);
+    if (!row) return false;
+    if (nowFn() - row.windowStart > 60000) { failuresByIp.delete(ip); return false; }
+    return row.count >= 12;
+  };
+  const recordFailure = request => {
+    const ip = String(request?.socket?.remoteAddress || 'unknown');
+    const current = nowFn();
+    const row = failuresByIp.get(ip);
+    if (!row || current - row.windowStart > 60000) {
+      failuresByIp.set(ip, { windowStart: current, count: 1 });
+      while (failuresByIp.size > 256) failuresByIp.delete(failuresByIp.keys().next().value);
+    } else row.count += 1;
+  };
+  return { isRateLimited, recordFailure };
+}
+
+const DATA_LOCK_FILENAME = 'server-process.lock';
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function isDataDirLocked(dataDir) {
+  const lockPath = path.join(path.resolve(dataDir || ''), 'migrations', DATA_LOCK_FILENAME);
+  if (!fs.existsSync(lockPath)) return { locked: false, lockPath };
+  const record = readJsonFile(lockPath, null);
+  const pid = Number(record?.pid);
+  if (isPidAlive(pid)) return { locked: true, lockPath, pid, nonce: String(record?.nonce || '') };
+  return { locked: false, stale: true, lockPath };
+}
+
+function acquireDataDirLock(dataDir) {
+  const dir = path.join(path.resolve(dataDir), 'migrations');
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, DATA_LOCK_FILENAME);
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = `${JSON.stringify({ pid: process.pid, nonce, acquiredAt: new Date().toISOString() })}\n`;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try { fs.writeFileSync(fd, payload, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      const exitHook = () => {
+        try {
+          const cur = readJsonFile(lockPath, null);
+          if (cur?.nonce === nonce) fs.rmSync(lockPath, { force: true });
+        } catch (_) {}
+      };
+      process.once('exit', exitHook);
+      return { lockPath, nonce, exitHook };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      const status = isDataDirLocked(dataDir);
+      if (status.locked) {
+        throw Object.assign(
+          new Error(`DATA_DIRECTORY_LOCKED_BY_RUNNING_SERVER:pid=${status.pid}`),
+          { code: 'MEMORY_SUITE_DATA_LOCKED', statusCode: 409, pid: status.pid }
+        );
+      }
+      try { fs.rmSync(lockPath, { force: true }); } catch (_) {}
+    }
+  }
+  throw Object.assign(new Error('DATA_DIRECTORY_LOCK_FAILED'), { code: 'MEMORY_SUITE_DATA_LOCKED', statusCode: 409 });
+}
+
+function releaseDataDirLock(lock) {
+  if (!lock?.lockPath) return;
+  if (lock.exitHook) {
+    try { process.off('exit', lock.exitHook); } catch (_) {}
+  }
+  try {
+    const cur = readJsonFile(lock.lockPath, null);
+    if (!cur || cur.nonce === lock.nonce) fs.rmSync(lock.lockPath, { force: true });
+  } catch (_) {}
+}
+
 function readJsonFile(filePath, fallback = null) {
   try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); }
   catch (_) { return fallback; }
@@ -748,12 +866,16 @@ function listBackupsFromDisk(backupDir) {
     const root = backupRootPath(backupDir, kind);
     if (!fs.existsSync(root)) continue;
     for (const name of fs.readdirSync(root)) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/.test(name)) continue;
       const dir = path.join(root, name);
-      const manifestPath = path.join(dir, 'manifest.json');
-      if (!fs.existsSync(manifestPath)) continue;
       try {
+        const dirStat = fs.lstatSync(dir);
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+        const manifestPath = path.join(dir, 'manifest.json');
+        const mStat = fs.lstatSync(manifestPath);
+        if (mStat.isSymbolicLink() || !mStat.isFile()) continue;
         const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        if (!manifest || manifest.schema !== 'memory-suite.backup.v1') continue;
+        if (!manifest || manifest.schema !== 'memory-suite.backup.v1' || String(manifest.id || '') !== name) continue;
         rows.push({...manifest,path:dir,coverage:{legacyOwners:Object.keys(manifest.stores||{})}});
       } catch (_) {}
     }
@@ -770,7 +892,7 @@ function scrubBackupFromDisk(backup, requestedNamespaces = NAMESPACES) {
     const row = { namespace, ok: false, file: String(meta?.file || ''), digestOk: false, integrity: null, bytes: 0 };
     try {
       if (!meta?.file || !meta?.sha256) throw new Error('metadata_missing');
-      const filePath = path.join(backup.path, meta.file);
+      const filePath = resolveBackupMemberPath(backup.path, meta.file);
       if (!fs.existsSync(filePath)) throw new Error('file_missing');
       row.bytes = fs.statSync(filePath).size;
       row.digestOk = sha256File(filePath) === meta.sha256;
@@ -789,7 +911,7 @@ function scrubBackupFromDisk(backup, requestedNamespaces = NAMESPACES) {
     scopeCatalog = { ok: false, digestOk: false, jsonOk: false };
     try {
       if (!backup.scopeCatalog?.file || !backup.scopeCatalog?.sha256) throw new Error('metadata_incomplete');
-      const filePath = path.join(backup.path, backup.scopeCatalog.file);
+      const filePath = resolveBackupMemberPath(backup.path, backup.scopeCatalog.file);
       if (!fs.existsSync(filePath)) throw new Error('file_missing');
       scopeCatalog.digestOk = sha256File(filePath) === backup.scopeCatalog.sha256;
       if (!scopeCatalog.digestOk) throw new Error('digest_mismatch');
@@ -861,6 +983,7 @@ function recoverInterruptedRestore(dataDir) {
     if (!currentPath || !rollbackPath || !tempPath) continue;
     try {
       if (fs.existsSync(rollbackPath)) {
+        for (const suffix of ['-wal', '-shm']) cleanupRestoreArtifact(`${currentPath}${suffix}`);
         cleanupRestoreArtifact(currentPath);
         durableRename(rollbackPath, currentPath);
         actions.push({ target: item.namespace, action: 'rollback_restored_original' });
@@ -1026,7 +1149,7 @@ function restoreBackupOffline({ dataDir, backupDir = path.join(dataDir, 'backups
   try {
     for (const namespace of targetNamespaces) {
       const storeMeta = backup.stores[namespace];
-      const sourcePath = path.join(backup.path, storeMeta.file);
+      const sourcePath = resolveBackupMemberPath(backup.path, storeMeta.file);
       const currentPath = namespaceDbPath(dataDir, namespace);
       fs.mkdirSync(path.dirname(currentPath), { recursive: true });
       const tempPath = `${currentPath}.restore-temp-${restoreNonce}`;
@@ -1037,7 +1160,7 @@ function restoreBackupOffline({ dataDir, backupDir = path.join(dataDir, 'backups
       items.push({ namespace, currentPath, tempPath, rollbackPath, hadCurrent: fs.existsSync(currentPath), stagedSha256: storeMeta.sha256 });
     }
     if (backup.scopeCatalog?.file && backup.scopeCatalog?.sha256) {
-      const backupCatalog = readJsonFile(path.join(backup.path, backup.scopeCatalog.file), null);
+      const backupCatalog = readJsonFile(resolveBackupMemberPath(backup.path, backup.scopeCatalog.file), null);
       if (!validScopeCatalog(backupCatalog)) throw new Error('backup_scope_catalog_invalid');
       const currentCatalogState = readScopeCatalogFromDisk(dataDir);
       const nextCatalog = {
@@ -1097,19 +1220,17 @@ function restoreBackupOffline({ dataDir, backupDir = path.join(dataDir, 'backups
       if (!checked.ok) throw new Error(`restored_store_integrity_failed:${item.namespace}:${checked.result}`);
       stores[item.namespace] = checked;
     }
-    try {
-      const resetFile = path.join(dataDir, 'config', 'namespace-reset.json');
-      let resetState = { epochs: {}, pending: null };
-      if (fs.existsSync(resetFile)) {
-        const existing = readJsonFile(resetFile, null);
-        if (existing && typeof existing === 'object' && !Array.isArray(existing)) resetState = existing;
-      }
-      const nextEpochs = { ...(resetState.epochs && typeof resetState.epochs === 'object' ? resetState.epochs : {}) };
-      for (const ns of targetNamespaces) nextEpochs[ns] = Math.max(0, Number(nextEpochs[ns] || 0) || 0) + 1;
-      resetState.epochs = nextEpochs;
-      fs.mkdirSync(path.dirname(resetFile), { recursive: true });
-      atomicWrite(resetFile, JSON.stringify(resetState));
-    } catch (_) {}
+    const resetFile = path.join(dataDir, 'config', 'namespace-reset.json');
+    let resetState = { epochs: {}, pending: null };
+    if (fs.existsSync(resetFile)) {
+      const existing = readJsonFile(resetFile, null);
+      if (existing && typeof existing === 'object' && !Array.isArray(existing)) resetState = existing;
+    }
+    const nextEpochs = { ...(resetState.epochs && typeof resetState.epochs === 'object' ? resetState.epochs : {}) };
+    for (const ns of targetNamespaces) nextEpochs[ns] = Math.max(0, Number(nextEpochs[ns] || 0) || 0) + 1;
+    resetState.epochs = nextEpochs;
+    fs.mkdirSync(path.dirname(resetFile), { recursive: true });
+    atomicWrite(resetFile, JSON.stringify(resetState));
     writeRestoreJournal(dataDir, { ...journal, phase: 'VERIFIED', verifiedAt: new Date().toISOString() });
     writeRestoreJournal(dataDir, { ...journal, phase: 'COMMITTED', committedAt: new Date().toISOString() });
     for (const item of items) cleanupRestoreArtifact(item.rollbackPath);
@@ -1533,9 +1654,6 @@ function corsHeaders(request) {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'X-Content-Type-Options': 'nosniff'
   };
-  if (String(request?.headers?.['access-control-request-private-network'] || '').trim().toLowerCase() === 'true' || origin) {
-    headers['Access-Control-Allow-Private-Network'] = 'true';
-  }
   // Native RisuAI requests and local admin tools normally have no Origin. about:srcdoc
   // plugin containers may send Origin:null. In remoteAccess mode HTTPS origins are permitted.
   if (origin === 'null') headers['Access-Control-Allow-Origin'] = 'null';
@@ -1551,6 +1669,10 @@ function corsHeaders(request) {
         headers.Vary = 'Origin';
       }
     } catch (_) {}
+  }
+  const pnaRequested = String(request?.headers?.['access-control-request-private-network'] || '').trim().toLowerCase() === 'true';
+  if (headers['Access-Control-Allow-Origin'] || (!origin && pnaRequested)) {
+    headers['Access-Control-Allow-Private-Network'] = 'true';
   }
   return headers;
 }
@@ -2264,7 +2386,6 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
   let interruptedRestoreRecovery = { recovered: false, reason: 'data_dir_absent' };
   if (authorityRuntime) interruptedRestoreRecovery = {recovered:false,reason:'qualified_core3_lifecycle_closed'};
   else if (fs.existsSync(dataDir)) interruptedRestoreRecovery = recoverInterruptedRestore(dataDir);
-  if(interruptedRestoreRecovery.requiresRecovery)throw new Error("restore_components_recovery_required");
   // Only launchers opt in. Recover first so durable rollback also governs this
   // process's preferences; explicit CLI overrides and direct API calls retain
   // their existing meaning. Host/port are outside portable migration settings.
@@ -2315,9 +2436,9 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
   diagnosticJournal.record({ event: 'server.created', operation: 'server.create', ok: true, message: `${host}:${port}`, itemCount: NAMESPACES.length });
   const clients = new Map();
   let closing = false;
+  let dataDirLock = null;
   let backupInFlight = null;
   let autoBackupTimer = null;
-  let startupBackupTimer = null;
   let changeSettledBackupTimer = null;
   let dirtySinceBackup = false;
   let lastSuccessfulAutoBackupAt = 0;
@@ -2335,7 +2456,9 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
   };
   const transferUploadBufferedBytes = () => {
     let sum = 0;
-    for (const sess of transferUploadSessions.values()) sum += Number(sess.receivedBytes || 0);
+    for (const sess of transferUploadSessions.values()) {
+      sum += Math.max(Number(sess.totalBytes || 0), Number(sess.receivedBytes || 0));
+    }
     return sum;
   };
   const scopeCatalogPath = path.join(dataDir, 'config', 'scope-catalog.json');
@@ -2435,10 +2558,16 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
 
   const createBackup = async (kind = 'manual', label = '', backupOptions = {}) => {
     assertLegacyAuthorityUnavailable({dataDir});
-    if (backupInFlight) return await backupInFlight;
-    backupInFlight = (async () => {
-      const normalizedKind = kind === 'auto' ? 'auto' : 'manual';
-      if (maintenanceMode && backupOptions.allowDuringMaintenance !== true && !String(label || '').startsWith('pre-restore-')) {
+    const normalizedKind = kind === 'auto' ? 'auto' : 'manual';
+    const normalizedLabel = String(label || '');
+    while (backupInFlight) {
+      if (backupInFlight.kind === normalizedKind && backupInFlight.label === normalizedLabel) {
+        return await backupInFlight.promise;
+      }
+      await backupInFlight.promise.catch(() => {});
+    }
+    const task = (async () => {
+      if (maintenanceMode && backupOptions.allowDuringMaintenance !== true && !normalizedLabel.startsWith('pre-restore-')) {
         throw new Error('backup_blocked_during_maintenance');
       }
       if (typeof fs.statfsSync === 'function') {
@@ -2536,8 +2665,10 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
       } finally {
         if (ownsMaintenanceMode) { backupReadWindow = false; maintenanceMode = false; }
       }
-    })().finally(() => { backupInFlight = null; });
-    return await backupInFlight;
+    })();
+    backupInFlight = { promise: task, kind: normalizedKind, label: normalizedLabel };
+    try { return await task; }
+    finally { if (backupInFlight?.promise === task) backupInFlight = null; }
   };
 
   const scrubBackups = backupId => {
@@ -2559,7 +2690,11 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
   const exportBackupArchiveById = backupId => {
     const backup = listBackups().find(item => item.id === String(backupId || ''));
     if (!backup) throw Object.assign(new Error('backup_not_found'), { statusCode: 404 });
-    const archivePath = path.join(backupArchiveExportRoot(), backup.id + '.zip');
+    const exportRoot = backupArchiveExportRoot();
+    const archivePath = path.resolve(exportRoot, `${safeFilePart(backup.id)}.zip`);
+    if (!pathIsInside(exportRoot, archivePath) || archivePath === path.resolve(exportRoot)) {
+      throw Object.assign(new Error('backup_export_path_invalid'), { statusCode: 422 });
+    }
     const result = exportBackupArchive({ backupDir: backup.path, archivePath, rootName: backup.id });
     return {
       schema: 'memory-suite.backup-export.v1',
@@ -2672,7 +2807,7 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
       for (const namespace of namespaces) {
         const storeMeta = backup.stores?.[namespace];
         if (!storeMeta?.file || !storeMeta?.sha256) throw new Error(`backup_store_missing:${namespace}`);
-        const sourcePath = path.join(backup.path, storeMeta.file);
+        const sourcePath = resolveBackupMemberPath(backup.path, storeMeta.file);
         if (!fs.existsSync(sourcePath)) throw new Error(`backup_store_file_missing:${namespace}`);
         if (sha256File(sourcePath) !== storeMeta.sha256) throw new Error(`backup_store_digest_mismatch:${namespace}`);
         const sourceIntegrity = verifyBackupDatabase(sourcePath);
@@ -2696,7 +2831,7 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
 
       if (backup.scopeCatalog?.file || backup.scopeCatalog?.sha256) {
         if (!backup.scopeCatalog?.file || !backup.scopeCatalog?.sha256) throw new Error('backup_scope_catalog_metadata_incomplete');
-        const sourcePath = path.join(backup.path, backup.scopeCatalog.file);
+        const sourcePath = resolveBackupMemberPath(backup.path, backup.scopeCatalog.file);
         if (!fs.existsSync(sourcePath)) throw new Error('backup_scope_catalog_file_missing');
         if (sha256File(sourcePath) !== backup.scopeCatalog.sha256) throw new Error('backup_scope_catalog_digest_mismatch');
         const backupCatalog = readJsonFile(sourcePath, null);
@@ -2823,6 +2958,7 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
           }
         }
         for (const item of plan.slice().reverse()) {
+          for (const suffix of ['-wal', '-shm']) cleanupRestoreArtifact(`${item.currentPath}${suffix}`);
           if (item.tempInstalled) {
             try { fs.rmSync(item.currentPath, { force: true }); } catch (_) {}
           }
@@ -3112,10 +3248,23 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
   const pruneManagerPlans = () => {
     const timestamp = now();
     for (const [id, plan] of managerPlans.entries()) if (Number(plan.expiresAt || 0) <= timestamp) managerPlans.delete(id);
+    try {
+      if (fs.existsSync(scopeDeleteStateDir)) {
+        for (const name of fs.readdirSync(scopeDeleteStateDir)) {
+          if (!name.startsWith('scope-delete-') || !name.endsWith('.json')) continue;
+          const filePath = path.join(scopeDeleteStateDir, name);
+          const parsed = readJsonFile(filePath, null);
+          if (parsed?.schema === 'memory-suite.scope-delete-plan.v1' && Number(parsed.expiresAt || 0) <= timestamp) {
+            try { fs.rmSync(filePath, { force: true }); } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
   };
   const createScopeDeletePlan = (body, ownerOptions = {}) => {
     assertLegacyAuthorityUnavailable({dataDir});
     pruneManagerPlans();
+    if (managerPlans.size >= 64) throw Object.assign(new Error('scope_delete_plan_limit'), { statusCode: 429 });
     readScopeCatalog();
     if (scopeCatalogDegraded) throw Object.assign(new Error('scope_catalog_degraded_delete_blocked'), { statusCode: 409 });
     const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
@@ -3378,23 +3527,7 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
       return {records,tombstones,hasExistingData:records>0||NAMESPACES.some(ns=>catalog?.namespaces?.[ns]?.length>0)};
     }
   });
-  const authFailuresByIp = new Map();
-  const isAuthRateLimited = request => {
-    const ip = String(request?.socket?.remoteAddress || 'unknown');
-    const row = authFailuresByIp.get(ip);
-    if (!row) return false;
-    if (now() - row.windowStart > 60000) { authFailuresByIp.delete(ip); return false; }
-    return row.count >= 12;
-  };
-  const recordAuthFailure = request => {
-    const ip = String(request?.socket?.remoteAddress || 'unknown');
-    const current = now();
-    const row = authFailuresByIp.get(ip);
-    if (!row || current - row.windowStart > 60000) {
-      authFailuresByIp.set(ip, { windowStart: current, count: 1 });
-      while (authFailuresByIp.size > 256) authFailuresByIp.delete(authFailuresByIp.keys().next().value);
-    } else row.count += 1;
-  };
+  const { isRateLimited: isAuthRateLimited, recordFailure: recordAuthFailure } = createAuthRateLimiter(now);
 
   const server = http.createServer(async (request, response) => {
     request.__memorySuiteDataInstanceId=dataInstanceId;
@@ -3414,15 +3547,8 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
     });
     try {
       const url = parsedUrl || new URL(request.url || '/', loopbackUrl(host, port || DEFAULT_PORT));
-      if (!remoteAccess && !container) {
-        const rawHostHeader = String(request.headers.host || '').trim();
-        if (rawHostHeader) {
-          let parsedHost = '';
-          try { parsedHost = new URL(`http://${rawHostHeader}`).hostname.toLowerCase(); } catch (_) {}
-          if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsedHost)) {
-            return sendJson(request, response, 403, { ok: false, error: 'invalid_host_header' });
-          }
-        }
+      if (!remoteAccess && !container && !isValidLoopbackHostHeader(request)) {
+        return sendJson(request, response, 403, { ok: false, error: 'invalid_host_header' });
       }
       if (authorityRuntime) authorityRuntime.assertRoute(request.method,url.pathname);
       if (request.method === 'OPTIONS') return sendJson(request, response, 204, {});
@@ -3548,9 +3674,9 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
         request.resume();
         return sendJson(request, response, 410, { ok: false, error: 'compute_retired', code: 'COMPUTE_RETIRED', schema: 'memory-suite.compute.retired.v1' });
       }
+      if (isAuthRateLimited(request)) return sendJson(request, response, 429, { ok: false, error: 'auth_rate_limited' });
       const principal = authenticate(request);
       if (!principal) {
-        if (isAuthRateLimited(request)) return sendJson(request, response, 429, { ok: false, error: 'auth_rate_limited' });
         recordAuthFailure(request);
         // A capability token this server start did not sign (restart in remote mode, mode change, key
         // rotation): the plugin bootstraps again once instead of failing.
@@ -3758,7 +3884,12 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
         return sendJson(request, response, 200, { ok: true, result });
       }
       if (request.method === 'GET' && url.pathname.startsWith('/v1/operations/')) {
-        const parts = url.pathname.slice('/v1/operations/'.length).split('/').filter(Boolean).map(decodeURIComponent);
+        let parts;
+        try {
+          parts = url.pathname.slice('/v1/operations/'.length).split('/').filter(Boolean).map(decodeURIComponent);
+        } catch (_) {
+          throw Object.assign(new Error('invalid_operation_route'), { statusCode: 400 });
+        }
         if (parts.length !== 2) throw Object.assign(new Error('invalid_operation_route'), { statusCode: 400 });
         const namespace = validateNamespace(parts[0]);
         assertNamespaceAccess(principal, namespace, 'read');
@@ -3984,6 +4115,7 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
         pruneTransferUploadSessions();
         const body = await readBody(request, KV_INTERACTIVE_SET_BODY_BYTES, 'transfer_upload_chunk_too_large');
         const namespace = validateNamespace(body.namespace);
+        if (!namespaceReset.allows(namespace, request.headers['x-memory-suite-reset-epochs'])) return sendJson(request, response, 409, { ok: false, error: 'MEMORY_SUITE_RESET_RECONNECT_REQUIRED' });
         assertNamespaceAccess(principal, namespace, 'write');
         const uploadId = String(body.uploadId || '').trim();
         const session = transferUploadSessions.get(uploadId);
@@ -3997,6 +4129,10 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
         const chunkBuf = body.encoding === 'base64'
           ? Buffer.from(String(body.data || ''), 'base64')
           : Buffer.from(String(body.data || ''), 'utf8');
+        if (chunkBuf.length > TRANSFER_UPLOAD_CHUNK_BYTES) {
+          transferUploadSessions.delete(uploadId);
+          return sendJson(request, response, 400, { ok: false, error: 'transfer_upload_chunk_too_large' });
+        }
         if (!chunkBuf.length || session.receivedBytes + chunkBuf.length > session.totalBytes) {
           transferUploadSessions.delete(uploadId);
           return sendJson(request, response, 400, { ok: false, error: 'transfer_upload_size_mismatch' });
@@ -4018,31 +4154,47 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
         if (!session || session.pluginId !== principal.pluginId || session.namespace !== namespace) {
           return sendJson(request, response, 404, { ok: false, error: 'transfer_upload_session_not_found' });
         }
-        transferUploadSessions.delete(uploadId);
         if (session.receivedBytes !== session.totalBytes) {
+          transferUploadSessions.delete(uploadId);
           return sendJson(request, response, 400, { ok: false, error: 'transfer_upload_incomplete' });
         }
         const assembled = Buffer.concat(session.chunks, session.totalBytes);
         if (crypto.createHash('sha256').update(assembled).digest('hex') !== session.sha256) {
+          transferUploadSessions.delete(uploadId);
           return sendJson(request, response, 400, { ok: false, error: 'transfer_upload_digest_mismatch' });
         }
         let parsedValue;
         try { parsedValue = JSON.parse(assembled.toString('utf8')); }
-        catch (_) { return sendJson(request, response, 400, { ok: false, error: 'transfer_upload_invalid_json' }); }
+        catch (_) {
+          transferUploadSessions.delete(uploadId);
+          return sendJson(request, response, 400, { ok: false, error: 'transfer_upload_invalid_json' });
+        }
         const expectedRevision = body.expectedRevision == null ? session.expectedRevision : Number(body.expectedRevision);
         if (expectedRevision != null && (!Number.isInteger(expectedRevision) || expectedRevision < 0)) {
+          transferUploadSessions.delete(uploadId);
           throw Object.assign(new Error('invalid_expected_revision'), { statusCode: 400 });
         }
-        const result = repositories[namespace].mutate({
-          kind: 'set',
-          space: session.space,
-          key: session.key,
-          value: parsedValue,
-          operationId: session.operationId,
-          expectedRevision,
-          fence: body.fence,
-          scopeId: decodeDiagnosticHeader(request.headers['x-memory-suite-scope-id']) || session.scopeId
-        });
+        let result;
+        try {
+          result = repositories[namespace].mutate({
+            kind: 'set',
+            space: session.space,
+            key: session.key,
+            value: parsedValue,
+            operationId: session.operationId,
+            expectedRevision,
+            fence: body.fence,
+            scopeId: decodeDiagnosticHeader(request.headers['x-memory-suite-scope-id']) || session.scopeId
+          });
+        } catch (mutateError) {
+          if (Number(mutateError?.statusCode || 0) === 503) {
+            session.updatedAt = now();
+          } else {
+            transferUploadSessions.delete(uploadId);
+          }
+          throw mutateError;
+        }
+        transferUploadSessions.delete(uploadId);
         scheduleChangeSettledBackup();
         return sendJson(request, response, 200, result);
       }
@@ -4158,9 +4310,10 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
       }
       return sendJson(request, response, 404, { ok: false, error: 'not_found' });
     } catch (error) {
-      return sendJson(request, response, Number(error?.statusCode || 500), {
+      const statusCode = Number(error?.statusCode || 500);
+      return sendJson(request, response, statusCode, {
         ok: false,
-        error: String(error?.message || error || 'internal_error'),
+        error: (remoteAccess && statusCode >= 500) ? 'internal_server_error' : String(error?.message || error || 'internal_error'),
         ...(error?.code ? { code: String(error.code) } : {}),
         ...(error?.checks ? { checks: error.checks } : {}),
         ...(Number.isFinite(Number(error?.maxBytes)) ? { maxBytes: Number(error.maxBytes) } : {}),
@@ -4208,10 +4361,8 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
     maintenanceMode = true;
     backupReadWindow = false;
     if (autoBackupTimer) clearInterval(autoBackupTimer);
-    if (startupBackupTimer) clearTimeout(startupBackupTimer);
     if (changeSettledBackupTimer) clearTimeout(changeSettledBackupTimer);
     autoBackupTimer = null;
-    startupBackupTimer = null;
     changeSettledBackupTimer = null;
     if (autoBackup && dirtySinceBackup) {
       try {
@@ -4236,8 +4387,9 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
     closing = true;
     stopContainerHeartbeat();
     if (autoBackupTimer) clearInterval(autoBackupTimer);
-    if (startupBackupTimer) clearTimeout(startupBackupTimer);
     if (changeSettledBackupTimer) clearTimeout(changeSettledBackupTimer);
+    releaseDataDirLock(dataDirLock);
+    dataDirLock = null;
     diagnosticJournal.record({ event: 'server.closed', operation: 'server.shutdown', ok: true, durationMs: now() - startedAt });
     diagnosticJournal.close();
     closeDatabases();
@@ -4273,6 +4425,10 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
     managerControl,
     listen: () => new Promise((resolve, reject) => {
       if (authorityRuntime) return reject(Object.assign(new Error('AUTHORITY_HOST_PROFILE_UNQUALIFIED'),{code:'AUTHORITY_HOST_PROFILE_UNQUALIFIED',statusCode:503}));
+      if (!dataDirLock) {
+        try { dataDirLock = acquireDataDirLock(dataDir); }
+        catch (lockError) { return reject(lockError); }
+      }
       const onListening = () => {
         server.off('error', onError);
         scheduleAutomaticBackups();
@@ -4283,6 +4439,8 @@ function createMemorySuiteServerWithRuntime(options, authorityRuntime) {
       };
       const onError = error => {
         server.off('listening', onListening);
+        releaseDataDirLock(dataDirLock);
+        dataDirLock = null;
         reject(error);
       };
       server.once('error', onError);
@@ -4310,6 +4468,8 @@ function createRecoverySafeModeServer(options = {}, startupError = null) {
   const token = loadOrCreateToken(dataDir);
   const {dataInstanceId,dataIdentityContract}=ensureDataInstanceIdentity(dataDir);
   let closing = false;
+  let dataDirLock = null;
+  const { isRateLimited: isAuthRateLimited, recordFailure: recordAuthFailure } = createAuthRateLimiter(now);
   const authenticateAdmin = request => {
     const authorization = String(request.headers.authorization || '');
     const supplied = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
@@ -4321,6 +4481,10 @@ function createRecoverySafeModeServer(options = {}, startupError = null) {
     request.__memorySuiteRemoteAccess = remoteMode;
     try {
       const url = new URL(request.url || '/', loopbackUrl(host, port || DEFAULT_PORT));
+      if (!remoteMode && !isValidLoopbackHostHeader(request)) {
+        return sendJson(request, response, 403, { ok: false, error: 'invalid_host_header' });
+      }
+      if (request.method === 'OPTIONS') return sendJson(request, response, 204, {});
       const boundDataInstance=String(request.headers['x-memory-suite-data-instance']||'');
       if(boundDataInstance&&boundDataInstance!==dataInstanceId)return sendJson(request,response,409,{ok:false,error:'data_instance_binding_changed'});
       if (request.method === 'GET' && url.pathname === '/health') {
@@ -4338,7 +4502,11 @@ function createRecoverySafeModeServer(options = {}, startupError = null) {
           backups: listBackupsFromDisk(backupDir).length
         });
       }
-      if (!authenticateAdmin(request)) return sendJson(request, response, 403, { ok: false, error: 'admin_capability_required' });
+      if (isAuthRateLimited(request)) return sendJson(request, response, 429, { ok: false, error: 'auth_rate_limited' });
+      if (!authenticateAdmin(request)) {
+        recordAuthFailure(request);
+        return sendJson(request, response, 403, { ok: false, error: 'admin_capability_required' });
+      }
       if (request.method === 'GET' && url.pathname === '/v1/admin/backups') {
         return sendJson(request, response, 200, { ok: true, result: listBackupsFromDisk(backupDir).map(item => ({ ...item, path: undefined })) });
       }
@@ -4364,23 +4532,45 @@ function createRecoverySafeModeServer(options = {}, startupError = null) {
       }
       return sendJson(request, response, 503, { ok: false, error: 'recovery_mode_only', recoveryMode: true });
     } catch (error) {
-      return sendJson(request, response, Number(error?.statusCode || 500), { ok: false, error: String(error?.message || error), ...(error?.checks ? { checks: error.checks } : {}) });
+      const statusCode = Number(error?.statusCode || 500);
+      return sendJson(request, response, statusCode, {
+        ok: false,
+        error: (remoteMode && statusCode >= 500) ? 'internal_server_error' : String(error?.message || error),
+        ...(error?.checks ? { checks: error.checks } : {})
+      });
     }
   });
   server.headersTimeout = 15000;
   server.requestTimeout = 120000;
   server.keepAliveTimeout = 5000;
+  server.on('close', () => {
+    releaseDataDirLock(dataDirLock);
+    dataDirLock = null;
+  });
   return {
     server, token, dataDir, backupDir, recoveryMode: true, startupError,
     listBackups: () => listBackupsFromDisk(backupDir),
     restorePlan: (backupId, namespaces) => planOfflineRestore({ dataDir, backupDir, backupId, namespaces, mode: 'recovery-safe-mode' }),
     restoreBackup: (backupId, namespaces) => restoreBackupOffline({ dataDir, backupDir, backupId, namespaces, reason: 'recovery-safe-mode' }),
     listen: () => new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(port, listenHost, () => { server.off('error', reject); resolve(server.address()); });
+      if (!dataDirLock) {
+        try { dataDirLock = acquireDataDirLock(dataDir); }
+        catch (lockError) { return reject(lockError); }
+      }
+      const onError = error => {
+        releaseDataDirLock(dataDirLock);
+        dataDirLock = null;
+        reject(error);
+      };
+      server.once('error', onError);
+      server.listen(port, listenHost, () => { server.off('error', onError); resolve(server.address()); });
     }),
     close: () => new Promise(resolve => {
-      if (closing || !server.listening) return resolve();
+      if (closing || !server.listening) {
+        releaseDataDirLock(dataDirLock);
+        dataDirLock = null;
+        return resolve();
+      }
       closing = true;
       server.close(() => resolve());
     })
@@ -4483,6 +4673,7 @@ module.exports = {
   restoreBackupOffline,
   recoverInterruptedRestore,
   atomicWrite,
+  isDataDirLocked,
   isRecoverySafeModeEligibleError,
   dataInstanceIdForToken
 };

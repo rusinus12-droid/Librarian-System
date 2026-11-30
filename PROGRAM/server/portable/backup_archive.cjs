@@ -122,10 +122,21 @@ const exportBackupArchive = ({ backupDir, archivePath, rootName }) => {
  * @param {(dbPath:string)=>{ok:boolean,result?:string}} [params.verifyDatabase] optional sqlite integrity check
  * @returns {{ok:true, backupId:string, backupDir:string, manifest:object, verified:object}}
  */
+const MAX_BACKUP_ARCHIVE_BYTES = 512 * 1024 * 1024;
+const fsyncFile = filePath => {
+  const fd = fs.openSync(filePath, 'r+');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+};
+
 const importBackupArchive = ({ archivePath, backupRootManual, backupIdExists, verifyDatabase }) => {
   const source = path.resolve(String(archivePath || ''));
-  if (!source || !fs.existsSync(source) || !fs.statSync(source).isFile()) {
-    throw Object.assign(new Error('backup_archive_file_missing'), { statusCode: 404 });
+  let sourceStat = null;
+  try { sourceStat = source ? fs.lstatSync(source) : null; } catch (_) {}
+  if (!sourceStat || sourceStat.isSymbolicLink() || !sourceStat.isFile()) {
+    throw Object.assign(new Error(sourceStat?.isSymbolicLink() ? 'backup_archive_symlink_forbidden' : 'backup_archive_file_missing'), { statusCode: sourceStat?.isSymbolicLink() ? 422 : 404 });
+  }
+  if (sourceStat.size > MAX_BACKUP_ARCHIVE_BYTES) {
+    throw Object.assign(new Error(`backup_archive_too_large:${sourceStat.size}`), { statusCode: 413 });
   }
 
   // 1) Read + structurally validate the archive (CRC, bounds, path traversal,
@@ -153,6 +164,12 @@ const importBackupArchive = ({ archivePath, backupRootManual, backupIdExists, ve
   if (manifest?.schema !== BACKUP_MANIFEST_SCHEMA) {
     throw Object.assign(new Error(`backup_archive_manifest_schema_mismatch:${manifest?.schema || ''}`), { statusCode: 422 });
   }
+  if (manifest.databaseSchemaVersion != null && Number(manifest.databaseSchemaVersion) !== 1) {
+    throw Object.assign(new Error(`backup_archive_database_schema_incompatible:${manifest.databaseSchemaVersion}`), { statusCode: 422 });
+  }
+  if (manifest.protocol?.major != null && Number(manifest.protocol.major) !== 1) {
+    throw Object.assign(new Error(`backup_archive_protocol_incompatible:${manifest.protocol.major}`), { statusCode: 422 });
+  }
   if (!manifest.stores || typeof manifest.stores !== 'object') {
     throw Object.assign(new Error('backup_archive_manifest_stores_missing'), { statusCode: 422 });
   }
@@ -174,12 +191,17 @@ const importBackupArchive = ({ archivePath, backupRootManual, backupIdExists, ve
   const destDir = path.join(path.resolve(String(backupRootManual || '')), backupId);
   if (fs.existsSync(destDir)) throw Object.assign(new Error('backup_archive_target_exists'), { statusCode: 409 });
 
-  // 5) Extract into a temp dir first, then atomically rename into place. If any
-  //    validation fails, the temp dir is removed and no listing is polluted.
+  const allowedRelativeFiles = new Set(['manifest.json']);
+  for (const storeMeta of Object.values(manifest.stores)) {
+    if (storeMeta?.file) allowedRelativeFiles.add(String(storeMeta.file));
+  }
+  if (manifest.scopeCatalog?.file) allowedRelativeFiles.add(String(manifest.scopeCatalog.file));
+
+  // 5) Extract ONLY allowlisted manifest files into a temp dir first, then rename.
   const tempDir = `${destDir}.import-temp-${crypto.randomBytes(4).toString('hex')}`;
   try {
-    fs.mkdirSync(tempDir, { recursive: true });
-    extractEntries(source, entries, rootName, tempDir);
+    fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+    extractEntries(source, entries, rootName, tempDir, allowedRelativeFiles);
 
     // 6) Rewrite the manifest id to match the freshly-allocated folder id, so
     //    listBackupsFromDisk (which keys on the folder) and the manifest agree.
@@ -189,7 +211,8 @@ const importBackupArchive = ({ archivePath, backupRootManual, backupIdExists, ve
     persistedManifest.kind = 'manual';
     persistedManifest.importedAt = new Date(createdAtMs).toISOString();
     persistedManifest.importedFromId = String(manifest.id || '');
-    fs.writeFileSync(extractedManifestPath, `${JSON.stringify(persistedManifest, null, 2)}\n`);
+    fs.writeFileSync(extractedManifestPath, `${JSON.stringify(persistedManifest, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    fsyncFile(extractedManifestPath);
 
     // 7) Verify every referenced store: presence, sha256 against the manifest,
     //    and (optionally) sqlite integrity — BEFORE the backup becomes visible.
@@ -216,7 +239,7 @@ const importBackupArchive = ({ archivePath, backupRootManual, backupIdExists, ve
       verified[namespace] = { sha256: digest, integrity: integrity.result };
     }
 
-    // 8) Optional scope catalog: presence + digest if the manifest declares one.
+    // 8) Optional scope catalog: presence + digest + schema if the manifest declares one.
     if (persistedManifest.scopeCatalog?.file) {
       const scopePath = path.join(tempDir, persistedManifest.scopeCatalog.file);
       if (!fs.existsSync(scopePath)) {
@@ -224,6 +247,11 @@ const importBackupArchive = ({ archivePath, backupRootManual, backupIdExists, ve
       }
       if (persistedManifest.scopeCatalog.sha256 && sha256File(scopePath) !== persistedManifest.scopeCatalog.sha256) {
         throw Object.assign(new Error('backup_archive_scope_catalog_digest_mismatch'), { statusCode: 422 });
+      }
+      let parsedCatalog = null;
+      try { parsedCatalog = JSON.parse(fs.readFileSync(scopePath, 'utf8')); } catch (_) {}
+      if (!parsedCatalog || parsedCatalog.schema !== 'memory-suite.scope-catalog.v1' || !parsedCatalog.namespaces || typeof parsedCatalog.namespaces !== 'object' || Array.isArray(parsedCatalog.namespaces)) {
+        throw Object.assign(new Error('backup_archive_scope_catalog_invalid'), { statusCode: 422 });
       }
     }
 
@@ -244,7 +272,7 @@ function readManifestFromEntry(entry) {
   return null;
 }
 
-function extractEntries(archivePath, entries, rootName, destDir) {
+function extractEntries(archivePath, entries, rootName, destDir, allowedRelativeFiles = null) {
   // Every entry carries its verified inflated bytes (CRC + size already checked
   // inside readZipEntries), so extraction is a guarded write per entry.
   const rootPrefix = `${rootName}/`;
@@ -255,6 +283,7 @@ function extractEntries(archivePath, entries, rootName, destDir) {
     }
     const relative = entry.name.slice(rootPrefix.length);
     if (!relative) continue;
+    if (allowedRelativeFiles && !allowedRelativeFiles.has(relative)) continue;
     if (!Buffer.isBuffer(entry.bytes)) {
       throw Object.assign(new Error(`backup_archive_entry_unreadable:${entry.name}`), { statusCode: 422 });
     }
@@ -262,8 +291,9 @@ function extractEntries(archivePath, entries, rootName, destDir) {
     if (resolved !== destDir && !resolved.startsWith(destDir + path.sep)) {
       throw Object.assign(new Error(`backup_archive_path_escape:${entry.name}`), { statusCode: 422 });
     }
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    fs.writeFileSync(resolved, entry.bytes);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(resolved, entry.bytes, { flag: 'wx', mode: 0o600 });
+    fsyncFile(resolved);
   }
 }
 

@@ -2,20 +2,40 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { allowlistedConfig } = require('../portable/migration_data_policy.cjs');
 
 function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return fallback; }
 }
-function atomicWriteJson(file, value) {
+function fsyncDir(directoryPath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(directoryPath, 'r');
+    fs.fsyncSync(fd);
+  } catch (_) {
+  } finally {
+    if (fd != null) try { fs.closeSync(fd); } catch (_) {}
+  }
+}
+function atomicWriteBytes(file, bytes) {
   fs.mkdirSync(path.dirname(file), { recursive:true });
-  const temp = `${file}.migration-${process.pid}-${Date.now()}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { encoding:'utf8', flag:'wx', mode:0o600 });
-  // Windows FlushFileBuffers requires a handle opened with write access; a
-  // read-only handle raises EPERM. r+ preserves the bytes and provides the
-  // access needed for a real durability barrier (same rule as server.cjs).
-  const fd = fs.openSync(temp, 'r+'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(temp, file);
+  const temp = `${file}.migration-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(temp, bytes, { flag:'wx', mode:0o600 });
+    // Windows FlushFileBuffers requires a handle opened with write access; a
+    // read-only handle raises EPERM. r+ preserves the bytes and provides the
+    // access needed for a real durability barrier (same rule as server.cjs).
+    const fd = fs.openSync(temp, 'r+'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, file);
+    fsyncDir(path.dirname(file));
+  } catch (error) {
+    try { fs.rmSync(temp, { force:true }); } catch (_) {}
+    throw error;
+  }
+}
+function atomicWriteJson(file, value) {
+  atomicWriteBytes(file, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8'));
 }
 function collectPersistentMetadata(dataDir) {
   const file = path.join(dataDir, 'config', 'server-config.json');
@@ -65,9 +85,10 @@ function rollbackMigrationMetadata(dataDir, receipt) {
   if (!receipt) return;
   if (receipt.hadBefore) {
     const bytes = Buffer.from(String(receipt.beforeBytes || ''), 'base64');
-    fs.writeFileSync(file, bytes);
+    atomicWriteBytes(file, bytes);
   } else {
     fs.rmSync(file, { force:true });
+    fsyncDir(path.dirname(file));
   }
 }
 module.exports = {

@@ -35,7 +35,7 @@ function validateOwnerRecord(namespace, row, parsed) {
   if (!String(row.key || '')) return { ok:false, reason:'key_missing' };
   const revision = Number(row.revision);
   if (!Number.isSafeInteger(revision) || revision < 0) return { ok:false, reason:'revision_invalid' };
-  if (Number(row.deleted) !== 1 && parsed == null) return { ok:false, reason:'value_invalid' };
+  if (Number(row.deleted) !== 1 && (row.value_json == null || parsed === undefined)) return { ok:false, reason:'value_invalid' };
   if(namespace==='hayaku' && Number(row.deleted)!==1 && String(row.key).startsWith('hayaku.v2.recovery_vault.') && String(row.key).includes('::debt:')){
     let value=parsed;if(typeof value==='string'){try{value=JSON.parse(value);}catch(_){}}
     if(!objectish(value)||value.schema!==HAYAKU_RECOVERY_VAULT_SCHEMA||value.storagePart!=='debt'||!Array.isArray(value.records)||value.records.length!==1

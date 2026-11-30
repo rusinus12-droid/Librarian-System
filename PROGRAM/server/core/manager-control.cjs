@@ -3,9 +3,39 @@ const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypt
 
 module.exports=function createManagerControl({dataDir,status,listBackups,createBackup,scrubBackups,planRestore,restore,canStart,fingerprint,advanceEpochs,extraHistory=()=>[]}){
  const file=path.join(dataDir,'migrations','manager-control.json');
- let state=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{operations:[]};
+ const MAX_OPERATIONS=500;
+ let state={operations:[]};
+ if(fs.existsSync(file)){
+   try{
+     const parsed=JSON.parse(fs.readFileSync(file,'utf8'));
+     if(parsed&&typeof parsed==='object'&&Array.isArray(parsed.operations))state=parsed;
+     else throw new Error('manager_control_invalid_shape');
+   }catch(_){
+     const quarantinePath=`${file}.corrupt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+     try{fs.renameSync(file,quarantinePath);}catch(_2){}
+     state={operations:[]};
+   }
+ }
  const plans=new Map();let active=false;
- const save=()=>{fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.tmp',fd=fs.openSync(tmp,'w',0o600);try{fs.writeFileSync(fd,JSON.stringify(state));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(tmp,file);};
+ const save=()=>{
+   if(Array.isArray(state.operations)&&state.operations.length>MAX_OPERATIONS){
+     state.operations=state.operations.slice(-MAX_OPERATIONS);
+   }
+   fs.mkdirSync(path.dirname(file),{recursive:true});
+   const tmp=`${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+   let fd=null;
+   try{
+     fd=fs.openSync(tmp,'wx',0o600);
+     fs.writeFileSync(fd,JSON.stringify(state));
+     fs.fsyncSync(fd);
+     fs.closeSync(fd);fd=null;
+     fs.renameSync(tmp,file);
+   }catch(err){
+     if(fd!=null)try{fs.closeSync(fd);}catch(_){}
+     try{fs.rmSync(tmp,{force:true});}catch(_){}
+     throw err;
+   }
+ };
  for(const row of state.operations)if(row.status==='running'){row.status='interrupted';row.error='server_restarted_check_result_before_retry';}
  save();
  const fail=(message,statusCode=409)=>{throw Object.assign(Error(message),{statusCode});};

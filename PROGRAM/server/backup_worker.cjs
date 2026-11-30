@@ -23,6 +23,11 @@ const sha256File = filePath => {
   }
 };
 
+const fsyncFile = filePath => {
+  const fd = fs.openSync(filePath, 'r+');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+};
+
 const snapshot = task => {
   const source = new DatabaseSync(task.sourcePath, { readOnly: true });
   try {
@@ -31,6 +36,7 @@ const snapshot = task => {
   } finally {
     source.close();
   }
+  fsyncFile(task.targetPath);
 
   const target = new DatabaseSync(task.targetPath, { readOnly: true });
   try {
