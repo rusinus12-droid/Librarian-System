@@ -19,7 +19,7 @@
   <a href="https://github.com/rusinus12-droid/Librarian-System"><img src="https://img.shields.io/badge/version-1.6.0-2f3f8f.svg" alt="Version"></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D22.13.0-126457.svg?logo=node.js&logoColor=white" alt="Node.js"></a>
   <a href="https://github.com/kwaroran/Risuai"><img src="https://img.shields.io/badge/Host-RisuAI_Plugin_Suite-6b3fa0.svg" alt="RisuAI"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL_v3-a3365a.svg" alt="License: AGPL v3"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-LIBRA_1.0-a3365a.svg" alt="License: LIBRA License 1.0"></a>
 </p>
 
 Librarian System은 **RisuAI**를 위한 로컬 기억 인프라입니다. 로컬 서버 하나와 플러그인 여섯 개로 이루어져 있습니다.
@@ -342,4 +342,12 @@ python3 PROGRAM/run_regression_batch.py
 
 ## 라이선스
 
-이 프로젝트는 **[GNU Affero General Public License v3.0](./LICENSE)**으로 배포됩니다. GUI에 내장한 Space Grotesk와 IBM Plex Mono는 SIL Open Font License 1.1을 따릅니다.
+[LIBRA 라이선스 1.0](./LICENSE)을 따릅니다. 오픈소스 라이선스가 아닙니다.
+공식 원문은 [LIBRA-License](https://github.com/rusinus12-droid/LIBRA-License) 저장소에 있습니다.
+
+- 누구나 공식 배포처에서 무료로 내려받아 원래 쓰임대로 이용할 수 있습니다.
+- 원작자의 명시적 허가 없이 리버스 엔지니어링, 분석, 개조, 재배포를 할 수 없습니다. 숨긴 지시문을 드러내거나 AI에 넣어 분석시키는 것도 포함됩니다.
+- 허가를 받은 사람은 허가 증거를 보관하고, 요구가 있으면 제시해야 합니다. 허가받은 결과물을 공개할 때에도 허가 사실과 그 증거를 밝혀야 합니다.
+- 허가는 [LIBRA-License 저장소의 이슈](https://github.com/rusinus12-droid/LIBRA-License/issues)로 요청합니다.
+- 다른 권리자의 몫: 포함된 글꼴(Space Grotesk, IBM Plex Mono, IBM Plex Sans KR)은 SIL Open Font License 1.1을, 테스트용 RisuAI 픽스처(`PROGRAM/tests/gradia/fixtures/vendor/risuai/`)는 GNU General Public License v3.0을 따릅니다.
+- 이 고지를 게시하기 전에 GNU Affero General Public License v3.0(AGPL-3.0)으로 배포된 판의 사본은, 그 사본을 받은 사람에게 계속 AGPL-3.0이 적용됩니다.

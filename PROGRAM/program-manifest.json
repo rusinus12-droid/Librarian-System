@@ -1,7 +1,7 @@
 {
   "schema": "memory-suite.program-package.v1",
   "packageVersion": "1.6.0",
-  "generatedAt": "2026-11-28T16:54:47.827Z",
+  "generatedAt": "2026-12-06T17:12:35.591Z",
   "server": {
     "version": "1.6.0",
     "protocol": {
@@ -1592,8 +1592,8 @@
       "bytes": 651
     },
     "docs/brand/README.md": {
-      "sha256": "5b9043461a393b3e55385ca7a13c24602e2e86f60c57240be75a516ba2e5c62d",
-      "bytes": 4500
+      "sha256": "0e9972bd977ea08a20ab8605b6db86d3a3507109f8f7ac98a4d9bbf4013e441b",
+      "bytes": 4611
     },
     "docs/brand/retrace.svg": {
       "sha256": "10d34a8932321b6b0a6178c5f55b4e80e2c0f69f23d53abc5ffd85585c075955",
@@ -11266,6 +11266,10 @@
     "tests/remote_update_verify_mode_isolation_test.cjs": {
       "sha256": "8a0e008741e7473c262737c120dc48f06df46041af207502555972c661d41f61",
       "bytes": 1803
+    },
+    "tests/report_20261129_six_fixes_test.cjs": {
+      "sha256": "8531f9e17bb4622f15bac310c3ecb5b6614a8a3c237e525070338cd92121343f",
+      "bytes": 26882
     },
     "tests/reset_owner_reconnect_test.cjs": {
       "sha256": "f5076f127e6109d894d676b61a4597433f5fa0e336618bba56e2c593b4363618",

@@ -59,6 +59,7 @@ Librarian System은 RisuAI를 위한 로컬 기억 인프라입니다. 하나의
 
 ## 라이선스
 
+- 브랜드 심볼과 문서: [LIBRA 라이선스 1.0](../../../LICENSE) (Copyright (c) 2026 rusinus12-droid).
 - Space Grotesk: Copyright 2020 The Space Grotesk Project Authors. SIL Open Font License 1.1.
 - IBM Plex Mono, IBM Plex Sans KR: Copyright © 2017 IBM Corp. SIL Open Font License 1.1.
 
